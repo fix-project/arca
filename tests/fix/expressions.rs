@@ -151,6 +151,53 @@ input = @file("input.bin")
 }
 
 #[test]
+fn run_passes_positional_fix_expressions_to_scripts_and_shebang_callables() {
+    let directory = Directory::new("run-arguments");
+    bootstrap(&directory, &[("identity", env!("FIX_IDENTITY"))]);
+    std::fs::create_dir(directory.join("scripts")).unwrap();
+    std::fs::write(directory.join("input.bin"), b"caller directory").unwrap();
+    let source = b"($0 $1)";
+    std::fs::write(directory.join("scripts/program.fix"), source).unwrap();
+    let arguments = ["$number", r#"@file("input.bin")"#];
+    let binding = "number=42u64";
+    let script = expression(
+        &directory,
+        &[
+            &["-b", binding, "run", "scripts/program.fix"],
+            arguments.as_slice(),
+        ]
+        .concat(),
+    );
+    let stdin = text(run(
+        &directory,
+        &[&["-b", binding, "run", "-"], arguments.as_slice()].concat(),
+        source,
+        0,
+    ));
+    assert_eq!(stdin, script);
+    let fields = value(&directory, &["read-tree", &script]);
+    let [number, input] = fields.lines().collect::<Vec<_>>().try_into().unwrap();
+    assert_eq!(value(&directory, &["read-blob", "--u64", number]), "42");
+    assert_eq!(value(&directory, &["read-blob", input]), "caller directory");
+
+    let source = b"#! *#($limit @label(\"identity\") $0 $2 \"fixed\" $1)\n\xff";
+    std::fs::write(directory.join("scripts/program"), source).unwrap();
+    let result = expression(
+        &directory,
+        &[
+            &["-b", binding, "run", "scripts/program"],
+            arguments.as_slice(),
+        ]
+        .concat(),
+    );
+    let fields = value(&directory, &["read-tree", &result]);
+    let [_, _, body, arg1, fixed, arg0] = fields.lines().collect::<Vec<_>>().try_into().unwrap();
+    assert_eq!(run(&directory, &["read-blob", body], b"", 0), source);
+    assert_eq!(value(&directory, &["read-blob", fixed]), "fixed");
+    assert_eq!((arg0, arg1), (number, input));
+}
+
+#[test]
 fn script_imports_are_scoped_lazy_and_relative_to_their_file() {
     let directory = Directory::new("script-imports");
     bootstrap(&directory, &[("identity", env!("FIX_IDENTITY"))]);
