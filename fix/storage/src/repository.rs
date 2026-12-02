@@ -1,6 +1,6 @@
 use super::*;
 use crate::platform::Mutex;
-use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use fixrepository::{Repository, RepositoryError};
 use memory::ShardedMap;
 
@@ -13,7 +13,6 @@ pub struct RepositoryStorage {
     memory: memory::MemoryStorage,
     /// One gate per Object being read, so concurrent loads read it once.
     loading: ShardedMap<[u8; HANDLE_SIZE], Arc<Mutex<()>>>,
-    resident: ShardedMap<[u8; HANDLE_SIZE], ()>,
     load_observer: Mutex<Option<Arc<LoadObserver>>>,
     names_loaded: Mutex<bool>,
     todos: Mutex<BTreeMap<[u8; HANDLE_SIZE], Option<Handle>>>,
@@ -47,7 +46,6 @@ impl RepositoryStorage {
             sources: Vec::new(),
             memory: memory::MemoryStorage::default(),
             loading: ShardedMap::default(),
-            resident: ShardedMap::default(),
             load_observer: Mutex::new(None),
             names_loaded: Mutex::new(false),
             todos: Mutex::new(BTreeMap::new()),
@@ -274,51 +272,18 @@ impl Storage for RepositoryStorage {
     }
 
     fn load(&self, handle: Handle) {
-        if !matches!(handle.view(), HandleView::Object(_))
-            || self.resident.with(handle.as_bytes(), |resident| {
-                resident.contains_key(handle.as_bytes())
-            })
-        {
-            return;
-        }
-        let mut pending = vec![(handle, None)];
+        let mut pending = alloc::vec![handle];
         let mut visited = hashbrown::HashSet::new();
-        let mut failures = 0usize;
-        while let Some((handle, completed)) = pending.pop() {
-            let key = *handle.as_bytes();
-            if let Some(previous) = completed {
-                if previous == failures {
-                    self.resident
-                        .with(&key, |resident| resident.insert(key, ()));
-                }
-                continue;
-            }
+        while let Some(handle) = pending.pop() {
             let HandleView::Object(object) = handle.view() else {
                 continue;
             };
-            if self
-                .resident
-                .with(&key, |resident| resident.contains_key(&key))
+            if visited.insert(*handle.as_bytes())
+                && self.load_object(*object)
+                && let ObjectView::Tree(tree) = object.view()
+                && let Some(children) = self.memory.present_children(*tree)
             {
-                continue;
-            }
-            if !visited.insert(key) || !self.load_object(*object) {
-                failures += 1;
-                continue;
-            }
-            match object.view() {
-                ObjectView::Blob(_) => {
-                    self.resident
-                        .with(&key, |resident| resident.insert(key, ()));
-                }
-                ObjectView::Tree(tree) => {
-                    if let Some(children) = self.memory.present_children(*tree) {
-                        pending.push((handle, Some(failures)));
-                        pending.extend(children.into_vec().into_iter().map(|child| (child, None)));
-                    } else {
-                        failures += 1;
-                    }
-                }
+                pending.extend(children);
             }
         }
     }
@@ -364,7 +329,7 @@ impl Storage for RepositoryStorage {
     }
     fn get_blob_backing(&self, blob: Blob) -> Result<ImmutableBytes, StorageError> {
         self.memory.get_blob_backing(blob).or_else(|_| {
-            self.load(blob.into());
+            self.load_object(blob.into());
             self.memory.get_blob_backing(blob)
         })
     }

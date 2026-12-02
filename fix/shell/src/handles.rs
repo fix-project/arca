@@ -73,6 +73,7 @@ pub unsafe fn query_cell(cell: usize, operation: Query) -> usize {
 pub unsafe fn copy_handle(source: usize, destination: usize, flags: u8) {
     unsafe {
         copy_handle_bits(source, destination, flags);
+        crate::descriptors::changed(destination);
         if query_cell(destination, Query::Local) != 0 {
             crate::descriptors::local(destination);
         }

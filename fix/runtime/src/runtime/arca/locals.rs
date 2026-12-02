@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::StorageError;
 use hashbrown::HashMap;
 use kernel::prelude::Word;
 
@@ -7,11 +8,12 @@ struct Promotion<'a, S> {
     function: &'a mut Function,
     objects: HashMap<usize, Value>,
     promoted: HashMap<usize, Handle>,
+    owners: Vec<ObjectOwner>,
     retained: usize,
     memory: &'a kernel::memory::Budget,
 }
 
-impl<S: Storage> Promotion<'_, S> {
+impl<S: Storage + AsRef<MemoryStorage>> Promotion<'_, S> {
     fn promote(&mut self, handle: Handle) -> Handle {
         let Name::Local { address } = handle.name() else {
             return handle;
@@ -38,7 +40,9 @@ impl<S: Storage> Promotion<'_, S> {
                 }
             }
             let object: Handle = if handle.is_tree_data() {
-                unsafe { self.store.add_tree_backing(data) }.into()
+                let (tree, owner) = unsafe { self.store.memory().add_owned_tree_backing(data) };
+                self.owners.extend(owner);
+                tree.into()
             } else {
                 self.store.add_blob_backing(data).into()
             };
@@ -79,14 +83,15 @@ impl<S: Storage> Promotion<'_, S> {
     }
 }
 
-impl<S: Storage> Store<S> {
+impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
     pub(super) fn lift(
         &self,
         function: &mut Function,
         objects: Tuple,
         slots: &[u8],
         memory: &kernel::memory::Budget,
-    ) -> usize {
+        descriptors: &mut DescriptorOwners,
+    ) -> Result<usize, StorageError> {
         let (slots, remainder) = slots.as_chunks::<4>();
         assert!(remainder.is_empty());
         let mut promotion = Promotion {
@@ -94,6 +99,7 @@ impl<S: Storage> Store<S> {
             function,
             objects: HashMap::new(),
             promoted: HashMap::new(),
+            owners: Vec::new(),
             retained: 0,
             memory,
         };
@@ -112,9 +118,9 @@ impl<S: Storage> Store<S> {
             let handle = handles::resolve(promotion.function, address);
             let promoted = promotion.promote(handle);
             if !handle.same_encoding(&promoted) {
-                handles::insert(promotion.function, address, promoted);
+                self.write_descriptor(promotion.function, descriptors, address, promoted)?;
             }
         }
-        promotion.retained
+        Ok(promotion.retained)
     }
 }

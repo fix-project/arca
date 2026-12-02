@@ -41,12 +41,12 @@ impl Scheduler for Serial {
         collector::force(self, input, &mut |coupon| self.retain(coupon)).await
     }
     /// For apply, reuse a coupon or execute inline.
-    async fn apply(&self, input: &Value) -> Result<Value, Error> {
-        if let Some(coupon) = collector::claims(2, input)?.into_iter().next() {
-            fixscheduler::kernel::cached(2, input)?;
+    async fn apply(&self, input: Value) -> Result<Value, Error> {
+        if let Some(coupon) = collector::claims(2, &input)?.into_iter().next() {
+            fixscheduler::kernel::cached(2, &input)?;
             return Ok(coupon);
         }
-        collector::apply(self, input, &mut |coupon| self.retain(coupon)).await
+        collector::apply(self, &input, &mut |coupon| self.retain(coupon)).await
     }
     /// For select, reuse a coupon or execute inline.
     async fn select(&self, input: &Value) -> Result<Value, Error> {

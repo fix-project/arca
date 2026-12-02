@@ -37,6 +37,27 @@ fn scheduler_tcp_listener_round_trip() {
 }
 
 #[kernel::test]
+fn scheduler_run_releases_its_share_of_a_combination() {
+    use fixruntime::user_scheduler_driver::{PersistenceOnly, start};
+    use kernel::prelude::Arc;
+
+    let runtime = Arc::new(test_runtime());
+    let storage = runtime.storage();
+    let scheduler = test_program(storage, kernel::testing::fixture("FIX_EVICT_RUN"));
+    let identity = test_program(storage, stdlib::PRIMITIVES[0].1);
+    let collector = test_program(storage, kernel::testing::fixture("FIX_COLLECTOR"));
+    let combination = storage.add_tree(&[
+        Blob::literal(&(512u64 << 20).to_le_bytes()).unwrap().into(),
+        scheduler.into(),
+        identity.into(),
+        collector.into(),
+    ]);
+    let report = start(runtime.clone(), combination, 1, PersistenceOnly(Ok)).unwrap();
+    let result = Blob::try_from(report.result.unwrap()).unwrap();
+    assert_eq!(storage.get_blob(result).unwrap().as_ref(), b"evicted");
+}
+
+#[kernel::test]
 fn scheduler_evaluates_wide_application_graphs() {
     for evaluator in [
         Evaluation::new(test_runtime()),

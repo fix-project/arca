@@ -43,13 +43,13 @@ impl Scheduler for Recompute<'_> {
             .await
     }
     /// Resolve apply using this scheduler's evaluation and placement choices.
-    async fn apply(&self, input: &Value) -> Result<Value, Error> {
-        let node = Node::apply(input)?;
+    async fn apply(&self, input: Value) -> Result<Value, Error> {
+        let node = Node::apply(&input)?;
         if self.graph.current().is_some() {
             return self.graph.defer(&node).await;
         }
         self.graph
-            .evaluate(&node, collector::apply(self, input, &mut |_| Ok(())))
+            .evaluate(&node, collector::apply(self, &input, &mut |_| Ok(())))
             .await
     }
     /// Resolve select using this scheduler's evaluation and placement choices.

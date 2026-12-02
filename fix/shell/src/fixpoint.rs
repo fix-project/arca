@@ -11,7 +11,7 @@ pub extern "C" fn w2c_fix_effect(_: *mut w2c_fix, result: Reference, combination
     crate::continuation::transfer(result, "effect", combination)
 }
 
-fn memory_bytes(offset: u32, length: u32) -> alloc::vec::Vec<u8> {
+pub(crate) fn memory_bytes(offset: u32, length: u32) -> alloc::vec::Vec<u8> {
     unsafe {
         let memory = crate::rt::MEMORIES[0];
         assert!(!memory.is_null(), "memory 0 does not exist");
