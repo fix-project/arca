@@ -64,3 +64,11 @@ rust_test(
 fix_rust_program(name = "fanout", src = "tests/fanout.rs", artifact_visibility = ["//visibility:public"])
 
 fix_rust_program(name = "work", src = "tests/work.rs", artifact_visibility = ["//visibility:public"])
+
+fix_rust_program(
+    name = "evict_run",
+    src = "tests/evict_run.rs",
+    importers = True,
+    artifact_visibility = ["//fix/runtime:__pkg__"],
+    deps = [":sdk"],
+)

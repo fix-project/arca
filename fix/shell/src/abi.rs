@@ -344,11 +344,8 @@ pub unsafe extern "C" fn w2c_fix_coordinate(
     arguments: u32,
     status: u32,
 ) -> u32 {
-    let name_address = memory_range(name, name_length as usize, false);
     let status_address = memory_range(status, 8, true);
-    let name =
-        unsafe { core::slice::from_raw_parts(name_address as *const u8, name_length as usize) }
-            .to_vec();
+    let name = fixpoint::memory_bytes(name, name_length);
     unsafe {
         let result = descriptors::allocate();
         let reply = crate::continuation::coordinate(
@@ -370,17 +367,22 @@ pub unsafe extern "C" fn w2c_fix_coordinate_handles(
     count: u32,
     status: u32,
 ) -> u32 {
-    let name_address = memory_range(name, name_length as usize, false);
     let arguments_address = memory_range(arguments, count as usize * 4, false);
     let status_address = memory_range(status, 8, true);
-    let name =
-        unsafe { core::slice::from_raw_parts(name_address as *const u8, name_length as usize) }
-            .to_vec();
-    let arguments =
-        unsafe { core::slice::from_raw_parts(arguments_address as *const u8, count as usize * 4) }
-            .chunks_exact(4)
-            .map(|bytes| descriptors::address(u32::from_le_bytes(bytes.try_into().unwrap())))
-            .collect::<alloc::vec::Vec<_>>();
+    let name = fixpoint::memory_bytes(name, name_length);
+    let arguments = (0..count as usize)
+        .map(|index| {
+            let mut bytes = [0; 4];
+            unsafe {
+                rt::copy_guest_bytes(
+                    arguments_address + index * bytes.len(),
+                    bytes.as_mut_ptr() as usize,
+                    bytes.len(),
+                );
+            }
+            descriptors::address(u32::from_le_bytes(bytes))
+        })
+        .collect::<alloc::vec::Vec<_>>();
     let result = descriptors::allocate();
     let reply =
         crate::continuation::coordinate_handles(descriptors::address(result), &name, &arguments);

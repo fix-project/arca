@@ -35,7 +35,7 @@ impl Scheduler for Distributed<'_> {
         self.parallel.force(input).await
     }
     /// Use Parallel for local apply work.
-    async fn apply(&self, input: &Value) -> Result<Value, Error> {
+    async fn apply(&self, input: Value) -> Result<Value, Error> {
         self.parallel.apply(input).await
     }
     /// Use Parallel for local select work.

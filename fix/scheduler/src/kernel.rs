@@ -33,7 +33,7 @@ pub async fn apply_with_fallback(
     let evaluation = crate::progress::operation(2, combination);
     let result = async {
         observed(
-            admitted(b"callable_apply", combination, fallback).await?,
+            admitted(b"callable_apply", combination.clone(), fallback).await?,
             on_advice,
         )
     }
@@ -41,12 +41,12 @@ pub async fn apply_with_fallback(
     evaluation.finish(result)
 }
 
-/// Run an ordinary application and return its value without creating a coupon.
+/// Consume a combination and return its value without creating an Apply coupon.
 pub async fn run(
-    combination: &Value,
+    combination: Value,
     on_advice: &mut dyn FnMut(&Advice) -> Result<(), Error>,
 ) -> Result<Value, Error> {
-    let evaluation = crate::progress::operation(2, combination);
+    let evaluation = crate::progress::operation(2, &combination);
     let result = async {
         observed(
             admitted(b"callable_run", combination, async |_| Ok(None)).await?,
@@ -59,17 +59,19 @@ pub async fn run(
 
 async fn admitted(
     operation: &[u8],
-    combination: &Value,
+    mut combination: Value,
     mut fallback: impl AsyncFnMut(u64) -> Result<Option<Value>, Error>,
 ) -> Result<(u64, Value), Error> {
     loop {
-        let reply = crate::io::Io
-            .application(tree![Blob::create(operation), combination])
-            .await?;
+        let request = tree![Blob::create(operation), &combination];
+        drop(combination);
+        let reply = crate::io::Io.application(request).await?;
         if reply.0 != 6 {
             return Ok(reply);
         }
         let required = child(&reply.1, 0)?;
+        combination = child(&reply.1, 2)?;
+        drop(reply);
         if let Some(coupon) = fallback(required.read_u64()?).await? {
             return Ok((0, coupon));
         }
@@ -78,7 +80,7 @@ async fn admitted(
             .await?;
         if status != 0 || ready.read_u64()? == 0 {
             if let (Ok(application), Ok(available)) = (
-                crate::executor::describe_application(combination),
+                crate::executor::describe_application(&combination),
                 worker::available_memory(),
             ) {
                 let _ = crate::io::log(&alloc::format!(

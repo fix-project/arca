@@ -2,7 +2,7 @@ extern crate alloc;
 
 use super::*;
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use bytes::Buf;
 use core::hash::{BuildHasher, Hasher};
@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use hashbrown::HashSet;
 
 mod table;
-use crate::platform::Mutex as KMutex;
+use crate::platform::{Mutex as KMutex, SlotLock};
 pub use table::ShardedMap;
 use table::Table;
 
@@ -21,13 +21,129 @@ pub struct MemoryStorage {
     inner: Arc<Inner>,
 }
 
+/// Keeps an Object and the Objects it can directly expose resident in memory.
+#[derive(Clone)]
+pub struct ObjectOwner {
+    backing: OwnedBacking,
+}
+
+impl ObjectOwner {
+    fn is_complete(&self) -> bool {
+        match &self.backing {
+            OwnedBacking::Blob { .. } => true,
+            OwnedBacking::Tree(tree) => tree.complete,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum OwnedBacking {
+    Blob { _bytes: Arc<ImmutableBytes> },
+    Tree(Arc<TreeOwner>),
+}
+
+struct TreeEntry {
+    backing: TreeBacking,
+    comparable: bool,
+    value: bool,
+    // The first complete graph is immutable. Re-admission after its last owner drops uses roots.
+    initial: Weak<TreeOwner>,
+    roots: SlotLock<TreeRoots>,
+}
+
+#[derive(Default)]
+struct TreeRoots {
+    live: Weak<TreeOwner>,
+    retained: Option<Arc<TreeOwner>>,
+}
+
+impl TreeEntry {
+    fn new(backing: TreeBacking, comparable: bool, value: bool) -> Self {
+        Self {
+            backing,
+            comparable,
+            value,
+            initial: Weak::new(),
+            roots: SlotLock::new(TreeRoots::default()),
+        }
+    }
+
+    fn get(&self, storage: &MemoryStorage) -> Result<ImmutableBytes, StorageError> {
+        self.backing.get(storage, self.comparable, self.value)
+    }
+
+    fn owner(&self) -> Option<Arc<TreeOwner>> {
+        self.initial
+            .upgrade()
+            .or_else(|| self.roots.lock().live.upgrade())
+    }
+
+    fn install(&self, candidate: Arc<TreeOwner>, retain: bool) -> Arc<TreeOwner> {
+        let mut roots = self.roots.lock();
+        let existing = roots.live.upgrade();
+        if let Some(existing) = &existing
+            && (existing.complete || !candidate.complete)
+        {
+            if retain {
+                roots.retained.get_or_insert_with(|| existing.clone());
+            }
+            let owner = existing.clone();
+            drop(roots);
+            return owner;
+        }
+        let previous = core::mem::replace(&mut roots.live, Arc::downgrade(&candidate));
+        let displaced = if retain || roots.retained.is_some() {
+            roots.retained.replace(candidate.clone())
+        } else {
+            None
+        };
+        drop(roots);
+        drop(displaced);
+        drop(previous);
+        candidate
+    }
+}
+
+struct TreeOwner {
+    complete: bool,
+    children: Vec<ObjectOwner>,
+}
+
+impl Drop for TreeOwner {
+    fn drop(&mut self) {
+        let mut children = core::mem::take(&mut self.children);
+        while let Some(child) = children.pop() {
+            if let OwnedBacking::Tree(child) = child.backing
+                && let Some(mut child) = Arc::into_inner(child)
+            {
+                children.append(&mut child.children);
+            }
+        }
+    }
+}
+
+fn validate_blob(name: Blob, data: &ImmutableBytes) -> Result<(), StorageError> {
+    if data.len() as u64 != name.byte_len() {
+        return Err(StorageError::LengthMismatch);
+    }
+    if name.as_handle().comparability_bit() == Some(false) {
+        return Err(StorageError::InvalidComparisonBit);
+    }
+    if name.as_handle().value_bit() == Some(false) {
+        return Err(StorageError::InvalidValueBit);
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct Inner {
     id: u64,
     next_blob: AtomicU64,
     next_tree: AtomicU64,
-    blobs: Table<ImmutableBytes>,
-    trees: Table<(TreeBacking, bool, bool)>,
+    blobs: Table<Weak<ImmutableBytes>>,
+    // Only the cache's strong references are mutable. Readers upgrade the table's Weak.
+    resident_blobs: ShardedMap<usize, Arc<ImmutableBytes>>,
+    trees: Table<TreeEntry>,
     canonicals: ShardedMap<CanonicalHandle, usize>,
     locals: ShardedMap<[u8; HANDLE_SIZE], CanonicalHandle>,
     claims: ShardedMap<[[u8; HANDLE_SIZE]; 2], Vec<IndexedClaim>>,
@@ -118,6 +234,13 @@ impl TreeBacking {
     }
 }
 
+fn tree_bytes(children: &[Handle]) -> ImmutableBytes {
+    let bytes = unsafe {
+        core::slice::from_raw_parts(children.as_ptr().cast(), core::mem::size_of_val(children))
+    };
+    ImmutableBytes::new(bytes)
+}
+
 fn tree_properties(data: &ImmutableBytes) -> (bool, bool) {
     assert!(data.len().is_multiple_of(HANDLE_SIZE));
     let mut comparable = true;
@@ -149,6 +272,7 @@ impl Default for MemoryStorage {
                 next_blob: AtomicU64::new(0),
                 next_tree: AtomicU64::new(0),
                 blobs: Table::default(),
+                resident_blobs: ShardedMap::default(),
                 trees: Table::default(),
                 canonicals: ShardedMap::default(),
                 locals: ShardedMap::default(),
@@ -214,9 +338,9 @@ impl MemoryStorage {
             return false;
         };
         if handle.is_tree_data() {
-            self.inner.trees.get(index, |_| ()).is_some()
+            self.tree_at(index).is_some()
         } else {
-            self.inner.blobs.get(index, |_| ()).is_some()
+            self.blob_present(index)
         }
     }
 
@@ -265,26 +389,80 @@ impl MemoryStorage {
         if object.is_empty() && object.as_handle().same_encoding(&Tree::empty().into()) {
             return;
         }
-        let index = match object.view() {
-            ObjectView::Blob(_) => {
+        let canonical = unsafe { CanonicalHandle::new(object.into()) };
+        match object.view() {
+            ObjectView::Blob(_) => self.name_blob(canonical, || {
                 let index = self.next(&self.inner.next_blob);
-                self.inner.blobs.insert(index, bytes);
-                index
-            }
+                self.insert_blob(index, bytes);
+                Some(index)
+            }),
             ObjectView::Tree(_) => {
-                let index = self.next(&self.inner.next_tree);
                 let (comparable, value) = tree_properties(&bytes);
-                self.inner
-                    .trees
-                    .insert(index, (TreeBacking::Ready(bytes), comparable, value));
-                index
+                let entry = TreeEntry::new(TreeBacking::Ready(bytes), comparable, value);
+                self.inner.canonicals.with(&canonical, |canonicals| {
+                    canonicals.entry(canonical).or_insert_with(|| {
+                        let index = self.next(&self.inner.next_tree);
+                        self.inner.trees.insert(index, entry);
+                        index
+                    });
+                });
             }
         };
-        let canonical = unsafe { CanonicalHandle::new(object.into()) };
-        self.inner.canonicals.with(&canonical, |canonicals| {
-            canonicals.entry(canonical).or_insert(index);
-        });
         self.register_names([*object.as_handle().as_bytes()]);
+    }
+
+    fn name_blob(&self, canonical: CanonicalHandle, index: impl FnOnce() -> Option<usize>) {
+        self.inner.canonicals.with(&canonical, |names| {
+            if !names
+                .get(&canonical)
+                .is_some_and(|&current| self.blob_present(current))
+                && let Some(index) = index()
+            {
+                names.insert(canonical, index);
+            }
+        });
+    }
+
+    fn insert_blob(&self, index: usize, data: ImmutableBytes) {
+        let backing = Arc::new(self.retain_backing(data));
+        let weak = Arc::downgrade(&backing);
+        self.inner
+            .resident_blobs
+            .with(&index, |blobs| blobs.insert(index, backing));
+        self.inner.blobs.insert(index, weak);
+    }
+
+    /// Releases the store’s copy of a blob when no Object owner still needs it.
+    pub fn evict(&self, blob: Blob) -> bool {
+        let Ok(index) = self.index(blob.as_handle()) else {
+            return false;
+        };
+        let removed = self.inner.resident_blobs.with(&index, |blobs| {
+            let backing = blobs.remove(&index)?;
+            match Arc::try_unwrap(backing) {
+                Ok(data) => Some(data),
+                Err(backing) => {
+                    blobs.insert(index, backing);
+                    None
+                }
+            }
+        });
+        removed.is_some()
+    }
+
+    fn blob_present(&self, index: usize) -> bool {
+        self.inner
+            .blobs
+            .get(index, |weak| weak.strong_count() != 0)
+            .unwrap_or(false)
+    }
+
+    fn blob_backing(&self, index: usize) -> Result<Arc<ImmutableBytes>, StorageError> {
+        self.inner
+            .blobs
+            .get(index, Weak::upgrade)
+            .flatten()
+            .ok_or(StorageError::NotFound)
     }
 
     fn next(&self, counter: &AtomicU64) -> usize {
@@ -300,16 +478,14 @@ impl MemoryStorage {
             return Some(Box::new([]));
         }
         let index = self.index(tree.as_handle()).ok()?;
-        let bytes = self
-            .inner
-            .trees
-            .get(index, |(backing, _, _)| match backing {
-                TreeBacking::Ready(bytes) => Some(bytes.clone()),
-                TreeBacking::Deferred { state, .. } => match &*state.lock() {
-                    DeferredTree::Ready(bytes) => Some(bytes.clone()),
-                    _ => None,
-                },
-            })??;
+        let entry = self.tree_at(index)?;
+        let bytes = match &entry.backing {
+            TreeBacking::Ready(bytes) => bytes.clone(),
+            TreeBacking::Deferred { state, .. } => match &*state.lock() {
+                DeferredTree::Ready(bytes) => bytes.clone(),
+                _ => return None,
+            },
+        };
         Some(bytes.read_handles().expect("stored tree entries"))
     }
 
@@ -326,7 +502,9 @@ impl MemoryStorage {
     pub fn blob_bytes(&self) -> usize {
         let mut total = 0;
         let end = self.inner.next_blob.load(Ordering::Acquire) as usize;
-        self.inner.blobs.for_each(end, |bytes| total += bytes.len());
+        self.inner.blobs.for_each(end, |weak| {
+            total += weak.upgrade().map_or(0, |bytes| bytes.len());
+        });
         total
     }
 
@@ -335,7 +513,7 @@ impl MemoryStorage {
         let end = self.inner.next_tree.load(Ordering::Acquire) as usize;
         self.inner
             .trees
-            .for_each(end, |(backing, _, _)| total += backing.len());
+            .for_each(end, |entry| total += entry.backing.len());
         total
     }
 
@@ -352,7 +530,7 @@ impl MemoryStorage {
         if elements == 0 {
             return Tree::empty();
         }
-        self.tree(
+        self.tree(TreeEntry::new(
             TreeBacking::Deferred {
                 len: elements
                     .checked_mul(HANDLE_SIZE)
@@ -361,11 +539,12 @@ impl MemoryStorage {
             },
             comparable,
             value,
-        )
+        ))
     }
 
-    fn tree(&self, data: TreeBacking, comparable: bool, value: bool) -> Tree {
-        if data.len() == 0 {
+    fn tree(&self, entry: TreeEntry) -> Tree {
+        let len = entry.backing.len();
+        if len == 0 {
             return Tree::empty();
         }
         let index = self.next(&self.inner.next_tree);
@@ -375,14 +554,283 @@ impl MemoryStorage {
                     index: index as u64,
                     storage_id: self.inner.id,
                 },
-                data.len() as u64,
-                comparable,
-                value,
+                len as u64,
+                entry.comparable,
+                entry.value,
             )
         }
         .expect("tree exceeds handle length");
-        self.inner.trees.insert(index, (data, comparable, value));
+        self.inner.trees.insert(index, entry);
         handle
+    }
+
+    fn tree_at(&self, index: usize) -> Option<&TreeEntry> {
+        self.inner.trees.get(index, |entry| entry)
+    }
+
+    fn tree_entry(&self, tree: Tree) -> Result<&TreeEntry, StorageError> {
+        let index = self.index(tree.as_handle())?;
+        let entry = self.tree_at(index).ok_or(StorageError::NotFound)?;
+        if entry.backing.len() as u64 != tree.byte_len() {
+            return Err(StorageError::LengthMismatch);
+        }
+        if tree.as_handle().comparability_bit() != Some(entry.comparable) {
+            return Err(StorageError::InvalidComparisonBit);
+        }
+        if tree.as_handle().value_bit() != Some(entry.value) {
+            return Err(StorageError::InvalidValueBit);
+        }
+        Ok(entry)
+    }
+
+    fn ready_tree(&self, bytes: ImmutableBytes, retain: bool) -> (TreeEntry, Arc<TreeOwner>) {
+        let (comparable, value, owner) = self.tree_owner(&bytes);
+        let live = Arc::downgrade(&owner);
+        let entry = TreeEntry {
+            backing: TreeBacking::Ready(self.retain_backing(bytes)),
+            comparable,
+            value,
+            initial: if owner.complete {
+                live.clone()
+            } else {
+                Weak::new()
+            },
+            roots: SlotLock::new(TreeRoots {
+                live,
+                retained: retain.then(|| owner.clone()),
+            }),
+        };
+        (entry, owner)
+    }
+
+    fn tree_owner(&self, bytes: &ImmutableBytes) -> (bool, bool, Arc<TreeOwner>) {
+        let mut comparable = true;
+        let mut value = true;
+        let mut complete = true;
+        let mut children = Vec::new();
+        bytes.for_each_chunk(|chunk| {
+            for cell in chunk.as_chunks::<HANDLE_SIZE>().0 {
+                let handle = unsafe { Handle::parse(*cell) }.expect("invalid tree entry");
+                comparable &= handle.is_comparable();
+                value &= handle.is_value();
+                match self.resident_owner(handle) {
+                    Ok(Some(owner)) => {
+                        if let OwnedBacking::Tree(tree) = &owner.backing {
+                            complete &= tree.complete;
+                        }
+                        children.push(owner);
+                    }
+                    Ok(None) => {}
+                    Err(_) => complete = false,
+                }
+            }
+        });
+        (
+            comparable,
+            value,
+            Arc::new(TreeOwner { complete, children }),
+        )
+    }
+
+    fn resident_owner(&self, handle: Handle) -> Result<Option<ObjectOwner>, StorageError> {
+        let HandleView::Object(object) = handle.view() else {
+            return Ok(None);
+        };
+        let backing = match object.view() {
+            ObjectView::Blob(blob) if blob.literal_bytes().is_none() => {
+                let bytes = self.blob_backing(self.index(blob.as_handle())?)?;
+                validate_blob(*blob, &bytes)?;
+                OwnedBacking::Blob { _bytes: bytes }
+            }
+            ObjectView::Tree(tree)
+                if !tree.as_handle().same_encoding(Tree::empty().as_handle()) =>
+            {
+                OwnedBacking::Tree(
+                    self.tree_entry(*tree)?
+                        .owner()
+                        .ok_or(StorageError::NotFound)?,
+                )
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(ObjectOwner { backing }))
+    }
+
+    /// Acquire a root, loading any missing backing before making the Object accessible.
+    pub fn own(
+        &self,
+        source: &dyn Storage,
+        root: Handle,
+    ) -> Result<Option<ObjectOwner>, StorageError> {
+        match self.resident_owner(root) {
+            Ok(Some(owner)) if owner.is_complete() => return Ok(Some(owner)),
+            Ok(None) => return Ok(None),
+            Ok(Some(_)) | Err(StorageError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        if let Ok(tree) = Tree::try_from(root) {
+            return self.load_tree_owner(source, tree).map(Some);
+        }
+        source.get_blob_backing(Blob::try_from(root).expect("Blob Object"))?;
+        self.resident_owner(root)
+    }
+
+    fn load_tree_owner(
+        &self,
+        source: &dyn Storage,
+        root: Tree,
+    ) -> Result<ObjectOwner, StorageError> {
+        struct Frame<'a> {
+            tree: Tree,
+            entry: &'a TreeEntry,
+            handles: alloc::vec::IntoIter<Handle>,
+            children: Vec<ObjectOwner>,
+        }
+
+        let frame = |tree: Tree| -> Result<Frame<'_>, StorageError> {
+            let entry = match self.tree_entry(tree) {
+                Err(StorageError::NotFound) => {
+                    source.get_tree_backing(tree)?;
+                    self.tree_entry(tree)?
+                }
+                result => result?,
+            };
+            Ok(Frame {
+                tree,
+                entry,
+                handles: entry.get(self)?.read_handles()?.into_vec().into_iter(),
+                children: Vec::new(),
+            })
+        };
+
+        let mut active = HashSet::new();
+        active.insert(*root.as_handle().as_bytes());
+        let mut stack = alloc::vec![frame(root)?];
+        loop {
+            let current = stack.last_mut().unwrap();
+            if let Some(handle) = current.handles.next() {
+                match self.resident_owner(handle) {
+                    Ok(Some(owner)) if owner.is_complete() => {
+                        current.children.push(owner);
+                        continue;
+                    }
+                    Ok(None) => continue,
+                    Ok(Some(_)) | Err(StorageError::NotFound) => {}
+                    Err(error) => return Err(error),
+                }
+                if let Ok(tree) = Tree::try_from(handle) {
+                    if !active.insert(*handle.as_bytes()) {
+                        return Err(StorageError::Cycle);
+                    }
+                    stack.push(frame(tree)?);
+                } else if let Some(owner) = self.own(source, handle)? {
+                    current.children.push(owner);
+                }
+            } else {
+                let done = stack.pop().unwrap();
+                let owner = done.entry.install(
+                    Arc::new(TreeOwner {
+                        complete: true,
+                        children: done.children,
+                    }),
+                    false,
+                );
+                let owner = ObjectOwner {
+                    backing: OwnedBacking::Tree(owner),
+                };
+                active.remove(done.tree.as_handle().as_bytes());
+                if let Some(parent) = stack.last_mut() {
+                    parent.children.push(owner);
+                } else {
+                    return Ok(owner);
+                }
+            }
+        }
+    }
+
+    /// Creates a tree whose accessible data is retained by the returned owner.
+    pub fn add_owned_tree(&self, children: &[Handle]) -> (Tree, Option<ObjectOwner>) {
+        self.intern_tree(tree_bytes(children), false)
+    }
+
+    /// # Safety
+    /// Every entry must encode a handle with established naming provenance.
+    pub unsafe fn add_owned_tree_backing(
+        &self,
+        data: ImmutableBytes,
+    ) -> (Tree, Option<ObjectOwner>) {
+        self.intern_tree(data, false)
+    }
+
+    fn intern_tree(&self, data: ImmutableBytes, retain: bool) -> (Tree, Option<ObjectOwner>) {
+        if data.is_empty() {
+            return (Tree::empty(), None);
+        }
+        let mut hash = self.inner.tree_hasher.build_hasher();
+        data.for_each_chunk(|chunk| {
+            for handle in chunk.as_chunks::<HANDLE_SIZE>().0 {
+                hash.write(handle);
+            }
+        });
+        let key = hash.finish();
+        let existing = self
+            .inner
+            .tree_index
+            .with(&key, |index| self.find_tree(index.get(&key)?, &data));
+        let (tree, owner) = if let Some(tree) = existing {
+            let entry = self.tree_entry(tree).expect("interned tree");
+            let owner = match entry.owner() {
+                Some(owner) if !retain => owner,
+                Some(owner) => entry.install(owner, true),
+                None => entry.install(self.tree_owner(&data).2, retain),
+            };
+            (tree, owner)
+        } else {
+            let (entry, owner) = self.ready_tree(data.clone(), retain);
+            let (tree, inserted) = self.inner.tree_index.with(&key, |index| {
+                let candidates = index.entry(key).or_default();
+                if let Some(tree) = self.find_tree(candidates, &data) {
+                    return (tree, false);
+                }
+                let tree = self.tree(entry);
+                candidates.push(tree);
+                (tree, true)
+            });
+            let owner = if inserted {
+                owner
+            } else {
+                self.tree_entry(tree)
+                    .expect("interned tree")
+                    .install(owner, retain)
+            };
+            (tree, owner)
+        };
+        (
+            tree,
+            Some(ObjectOwner {
+                backing: OwnedBacking::Tree(owner),
+            }),
+        )
+    }
+
+    fn find_tree(&self, candidates: &[Tree], data: &ImmutableBytes) -> Option<Tree> {
+        candidates.iter().copied().find(|tree| {
+            let existing = self.get_tree_backing(*tree).expect("interned tree");
+            if existing.len() != data.len() {
+                return false;
+            }
+            let mut left = existing.into_buf();
+            let mut right = data.clone().into_buf();
+            while left.has_remaining() {
+                let count = left.chunk().len().min(right.chunk().len());
+                if left.chunk()[..count] != right.chunk()[..count] {
+                    return false;
+                }
+                left.advance(count);
+                right.advance(count);
+            }
+            true
+        })
     }
 
     fn index(&self, handle: &Handle) -> Result<usize, StorageError> {
@@ -487,10 +935,14 @@ impl MemoryStorage {
             }
             let canonical = Tree::canonical(&frame.children).expect("canonical children");
             let canonical_handle = CanonicalHandle::try_from(canonical).unwrap();
-            let index = self.inner.canonicals.with(&canonical_handle, |canonicals| {
-                *canonicals.entry(canonical_handle).or_insert_with(|| {
-                    let stored = self.add_tree(&frame.children);
-                    self.index(stored.as_handle()).expect("new tree index")
+            let existing = self.inner.canonicals.with(&canonical_handle, |canonicals| {
+                canonicals.get(&canonical_handle).copied()
+            });
+            let index = existing.unwrap_or_else(|| {
+                let (stored, _) = self.add_owned_tree(&frame.children);
+                let index = self.index(stored.as_handle()).expect("new tree index");
+                self.inner.canonicals.with(&canonical_handle, |canonicals| {
+                    *canonicals.entry(canonical_handle).or_insert(index)
                 })
             });
             let tagged = CanonicalHandle::try_from(canonical.tag_descriptor()).unwrap();
@@ -608,56 +1060,16 @@ impl Storage for MemoryStorage {
             )
         }
         .expect("blob exceeds handle length");
-        self.inner.blobs.insert(index, data);
+        self.insert_blob(index, data);
         handle
     }
 
     fn add_tree(&self, data: &[Handle]) -> Tree {
-        let bytes = unsafe {
-            core::slice::from_raw_parts(data.as_ptr().cast(), core::mem::size_of_val(data))
-        };
-        unsafe { self.add_tree_backing(ImmutableBytes::new(bytes)) }
+        self.intern_tree(tree_bytes(data), true).0
     }
 
     unsafe fn add_tree_backing(&self, data: ImmutableBytes) -> Tree {
-        if data.is_empty() {
-            return Tree::empty();
-        }
-        let mut hash = self.inner.tree_hasher.build_hasher();
-        data.for_each_chunk(|chunk| {
-            for handle in chunk.as_chunks::<HANDLE_SIZE>().0 {
-                hash.write(handle);
-            }
-        });
-        let key = hash.finish();
-        self.inner.tree_index.with(&key, |index| {
-            let candidates = index.entry(key).or_default();
-            for tree in candidates.iter() {
-                let existing = self.get_tree_backing(*tree).expect("interned tree");
-                if existing.len() != data.len() {
-                    continue;
-                }
-                let mut left = existing.into_buf();
-                let mut right = data.clone().into_buf();
-                let mut equal = true;
-                while left.has_remaining() {
-                    let count = left.chunk().len().min(right.chunk().len());
-                    if left.chunk()[..count] != right.chunk()[..count] {
-                        equal = false;
-                        break;
-                    }
-                    left.advance(count);
-                    right.advance(count);
-                }
-                if equal {
-                    return *tree;
-                }
-            }
-            let (comparable, value) = tree_properties(&data);
-            let tree = self.tree(TreeBacking::Ready(data), comparable, value);
-            candidates.push(tree);
-            tree
-        })
+        self.intern_tree(data, true).0
     }
 
     fn get_blob(&self, name: Blob) -> Result<Box<[u8]>, StorageError> {
@@ -676,43 +1088,17 @@ impl Storage for MemoryStorage {
             return Ok(ImmutableBytes::new(bytes));
         }
         let index = self.index(name.as_handle())?;
-        let data = self
-            .inner
-            .blobs
-            .get(index, ImmutableBytes::clone)
-            .ok_or(StorageError::NotFound)?;
-        if data.len() as u64 != name.byte_len() {
-            return Err(StorageError::LengthMismatch);
-        }
-        if name.as_handle().comparability_bit() != Some(true) {
-            return Err(StorageError::InvalidComparisonBit);
-        }
-        if name.as_handle().value_bit() != Some(true) {
-            return Err(StorageError::InvalidValueBit);
-        }
-        Ok(self.retain_backing(data))
+        let data = self.blob_backing(index)?;
+        validate_blob(name, &data)?;
+        Ok(data.as_ref().clone())
     }
 
     fn get_tree_backing(&self, name: Tree) -> Result<ImmutableBytes, StorageError> {
         if name.is_empty() && name.as_handle().same_encoding(&Tree::empty().into()) {
             return Ok(ImmutableBytes::new(&[]));
         }
-        let index = self.index(name.as_handle())?;
-        let (data, comparable, value) = self
-            .inner
-            .trees
-            .get(index, Clone::clone)
-            .ok_or(StorageError::NotFound)?;
-        if data.len() as u64 != name.byte_len() {
-            return Err(StorageError::LengthMismatch);
-        }
-        if name.as_handle().comparability_bit() != Some(comparable) {
-            return Err(StorageError::InvalidComparisonBit);
-        }
-        if name.as_handle().value_bit() != Some(value) {
-            return Err(StorageError::InvalidValueBit);
-        }
-        data.get(self, comparable, value)
+        self.tree_entry(name)?
+            .get(self)
             .map(|data| self.retain_backing(data))
     }
 
@@ -726,27 +1112,25 @@ impl Storage for MemoryStorage {
         if let Ok(canonical) = CanonicalHandle::try_from(blob) {
             return Ok(canonical);
         }
-        if let Some(canonical) = self.alias(blob.as_handle()) {
-            return Ok(canonical);
-        }
         let index = self.index(blob.as_handle())?;
-        let bytes = self
-            .inner
-            .blobs
-            .get(index, ImmutableBytes::clone)
-            .ok_or(StorageError::NotFound)?;
-        if blob.byte_len() != bytes.len() as u64 {
-            return Err(StorageError::LengthMismatch);
-        }
-        let bytes = bytes.to_bytes();
-
-        let canonicalized_blob = Blob::canonical(&bytes).expect("stored blob length");
-        let canonical_handle =
-            CanonicalHandle::try_from(canonicalized_blob).expect("canonical blob");
-        self.inner.canonicals.with(&canonical_handle, |canonicals| {
-            canonicals.entry(canonical_handle).or_insert(index);
+        let cached = self.alias(blob.as_handle());
+        let canonical_handle = match cached {
+            Some(name) => name,
+            None => {
+                let bytes = self.blob_backing(index)?;
+                if blob.byte_len() != bytes.len() as u64 {
+                    return Err(StorageError::LengthMismatch);
+                }
+                let canonical = Blob::canonical(&bytes.to_bytes()).expect("stored blob length");
+                CanonicalHandle::try_from(canonical).expect("canonical blob")
+            }
+        };
+        self.name_blob(canonical_handle, || {
+            self.blob_present(index).then_some(index)
         });
-        self.cache_alias(blob.into(), canonical_handle);
+        if cached.is_none() {
+            self.cache_alias(blob.into(), canonical_handle);
+        }
         Ok(canonical_handle)
     }
 
