@@ -16,14 +16,21 @@ pub(crate) fn clear_identified() {
     IDENTIFIED.0.borrow_mut().clear();
 }
 
-pub fn cache(value: &Value, completed: bool) -> Result<Value, Error> {
+/// Index a coupon for reuse in this runtime.
+pub fn cache(value: &Value) -> Result<Value, Error> {
+    retain(value, false)
+}
+
+/// Index a coupon and queue it for persistence.
+pub fn persist(value: &Value) -> Result<Value, Error> {
+    retain(value, true)
+}
+
+fn retain(value: &Value, persist: bool) -> Result<Value, Error> {
     coordinated(
         b"storage_cache",
-        &[value.clone(), capture(u64::from(completed))?],
+        &[value.clone(), capture(u64::from(persist))?],
     )
-}
-pub fn recommend(value: &Value) -> Result<Value, Error> {
-    coordinated(b"storage_cache", &[value.clone(), capture(2u64)?])
 }
 pub fn put(value: &Value) -> Result<Value, Error> {
     effect(b"storage_put", core::slice::from_ref(value))

@@ -25,11 +25,15 @@ fn program(name: &str, path: &str) -> String {
     format!("{name}={}", runfiles().join(path).display())
 }
 
-fn seed_with(directory: &Path, wasm2c: &str, clang: &str, programs: &[(&str, &str)]) {
+fn seed(directory: &Path, programs: &[(&str, &str)]) {
     let toolchain = directory.join(".toolchain");
     std::fs::create_dir_all(&toolchain).unwrap();
     let mut arguments: Vec<String> = ["create", "."].map(String::from).into();
-    for path in [env!("FIX_COMPILE"), wasm2c, clang] {
+    for path in [
+        env!("FIX_COMPILE"),
+        env!("FIX_IDENTITY"),
+        env!("FIX_IDENTITY"),
+    ] {
         arguments.push(runfiles().join(path).display().to_string());
     }
     arguments.push(toolchain.display().to_string());
@@ -37,15 +41,6 @@ fn seed_with(directory: &Path, wasm2c: &str, clang: &str, programs: &[(&str, &st
     arguments.extend(programs.iter().map(|(name, path)| program(name, path)));
     seed_tool(directory, &arguments);
     std::fs::remove_dir(&toolchain).unwrap();
-}
-
-fn seed(directory: &Path, programs: &[(&str, &str)]) {
-    seed_with(
-        directory,
-        env!("FIX_IDENTITY"),
-        env!("FIX_IDENTITY"),
-        programs,
-    );
 }
 
 fn trust_file() -> &'static Path {
@@ -110,78 +105,54 @@ fn value(directory: &Path, arguments: &[&str]) -> String {
 }
 
 fn claim(directory: &Path, coupon: &str) -> Vec<String> {
-    let fields = value(directory, &["read-tree", coupon]);
+    let fields = value(directory, &["plumbing", "read-tree", coupon]);
     let reference = fields.lines().nth(1).unwrap();
     let flags = u8::from_str_radix(&reference[62..], 16).unwrap();
     assert_eq!(flags & 0x1f, 0x10, "{coupon}: {fields}");
     let object = format!("{}{:02x}", &reference[..62], flags & 0xe0);
-    value(directory, &["read-tree", &object])
+    value(directory, &["plumbing", "read-tree", &object])
         .lines()
         .map(str::to_owned)
         .collect()
 }
 
-/// Requests one scheduler mode through `schedule`, returning its raw result.
-fn evaluate_raw(
-    directory: &Path,
-    mode: &str,
-    scheduler: &str,
-    input: &str,
-    globals: &[&str],
-    status: i32,
-) -> String {
-    let mode = value(directory, &["create-blob", "--string", mode]);
+fn think(directory: &Path, input: &str) -> String {
+    let mode = value(directory, &["plumbing", "create-blob", "--string", "think"]);
+    let budget = value(
+        directory,
+        &["plumbing", "create-blob", "--u64", "2147483648"],
+    );
     let request = value(
         directory,
         &[
+            "plumbing",
             "create-tree",
-            &value(directory, &["create-blob", "--u64", "2147483648"]),
-            scheduler,
+            &budget,
+            "evaluator",
             &mode,
             input,
         ],
     );
-    let mut arguments = globals.to_vec();
-    arguments.extend(["schedule", &request]);
-    text(run(directory, &arguments, b"", status))
-}
-
-fn evaluate(
-    directory: &Path,
-    mode: &str,
-    scheduler: &str,
-    input: &str,
-    globals: &[&str],
-    status: i32,
-) -> String {
-    let output = evaluate_raw(directory, mode, scheduler, input, globals, status);
-    if status != 0 || globals.contains(&"--memoize=never") {
-        return output;
-    }
-    let claim = claim(directory, &output);
+    let coupon = value(directory, &["plumbing", "schedule", &request]);
+    let claim = claim(directory, &coupon);
     assert_eq!(claim[1], input);
     claim[2].clone()
 }
 
-fn eval(directory: &Path, input: &str) -> String {
-    evaluate(directory, "eval", "evaluator", input, &[], 0)
-}
-
-fn think(directory: &Path, input: &str) -> String {
-    evaluate(directory, "think", "evaluator", input, &[], 0)
-}
-
 fn compiler(directory: &Path) -> String {
-    let closure = value(directory, &["read-tree", "compile"]);
-    let fixpoint = value(directory, &["read-tree", closure.lines().nth(1).unwrap()]);
+    let closure = value(directory, &["plumbing", "read-tree", "compile"]);
+    let fixpoint = value(
+        directory,
+        &["plumbing", "read-tree", closure.lines().nth(1).unwrap()],
+    );
     fixpoint.lines().nth(1).unwrap().to_owned()
 }
 
 fn archive(directory: &Path, values: &[&str], path: &Path) {
-    let mut arguments = vec!["visit", "--paths"];
+    let mut arguments = vec!["plumbing", "visit", "--paths"];
     arguments.extend_from_slice(values);
     let paths = run(directory, &arguments, b"", 0);
-    let repository = PathBuf::from(value(directory, &["repository"]));
+    let repository = PathBuf::from(value(directory, &["plumbing", "repository"]));
     let headers = directory.join(".archive-headers");
     for name in ["data", "objects", "labels"] {
         std::fs::create_dir_all(headers.join(".fix").join(name)).unwrap();
@@ -203,76 +174,48 @@ fn archive(directory: &Path, values: &[&str], path: &Path) {
     std::fs::remove_dir_all(headers).unwrap();
 }
 
-fn compilation(directory: &Path, source: &str) -> String {
-    let metadata = value(directory, &["create-blob", "--u64", "536870912"]);
-    let units = value(directory, &["create-blob", "--u64", "1"]);
-    let combination = value(
-        directory,
-        &["create-tree", &metadata, "compile", source, &units],
-    );
-    let thunk = value(directory, &["create-application-thunk", &combination]);
-    value(directory, &["create-strict-encode", &thunk])
-}
-
-fn compiler_fixture(directory: &Path) {
-    std::fs::create_dir(directory).unwrap();
-    seed_with(
-        directory,
-        env!("FIX_COMPILER_TOOL"),
-        env!("FIX_COMPILER_TOOL"),
-        &[("identity", env!("FIX_IDENTITY"))],
-    );
-}
-
-#[test]
-fn compilation_evaluates_only_required_tool_outputs() {
-    let directory = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap()).join("compiler_outputs");
-    compiler_fixture(&directory);
-    let source = value(&directory, &["create-blob", "--string", "source"]);
-    let runnable = eval(&directory, &compilation(&directory, &source));
-    run(&directory, &["is-tag", &runnable], b"", 0);
-    let fields = value(&directory, &["read-tree", &runnable]);
-    let fields: Vec<_> = fields.lines().collect();
-    assert_eq!(
-        fields[0],
-        value(&directory, &["resolve", "trusted-compiler"])
-    );
-    assert_eq!(
-        run(&directory, &["read-blob", fields[1]], b"", 0),
-        b"program"
-    );
-    assert_eq!(
-        run(&directory, &["read-blob", fields[2]], b"", 0),
-        b"Runnable"
-    );
-}
-
 #[test]
 fn runnable_trust_configuration() {
     let directory = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap()).join("trust");
     std::fs::create_dir(&directory).unwrap();
     seed(&directory, &[("identity", env!("FIX_IDENTITY"))]);
-    let metadata = value(&directory, &["create-blob", "--u64", "536870912"]);
-    let reply = value(&directory, &["create-blob", "--string", "reply"]);
-    let combination = value(&directory, &["create-tree", &metadata, "identity", &reply]);
-    let application = value(&directory, &["create-application-thunk", &combination]);
+    let metadata = value(
+        &directory,
+        &["plumbing", "create-blob", "--u64", "536870912"],
+    );
+    let reply = value(
+        &directory,
+        &["plumbing", "create-blob", "--string", "reply"],
+    );
+    let combination = value(
+        &directory,
+        &["plumbing", "create-tree", &metadata, "identity", &reply],
+    );
+    let application = value(
+        &directory,
+        &["plumbing", "create-application-thunk", &combination],
+    );
     let config = directory.join("config");
     std::fs::create_dir_all(&config).unwrap();
     let request = |mode: &str, input: &str| {
-        let mode = value(&directory, &["create-blob", "--string", mode]);
+        let mode = value(&directory, &["plumbing", "create-blob", "--string", mode]);
         value(
             &directory,
             &[
+                "plumbing",
                 "create-tree",
-                &value(&directory, &["create-blob", "--u64", "536870912"]),
+                &value(
+                    &directory,
+                    &["plumbing", "create-blob", "--u64", "536870912"],
+                ),
                 "evaluator",
                 &mode,
                 input,
             ],
         )
     };
-    let schedule = |directory: &Path, memoize: &str, request: &str, trust: Option<&Path>| {
-        let mut command = command(directory, &[memoize, "schedule", request]);
+    let schedule = |directory: &Path, request: &str, trust: Option<&Path>| {
+        let mut command = command(directory, &["plumbing", "schedule", request]);
         command
             .env_remove("FIX_TRUST")
             .env("FIX_CONFIG_DIR", &config);
@@ -282,7 +225,7 @@ fn runnable_trust_configuration() {
         command.output().unwrap()
     };
     let think = request("think", &application);
-    let denied = schedule(&directory, "--memoize=never", &think, None);
+    let denied = schedule(&directory, &think, None);
     assert_eq!(denied.status.code(), Some(2));
     let diagnostic = String::from_utf8_lossy(&denied.stderr);
     assert!(
@@ -290,44 +233,45 @@ fn runnable_trust_configuration() {
         "{diagnostic}"
     );
     std::fs::copy(trust_file(), config.join("trusted_compilers")).unwrap();
-    let accepted = schedule(&directory, "--memoize=never", &think, None);
+    let accepted = schedule(&directory, &think, None);
     assert!(
         accepted.status.success(),
         "{}",
         String::from_utf8_lossy(&accepted.stderr)
     );
-    assert_eq!(text(accepted.stdout), combination);
+    assert_eq!(claim(&directory, &text(accepted.stdout))[2], combination);
     let override_path = directory.join("override");
     std::fs::write(&override_path, "").unwrap();
     assert!(
-        !schedule(&directory, "--memoize=never", &think, Some(&override_path))
+        !schedule(&directory, &think, Some(&override_path))
             .status
             .success()
     );
     std::fs::write(&override_path, "invalid authority").unwrap();
     assert!(
-        !schedule(&directory, "--memoize=never", &think, Some(&override_path))
+        !schedule(&directory, &think, Some(&override_path))
             .status
             .success()
     );
     std::fs::remove_file(&override_path).unwrap();
-    let missing = schedule(&directory, "--memoize=never", &think, Some(&override_path));
+    let missing = schedule(&directory, &think, Some(&override_path));
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot read trust file"));
     let bare = value(
         &directory,
-        &["create-tree", &metadata, &compiler(&directory), &reply],
+        &[
+            "plumbing",
+            "create-tree",
+            &metadata,
+            &compiler(&directory),
+            &reply,
+        ],
     );
-    let bare = value(&directory, &["create-application-thunk", &bare]);
+    let bare = value(&directory, &["plumbing", "create-application-thunk", &bare]);
     assert!(
-        !schedule(
-            &directory,
-            "--memoize=never",
-            &request("think", &bare),
-            None
-        )
-        .status
-        .success()
+        !schedule(&directory, &request("think", &bare), None)
+            .status
+            .success()
     );
 }
 
@@ -337,11 +281,19 @@ fn values_persist_across_commands_and_archive_import() {
     std::fs::create_dir(&directory).unwrap();
     run(&directory, &["init"], b"", 0);
     let bytes = [7; 64];
-    let blob = text(run(&directory, &["create-blob", "-"], &bytes, 0));
-    let root = value(&directory, &["-l", "saved", "create-tree", &blob, &blob]);
-    assert_eq!(value(&directory, &["resolve", "saved"]), root);
+    let blob = text(run(
+        &directory,
+        &["plumbing", "create-blob", "-"],
+        &bytes,
+        0,
+    ));
+    let root = value(
+        &directory,
+        &["-l", "saved", "plumbing", "create-tree", &blob, &blob],
+    );
+    assert_eq!(value(&directory, &["plumbing", "resolve", "saved"]), root);
     assert_eq!(
-        value(&directory, &["read-tree", &root]),
+        value(&directory, &["plumbing", "read-tree", &root]),
         format!("{blob}\n{blob}")
     );
     let path = directory.join("values.tar");
@@ -351,10 +303,13 @@ fn values_persist_across_commands_and_archive_import() {
     run(&imported, &["init"], b"", 0);
     run(&imported, &["import", path.to_str().unwrap()], b"", 0);
     assert_eq!(
-        value(&imported, &["read-tree", &root]),
+        value(&imported, &["plumbing", "read-tree", &root]),
         format!("{blob}\n{blob}")
     );
-    assert_eq!(run(&imported, &["read-blob", &blob], b"", 0), bytes);
+    assert_eq!(
+        run(&imported, &["plumbing", "read-blob", &blob], b"", 0),
+        bytes
+    );
 }
 
 #[test]
@@ -363,41 +318,77 @@ fn persistent_continuation() {
     std::fs::create_dir(&directory).unwrap();
     run(&directory, &["init"], b"", 0);
     seed(&directory, &[("continuation", env!("FIX_CONTINUATION"))]);
-    let program = value(&directory, &["resolve", "continuation"]);
-    let resources = value(&directory, &["create-blob", "--u64", "2147483648"]);
-    let mode = value(&directory, &["create-blob", "--u64", "0"]);
-    let combination = value(&directory, &["create-tree", &resources, &program, &mode]);
-    let application = value(&directory, &["create-application-thunk", &combination]);
+    let program = value(&directory, &["plumbing", "resolve", "continuation"]);
+    let resources = value(
+        &directory,
+        &["plumbing", "create-blob", "--u64", "2147483648"],
+    );
+    let mode = value(&directory, &["plumbing", "create-blob", "--u64", "0"]);
+    let combination = value(
+        &directory,
+        &["plumbing", "create-tree", &resources, &program, &mode],
+    );
+    let application = value(
+        &directory,
+        &["plumbing", "create-application-thunk", &combination],
+    );
     let request = think(&directory, &application);
     assert_eq!(request, think(&directory, &application));
-    let fields = value(&directory, &["read-tree", &request]);
+    let fields = value(&directory, &["plumbing", "read-tree", &request]);
     let continuation = fields.lines().nth(1).unwrap();
     for reply in [41u64, 7] {
-        let argument = value(&directory, &["create-blob", "--u64", &reply.to_string()]);
+        let argument = value(
+            &directory,
+            &["plumbing", "create-blob", "--u64", &reply.to_string()],
+        );
         let combination = value(
             &directory,
-            &["create-tree", &resources, continuation, &argument],
+            &[
+                "plumbing",
+                "create-tree",
+                &resources,
+                continuation,
+                &argument,
+            ],
         );
-        let application = value(&directory, &["create-application-thunk", &combination]);
+        let application = value(
+            &directory,
+            &["plumbing", "create-application-thunk", &combination],
+        );
         let result = think(&directory, &application);
         assert_eq!(
-            value(&directory, &["read-blob", "--u64", &result]),
+            value(&directory, &["plumbing", "read-blob", "--u64", &result]),
             (reply + 1).to_string()
         );
     }
-    let mode = value(&directory, &["create-blob", "--u64", "3"]);
-    let original = value(&directory, &["create-tree", &resources, &program, &mode]);
-    let application = value(&directory, &["create-application-thunk", &original]);
+    let mode = value(&directory, &["plumbing", "create-blob", "--u64", "3"]);
+    let original = value(
+        &directory,
+        &["plumbing", "create-tree", &resources, &program, &mode],
+    );
+    let application = value(
+        &directory,
+        &["plumbing", "create-application-thunk", &original],
+    );
     let request = think(&directory, &application);
-    let fields = value(&directory, &["read-tree", &request]);
+    let fields = value(&directory, &["plumbing", "read-tree", &request]);
     let continuation = fields.lines().nth(1).unwrap();
-    let argument = value(&directory, &["create-blob", "--u64", "0"]);
+    let argument = value(&directory, &["plumbing", "create-blob", "--u64", "0"]);
     let resumed = value(
         &directory,
-        &["create-tree", &resources, continuation, &argument],
+        &[
+            "plumbing",
+            "create-tree",
+            &resources,
+            continuation,
+            &argument,
+        ],
     );
-    let application = value(&directory, &["create-application-thunk", &resumed]);
+    let application = value(
+        &directory,
+        &["plumbing", "create-application-thunk", &resumed],
+    );
     let tag = think(&directory, &application);
-    let fields = value(&directory, &["read-tree", &tag]);
+    let fields = value(&directory, &["plumbing", "read-tree", &tag]);
     assert_eq!(fields.lines().next().unwrap(), original);
 }

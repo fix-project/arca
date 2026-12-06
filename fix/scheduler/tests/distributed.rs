@@ -113,14 +113,14 @@ fn sign_seed(directory: &Path, agent: &Agent, sign_on_import: bool) {
         String::from_utf8_lossy(&imported.stderr)
     );
     if !sign_on_import {
-        assert!(!command(&["read-tree", "add"]).status.success());
+        assert!(!command(&["plumbing", "read-tree", "add"]).status.success());
         let signed = command(&["sign", "add"]);
         assert!(
             signed.status.success(),
             "{}",
             String::from_utf8_lossy(&signed.stderr)
         );
-        assert!(command(&["read-tree", "add"]).status.success());
+        assert!(command(&["plumbing", "read-tree", "add"]).status.success());
         let signed = command(&["sign", "--all"]);
         assert!(
             signed.status.success(),
@@ -141,7 +141,7 @@ fn run(
     source: &Path,
     agent: &Agent,
     request: Handle,
-    remote: Option<&str>,
+    remote: Option<(&str, &str)>,
 ) -> std::process::Output {
     run_with_jobs(source, agent, request, remote, 2)
 }
@@ -150,20 +150,27 @@ fn run_with_jobs(
     source: &Path,
     agent: &Agent,
     request: Handle,
-    remote: Option<&str>,
+    remote: Option<(&str, &str)>,
     jobs: u64,
 ) -> std::process::Output {
-    Command::new(fixture(env!("FIX")))
+    let mut command = Command::new(fixture(env!("FIX")));
+    if let Some((name, address)) = remote {
+        command
+            .arg("--config")
+            .arg(format!("remote.{name}.url={address}"));
+    }
+    command
         .args([
-            "--summarize",
-            "--memory",
-            "4096",
-            "-j",
-            &jobs.to_string(),
+            "--config",
+            "summarize=true",
+            "--config",
+            "memory=4096",
+            "--config",
+            &format!("jobs={jobs}"),
+            "plumbing",
             "schedule",
         ])
         .arg(request.to_string())
-        .args(remote.into_iter().flat_map(|remote| ["--remote", remote]))
         .current_dir(source)
         .env("SSH_AUTH_SOCK", &agent.socket)
         .env("FIX_CONFIG_DIR", source.join("user"))
@@ -194,13 +201,13 @@ fn start_worker(
 ) -> (Worker, String) {
     let mut child = Command::new(fixture(env!("FIX")))
         .args([
+            "--config",
+            &format!("memory={memory}"),
+            "--config",
+            &format!("jobs={jobs}"),
             "serve",
             "--listen",
             "127.0.0.1:0",
-            "--memory",
-            &memory.to_string(),
-            "-j",
-            &jobs.to_string(),
         ])
         .current_dir(worker_dir)
         .env("SSH_AUTH_SOCK", &worker_agent.socket)
@@ -332,7 +339,7 @@ fn remote_evaluation_requires_trust_and_returns_a_coupon_for_the_original_input(
         &source_dir,
         &client_agent,
         request,
-        Some(&format!("worker=tcp://{address}")),
+        Some(("worker", &format!("tcp://{address}"))),
     );
     let coupon = returned(&source, result);
     assert!(
@@ -850,7 +857,7 @@ fn locally_placed_applications_use_remote_memory_when_admission_is_blocked() {
             &local_dir,
             &agent,
             request,
-            Some(&format!("spare=tcp://{address}")),
+            Some(("spare", &format!("tcp://{address}"))),
         );
         let diagnostics = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{diagnostics}");

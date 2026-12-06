@@ -51,12 +51,10 @@ to list them or `fix pull bootstrap compile compile` to create a local label.
 configuration, so moving a label does not change the defaults. Hint is the
 seed's default scheduler. Use
 `fix config scheduler serial` to select a local label in the current repository.
-Command-line options such as `--scheduler` take precedence. Bootstrap backing
+Invocation overrides such as `--config scheduler=serial` take precedence. Bootstrap backing
 data is available to every repository when a configured program is persisted.
 A home repository is optional; create one with `fix init` in your home directory
 and add it as an ordinary `file://` remote where needed.
-Use `--unsigned` only for isolated staging builds. Their Tags and coupons need
-signatures before normal use.
 
 ## Clone and evaluate remotely
 

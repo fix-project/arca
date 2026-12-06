@@ -76,7 +76,9 @@ pub fn run(
         let progress = work(graph, policy, &mut tasks)?
             | crate::remote::server::work(policy, Some(graph), &mut requests)?;
         if let core::task::Poll::Ready(value) = result.poll() {
-            return value;
+            let value = value?;
+            policy.complete(&value)?;
+            return Ok(value);
         }
         if !progress && !result.is_ready() {
             notification.wait()?;
@@ -103,7 +105,9 @@ pub fn run_inline(
         return serving(load(policy, &input), policy, io)?;
     }
     let node = operation(&capture(mode)?, &input)?;
-    serving(node.dispatch(policy), policy, io)?
+    let result = serving(node.dispatch(policy), policy, io)??;
+    policy.complete(&result)?;
+    Ok(result)
 }
 
 fn serving<F: core::future::Future>(

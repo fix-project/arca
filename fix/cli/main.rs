@@ -1,13 +1,14 @@
 mod repl;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use fix::Thunk;
+use fixcli::shell::{Blob, Object, Tree};
 use fixcli::{
-    Memoization, Options, Shell as Client, commands,
-    configuration::{self, ConfigCommand, RemoteCommand, TrustCommand},
+    Options, Shell as Client, commands,
+    configuration::{self, ConfigCommand, Overrides, RemoteCommand, TrustCommand},
     expressions::{Expressions, Value},
 };
 use std::{
+    collections::BTreeMap,
     env,
     io::Write,
     path::{Path, PathBuf},
@@ -33,94 +34,22 @@ struct Cli {
 }
 
 #[derive(Args)]
-#[command(next_help_heading = "Global options")]
+#[command(next_help_heading = "Invocation options")]
 struct Global {
     /// Change to DIR first (repeatable).
-    #[arg(short = 'C', value_name = "DIR", global = true)]
+    #[arg(short = 'C', value_name = "DIR")]
     directories: Vec<PathBuf>,
     /// Label the result.
-    #[arg(short, long, value_name = "NAME", global = true)]
+    #[arg(short, long, value_name = "NAME")]
     label: Option<String>,
     /// Bind NAME to the value of EXPRESSION (repeatable).
-    #[arg(short, long = "bind", value_name = "NAME=EXPRESSION", value_parser = binding, global = true)]
+    #[arg(short, long = "bind", value_name = "NAME=EXPRESSION", value_parser = binding)]
     bindings: Vec<(String, String)>,
-    /// Application workers; 0 disables local applications [default: all CPUs]
-    #[arg(short, long, value_name = "N", env = "FIX_JOBS", global = true)]
-    jobs: Option<usize>,
-    /// Write a time-weighted guest call graph in Linux perf.data format.
-    #[arg(long, value_name = "PATH", global = true)]
-    perf: Option<PathBuf>,
-    /// VM memory budget in MiB, a power of two.
-    #[arg(long, value_name = "MIB", global = true)]
-    memory: Option<usize>,
-    /// Persist coupons: auto, always, or never.
-    #[arg(long, value_name = "MODE", default_value_t = Memoization::Auto, global = true)]
-    memoize: Memoization,
-    /// SSH session creation ID (32 hexadecimal digits).
-    #[arg(long, global = true)]
-    session_id: Option<String>,
-    /// Join the existing repository session and use its settings.
-    #[arg(long, global = true)]
-    join: bool,
-    /// Scheduler Runnable.
-    #[arg(long, value_name = "NAME", env = "FIX_SCHEDULER", global = true)]
-    scheduler: Option<String>,
-    /// Parser Runnable.
-    #[arg(long, value_name = "NAME", global = true)]
-    parser: Option<String>,
-    /// Compiler Runnable.
-    #[arg(long, value_name = "NAME", global = true)]
-    compiler: Option<String>,
-    /// Add or override a remote for this command (repeatable).
-    #[arg(long = "remote", value_name = "NAME=URL", value_parser = configuration::remote_argument, global = true)]
-    remotes: Vec<fixrepository::Remote>,
-    /// Select a Fix scheduler name for one remote during this command.
-    #[arg(long = "remote-scheduler", value_name = "REMOTE=FIX_NAME", value_parser = configuration::remote_name_argument, global = true)]
-    remote_schedulers: Vec<(String, String)>,
-    /// Override signing identities with public keys or public-key files (repeatable).
-    #[arg(long = "identity", value_name = "KEY", global = true)]
-    identities: Vec<String>,
-    /// Use an unsigned staging repository for bootstrap builds.
-    #[arg(long, env = "FIX_UNSIGNED", global = true)]
-    unsigned: bool,
-    /// Report evaluation timings on stderr.
-    #[arg(long, global = true)]
+    /// Override a setting before the command (repeatable).
+    #[arg(long = "config", value_name = "KEY=VALUE", value_parser = configuration::override_argument)]
+    settings: Vec<(String, String)>,
+    #[arg(skip)]
     profile: bool,
-    /// Print full Fix handles instead of friendly display names.
-    #[arg(long, global = true)]
-    no_abbrev: bool,
-    /// Print a per-machine resource summary after evaluation.
-    #[arg(long, global = true)]
-    summarize: bool,
-}
-
-#[derive(Args)]
-#[group(multiple = false)]
-struct TransferMode {
-    /// Evaluate a shallow Encode and store the resulting Ref (default).
-    #[arg(long)]
-    shallow: bool,
-    /// Evaluate a strict Encode and store the resulting Object.
-    #[arg(long)]
-    strict: bool,
-    /// Preserve the value and load its backing without evaluating it.
-    #[arg(long)]
-    exact: bool,
-}
-impl TransferMode {
-    fn resolve(&self, operation: &str) -> Result<fixcli::remotes::Mode> {
-        use fixcli::remotes::Mode;
-        let selected = if self.shallow {
-            Some(Mode::Shallow)
-        } else if self.strict {
-            Some(Mode::Strict)
-        } else if self.exact {
-            Some(Mode::Exact)
-        } else {
-            None
-        };
-        Mode::configured(operation, selected)
-    }
 }
 
 #[derive(Subcommand)]
@@ -138,11 +67,14 @@ enum Command {
         #[arg(long, value_name = "HOST:PORT", required_unless_present = "stdio")]
         listen: Option<String>,
         /// Speak the Fix protocol over standard input and output (for SSH).
-        #[arg(long, conflicts_with = "listen")]
+        #[arg(long, conflicts_with = "listen", hide = true)]
         stdio: bool,
+        #[arg(long, requires = "stdio", value_parser = session_id, hide = true)]
+        session_id: Option<[u8; 16]>,
     },
     /// Read and evaluate low-level Fix expressions interactively.
     Repl,
+    /// List or configure repository remotes.
     #[command(subcommand)]
     Remote(RemoteCommand),
     /// Read or edit user or repository settings.
@@ -153,12 +85,9 @@ enum Command {
         /// Use this repository's configuration.
         #[arg(long)]
         local: bool,
-        #[arg(long, value_name = "KEY", conflicts_with_all = ["unset", "list"])]
-        get: Option<String>,
-        #[arg(long, value_name = "KEY", conflicts_with_all = ["get", "list"])]
+        /// Clear a setting at the selected scope.
+        #[arg(long, value_name = "KEY", conflicts_with = "arguments")]
         unset: Option<String>,
-        #[arg(long, conflicts_with_all = ["get", "unset"])]
-        list: bool,
         /// KEY [VALUE]: read or set a setting.
         #[arg(num_args = 0..=2)]
         arguments: Vec<String>,
@@ -172,8 +101,6 @@ enum Command {
         source: Option<String>,
         #[arg(requires = "source")]
         destination: Option<String>,
-        #[command(flatten)]
-        mode: TransferMode,
     },
     /// Realize local labels and publish them to an SSH or file remote.
     Push {
@@ -181,42 +108,19 @@ enum Command {
         source: Option<String>,
         #[arg(requires = "source")]
         destination: Option<String>,
-        #[command(flatten)]
-        mode: TransferMode,
     },
+    /// Manage trusted keys, compilers, taggers, and signing identities.
     #[command(subcommand)]
     Trust(TrustCommand),
-    /// Evaluate an expression.
-    Eval {
-        expression: String,
-        /// Wrap the input Thunk in a strict Encode before evaluating it.
-        #[arg(long)]
-        encode: bool,
-    },
-    /// Take one Think step.
-    Think { expression: String },
-    /// Compile a Wasm module with `compile`.
-    Compile {
-        expression: String,
-        /// Number of C translation units [default: one per 128 KiB of Wasm]
-        units: Option<u64>,
-        /// Memory budget for the compile wrapper, in MiB [default: scales with unit count]
-        #[arg(long, value_name = "MIB", value_parser = clap::value_parser!(u64).range(1..=(u64::MAX >> 20)))]
-        compile_memory: Option<u64>,
-        /// Memory budget per wasm2c invocation, in MiB [default: scales with module size]
-        #[arg(long, value_name = "MIB", value_parser = clap::value_parser!(u64).range(1..=(u64::MAX >> 20)))]
-        wasm2c_memory: Option<u64>,
-        /// Memory budget per Clang invocation, including linking, in MiB
-        #[arg(long, value_name = "MIB", value_parser = clap::value_parser!(u64).range(1..=(u64::MAX >> 20)))]
-        clang_memory: Option<u64>,
-    },
+    /// Evaluate an expression recursively (`-` reads a script from stdin).
+    Eval { expression: String },
+    /// Write a Blob's bytes or a Tree's child handles.
+    Read { expression: String },
     /// Record or list where Todo values can be fetched.
     #[command(subcommand)]
     Todo(Todo),
     /// Parse a script (`-` for stdin) without evaluating it.
     Parse { file: String },
-    /// Parse and evaluate a script (`-` for stdin).
-    Run { file: String },
     /// Write the objects reachable from expressions to an archive.
     Export {
         /// Export EXPRESSION's handle without its data.
@@ -227,10 +131,19 @@ enum Command {
         /// More values to export.
         expressions: Vec<String>,
     },
-    /// Write a Flatware tree to PATH.
-    FlatwareExport { expression: String, path: PathBuf },
+    /// Import or export Flatware filesystem descriptors.
+    #[command(subcommand)]
+    Flatware(Flatware),
     #[command(flatten)]
-    Plumbing(commands::Plumbing),
+    Storage(commands::StorageCommand),
+}
+
+#[derive(Subcommand)]
+enum Flatware {
+    /// Snapshot a host file, directory, or symlink.
+    Import { path: PathBuf, name: Option<String> },
+    /// Write a Flatware descriptor to a host path.
+    Export { expression: String, path: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -264,70 +177,55 @@ fn is_command(argument: &str) -> bool {
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
 }
 
-fn hex_session_id(text: &str, id: &mut [u8; 16]) -> Result<()> {
-    if text.len() != 32 {
+fn session_id(text: &str) -> std::result::Result<[u8; 16], String> {
+    let mut id = [0; 16];
+    if text.len() != 32 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("session ID must contain 32 hexadecimal digits".into());
     }
     for (byte, pair) in id.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
     }
-    Ok(())
+    Ok(id)
 }
 
 impl Global {
-    fn options(&self) -> Result<Options> {
-        let settings = configuration::settings()?;
+    fn settings(overrides: &Overrides) -> Result<BTreeMap<String, String>> {
+        let environment = [
+            ("jobs", env::var("FIX_JOBS").ok()),
+            ("scheduler", env::var("FIX_SCHEDULER").ok()),
+        ];
+        configuration::settings_with(
+            environment
+                .iter()
+                .filter_map(|(key, value)| value.as_deref().map(|value| (*key, value)))
+                .chain(
+                    overrides
+                        .settings
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str())),
+                ),
+        )
+    }
+
+    fn options(
+        overrides: Overrides,
+        settings: &BTreeMap<String, String>,
+        session_id: Option<[u8; 16]>,
+    ) -> Result<Options> {
         Ok(Options {
             executable: env::current_exe()?,
-            scheduler: self
-                .scheduler
-                .clone()
-                .or_else(|| settings.get("scheduler").cloned())
-                .unwrap_or_else(|| "scheduler".into()),
-            parser: self
-                .parser
-                .clone()
-                .or_else(|| settings.get("parser").cloned())
-                .unwrap_or_else(|| "fix-parser".into()),
-            compiler: self
-                .compiler
-                .clone()
-                .or_else(|| settings.get("compiler").cloned())
-                .unwrap_or_else(|| "compile".into()),
-            remotes: self.remotes.clone(),
-            remote_schedulers: self.remote_schedulers.clone(),
-            identities: self
-                .identities
-                .iter()
-                .map(|identity| fixcertificates::linux::key(identity))
-                .collect::<std::result::Result<_, _>>()?,
-            unsigned: self.unsigned,
-            jobs: match self.jobs {
-                Some(jobs) => jobs,
-                None => {
-                    configuration::jobs(settings.get("jobs").map(String::as_str).unwrap_or("auto"))?
-                }
-            },
-            memory_mib: match self.memory {
-                Some(memory) => configuration::memory(&memory.to_string())?,
-                None => configuration::memory(
-                    settings
-                        .get("memory")
-                        .map(String::as_str)
-                        .unwrap_or("16384"),
-                )?,
-            },
-            memoize: self.memoize,
-            session_id: self
-                .session_id
-                .as_ref()
-                .map(|text| {
-                    let mut id = [0; 16];
-                    hex_session_id(text, &mut id)?;
-                    Ok::<_, Box<dyn std::error::Error>>(id)
-                })
-                .transpose()?,
-            join_session: self.join,
+            scheduler: settings["scheduler"].clone(),
+            parser: settings["parser"].clone(),
+            compiler: settings["compiler"].clone(),
+            remotes: overrides.remotes,
+            remote_schedulers: overrides.remote_schedulers,
+            identities: overrides.identities,
+            unsigned: env::var_os("FIX_UNSIGNED")
+                .is_some_and(|value| value == "true" || value == "1"),
+            jobs: configuration::jobs(&settings["jobs"])?,
+            memory_mib: configuration::memory(&settings["memory"])?,
+            session_id,
+            join_session: overrides.join,
             ..Options::default()
         })
     }
@@ -366,9 +264,14 @@ fn one(expressions: &mut Expressions, source: &str) -> Result<Value> {
     Ok(expressions.arguments(&[source.to_owned()])?.remove(0))
 }
 
+fn stdin_script(expressions: &mut Expressions) -> Result<Value> {
+    let source = std::io::read_to_string(std::io::stdin())?;
+    Ok(expressions.parse(&source, &env::current_dir()?)?)
+}
+
 fn run() -> Result<u8> {
     let Cli {
-        global,
+        mut global,
         command,
         expression,
     } = Cli::parse();
@@ -376,17 +279,24 @@ fn run() -> Result<u8> {
         let kernel = std::sync::Arc::from(&include_bytes!(env!("FIX_KERNEL"))[..]);
         return Ok(unsafe { vmm::service::run_owner(kernel, lock_fd, listen_fd) }?);
     }
-    common::progress::summarize(global.summarize);
-    common::progress::abbreviate(!global.no_abbrev);
     for directory in &global.directories {
         env::set_current_dir(directory)?;
     }
-    if global.unsigned {
-        unsafe {
-            env::set_var("FIX_UNSIGNED", "true");
+    let has_overrides = !global.settings.is_empty();
+    let overrides = Overrides::parse(std::mem::take(&mut global.settings))?;
+    let settings = if matches!(&command, Some(Command::Config { .. })) {
+        if has_overrides {
+            return Err("use the config command to manage saved settings".into());
         }
-    }
-    let perf = global
+        BTreeMap::new()
+    } else {
+        let settings = Global::settings(&overrides)?;
+        global.profile = settings["profile"].parse()?;
+        common::progress::summarize(settings["summarize"].parse()?);
+        common::progress::abbreviate(settings["abbreviate"].parse()?);
+        settings
+    };
+    let perf = overrides
         .perf
         .as_ref()
         .map(fixcli::PerfCapture::start)
@@ -395,14 +305,15 @@ fn run() -> Result<u8> {
         &command,
         Some(
             Command::Eval { .. }
-                | Command::Think { .. }
-                | Command::Compile { .. }
-                | Command::Run { .. }
+                | Command::Read { .. }
+                | Command::Storage(commands::StorageCommand::Plumbing(
+                    commands::Plumbing::Think(_)
+                ))
         )
     ) || command.is_none() && expression.is_some();
     let progress = evaluation
         .then(|| common::progress::Progress::advised(global.label.as_deref().unwrap_or_default()));
-    let result = run_command(global, command, expression);
+    let result = run_command(global, command, expression, overrides, &settings);
     if let Some(progress) = progress
         && matches!(result, Ok(0))
     {
@@ -414,11 +325,21 @@ fn run() -> Result<u8> {
     result
 }
 
-fn run_command(global: Global, command: Option<Command>, expression: Option<String>) -> Result<u8> {
+fn run_command(
+    global: Global,
+    command: Option<Command>,
+    expression: Option<String>,
+    overrides: Overrides,
+    settings: &BTreeMap<String, String>,
+) -> Result<u8> {
     let options = if matches!(&command, Some(Command::Config { .. })) {
         Options::default()
     } else {
-        global.options()?
+        let session_id = match &command {
+            Some(Command::Serve { session_id, .. }) => *session_id,
+            _ => None,
+        };
+        Global::options(overrides, settings, session_id)?
     };
     let bindings = global.bindings.clone();
     let Some(command) = command else {
@@ -440,7 +361,7 @@ fn run_command(global: Global, command: Option<Command>, expression: Option<Stri
             command,
             Command::Init
                 | Command::Bootstrap { .. }
-                | Command::Plumbing(_)
+                | Command::Storage(_)
                 | Command::Remote(_)
                 | Command::Config { .. }
                 | Command::Clone { .. }
@@ -448,6 +369,7 @@ fn run_command(global: Global, command: Option<Command>, expression: Option<Stri
                 | Command::Push { .. }
                 | Command::Trust(_)
                 | Command::Serve { .. }
+                | Command::Flatware(Flatware::Import { .. })
         )
     {
         return Err("this command takes no -b bindings".into());
@@ -463,9 +385,10 @@ fn run_command(global: Global, command: Option<Command>, expression: Option<Stri
                 | Command::Pull { .. }
                 | Command::Push { .. }
                 | Command::Trust(_)
+                | Command::Read { .. }
                 | Command::Todo(_)
                 | Command::Export { .. }
-                | Command::FlatwareExport { .. }
+                | Command::Flatware(Flatware::Export { .. })
                 | Command::Repl
                 | Command::Serve { .. }
         )
@@ -474,58 +397,42 @@ fn run_command(global: Global, command: Option<Command>, expression: Option<Stri
     }
     match command {
         Command::Worker { .. } => unreachable!(),
-        Command::Serve { listen, stdio } => {
+        Command::Serve { listen, stdio, .. } => {
             global.open(options)?.serve(listen.as_deref(), stdio)?;
             Ok(0)
         }
         Command::Repl => repl::run(global.open(options)?, bindings),
-        Command::Eval { ref expression, .. }
-        | Command::Think { ref expression }
-        | Command::Compile { ref expression, .. } => {
+        Command::Eval { expression } => {
             let mut client = global.open(options)?;
             let mut expressions = Expressions::new(&mut client, bindings);
-            let input = one(&mut expressions, expression)?;
-            let value = match command {
-                Command::Eval { encode, .. } => {
-                    let input = if encode {
-                        Thunk::try_from(input)
-                            .map_err(fixcli::Error::from)?
-                            .strict()
-                            .into_value()
-                    } else {
-                        input
-                    };
-                    input.eval()?
-                }
-                Command::Think { .. } => client.think(&input)?,
-                Command::Compile {
-                    units,
-                    compile_memory,
-                    wasm2c_memory,
-                    clang_memory,
-                    ..
-                } => {
-                    let input = if input.value_type() == fix::ValueType::Thunk {
-                        Thunk::try_from(input)
-                            .map_err(fixcli::Error::from)?
-                            .strict()
-                            .into_value()
-                    } else {
-                        input
-                    };
-                    client.compilation(
-                        &input,
-                        fixcli::CompilationOptions {
-                            units,
-                            memory: compile_memory.map(|mib| mib << 20),
-                            wasm2c_memory: wasm2c_memory.map(|mib| mib << 20),
-                            clang_memory: clang_memory.map(|mib| mib << 20),
-                        },
-                    )?
-                }
-                _ => unreachable!(),
+            let input = if expression == "-" {
+                stdin_script(&mut expressions)?
+            } else {
+                one(&mut expressions, &expression)?
             };
-            global.finish(&mut client, &value)
+            global.finish(&mut client, &input.eval()?)
+        }
+        Command::Read { expression } => {
+            let mut client = global.open(options)?;
+            let mut expressions = Expressions::new(&mut client, bindings);
+            let value = one(&mut expressions, &expression)?;
+            let mut stdout = std::io::stdout().lock();
+            let data_type = Object::try_from(&value)
+                .map_err(fixcli::Error::from)?
+                .data_type();
+            match data_type {
+                fix::DataType::Blob => {
+                    let blob = Blob::try_from(value).map_err(fixcli::Error::from)?;
+                    stdout.write_all(&blob.to_vec()?)?;
+                }
+                fix::DataType::Tree => {
+                    for child in Tree::try_from(value).map_err(fixcli::Error::from)? {
+                        writeln!(stdout, "{}", client.save(&child?)?)?;
+                    }
+                }
+            }
+            stdout.flush()?;
+            Ok(0)
         }
         Command::Todo(todo) => {
             let mut client = global.open(options)?;
@@ -555,20 +462,15 @@ fn run_command(global: Global, command: Option<Command>, expression: Option<Stri
                 }
             }
         }
-        Command::Parse { ref file } | Command::Run { ref file } => {
+        Command::Parse { file } => {
             let mut client = global.open(options)?;
             let mut expressions = Expressions::new(&mut client, bindings);
             let parsed = if file == "-" {
-                let source = std::io::read_to_string(std::io::stdin())?;
-                expressions.parse(&source, &env::current_dir()?)?
+                stdin_script(&mut expressions)?
             } else {
-                expressions.parse_script(Path::new(file))?
+                expressions.parse_script(Path::new(&file))?
             };
-            let value = match command {
-                Command::Run { .. } => parsed.eval()?,
-                _ => parsed,
-            };
-            global.finish(&mut client, &value)
+            global.finish(&mut client, &parsed)
         }
         Command::Export {
             without_backing,
@@ -583,7 +485,11 @@ fn run_command(global: Global, command: Option<Command>, expression: Option<Stri
             commands::visit(&roots, &excluded, true, Some(&archive), &options)?;
             Ok(0)
         }
-        Command::FlatwareExport { expression, path } => {
+        Command::Flatware(Flatware::Import { path, name }) => {
+            commands::flatware_import(&path, name, &global.label, &options)?;
+            Ok(0)
+        }
+        Command::Flatware(Flatware::Export { expression, path }) => {
             let mut client = global.open(options)?;
             let mut expressions = Expressions::new(&mut client, bindings);
             let tree = handles(&mut expressions, &[expression])?.remove(0);
@@ -597,21 +503,18 @@ fn run_command(global: Global, command: Option<Command>, expression: Option<Stri
         Command::Config {
             global,
             local,
-            get,
             unset,
-            list,
             arguments,
         } => {
-            let command = match (get, unset, list, arguments.as_slice()) {
-                (Some(key), None, false, []) => ConfigCommand::Get { key },
-                (None, Some(key), false, []) => ConfigCommand::Unset { key },
-                (None, None, true, []) | (None, None, false, []) => ConfigCommand::List,
-                (None, None, false, [key]) => ConfigCommand::Get { key: key.clone() },
-                (None, None, false, [key, value]) => ConfigCommand::Set {
+            let command = match (unset, arguments.as_slice()) {
+                (Some(key), _) => ConfigCommand::Unset { key },
+                (None, []) => ConfigCommand::List,
+                (None, [key]) => ConfigCommand::Get { key: key.clone() },
+                (None, [key, value]) => ConfigCommand::Set {
                     key: key.clone(),
                     value: value.clone(),
                 },
-                _ => return Err("invalid fix config arguments; see 'fix config --help'".into()),
+                _ => unreachable!(),
             };
             configuration::config(global, local, command)?;
             Ok(0)
@@ -629,14 +532,13 @@ fn run_command(global: Global, command: Option<Command>, expression: Option<Stri
             remote,
             source,
             destination,
-            mode,
         } => {
             fixcli::remotes::pull(
                 &mut global.open(options)?,
                 remote.as_deref(),
                 source.as_deref(),
                 destination.as_deref(),
-                mode.resolve("pull")?,
+                settings["pull.mode"].parse()?,
             )?;
             Ok(0)
         }
@@ -644,14 +546,13 @@ fn run_command(global: Global, command: Option<Command>, expression: Option<Stri
             remote,
             source,
             destination,
-            mode,
         } => {
             fixcli::remotes::push(
                 &mut global.open(options)?,
                 &remote,
                 source.as_deref(),
                 destination.as_deref(),
-                mode.resolve("push")?,
+                settings["push.mode"].parse()?,
             )?;
             Ok(0)
         }
@@ -695,7 +596,7 @@ fn run_command(global: Global, command: Option<Command>, expression: Option<Stri
                 Err(error) => return Err(error.into()),
             }
             commands::run(
-                commands::Plumbing::Import {
+                commands::StorageCommand::Import {
                     archive: seed,
                     sign: !options.unsigned,
                 },
@@ -708,8 +609,8 @@ fn run_command(global: Global, command: Option<Command>, expression: Option<Stri
             configuration::autoconfigure(&fixrepository::Repository::open(".fix")?)?;
             Ok(0)
         }
-        Command::Plumbing(plumbing) => Ok(commands::run(
-            plumbing,
+        Command::Storage(command) => Ok(commands::run(
+            command,
             global.label,
             options,
             global.profile,

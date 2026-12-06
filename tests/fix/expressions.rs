@@ -116,36 +116,54 @@ input = @file("input.bin")
     )
     .unwrap();
     let parsed = expression(&directory, &["parse", "recipes/programλ.fix"]);
-    assert_eq!(value(&directory, &["get-type", &parsed]), "encode");
+    assert_eq!(
+        value(&directory, &["plumbing", "get-type", &parsed]),
+        "encode"
+    );
     let result = expression(
         &directory,
         &[
-            "-j",
-            "2",
-            "--memory",
-            "4096",
+            "--config",
+            "jobs=2",
+            "--config",
+            "memory=4096",
             "-l",
             "result",
             "eval",
             &handle(&parsed),
         ],
     );
-    assert_eq!(value(&directory, &["resolve", "result"]), result);
     assert_eq!(
-        expression(&directory, &["run", "recipes/programλ.fix"]),
+        value(&directory, &["plumbing", "resolve", "result"]),
         result
     );
-    let fields = value(&directory, &["read-tree", &result]);
+    assert_eq!(
+        expression(&directory, &["eval", r#"@script("recipes/programλ.fix")"#]),
+        result
+    );
+    assert_eq!(
+        text(run(
+            &directory,
+            &["eval", "-"],
+            "program = @script(\"recipes/programλ.fix\")\nprogram\n".as_bytes(),
+            0,
+        )),
+        result
+    );
+    let fields = value(&directory, &["plumbing", "read-tree", &result]);
     let fields: Vec<_> = fields.lines().collect();
     assert_eq!(
-        run(&directory, &["read-blob", fields[0]], b"", 0),
+        run(&directory, &["plumbing", "read-blob", fields[0]], b"", 0),
         [0, 255, 42]
     );
     assert_eq!(
-        run(&directory, &["read-blob", fields[1]], b"", 0),
+        run(&directory, &["plumbing", "read-blob", fields[1]], b"", 0),
         b"@\"literal\" $literal"
     );
-    assert_eq!(value(&directory, &["read-blob", "--u64", fields[2]]), "42");
+    assert_eq!(
+        value(&directory, &["plumbing", "read-blob", "--u64", fields[2]]),
+        "42"
+    );
 }
 
 #[test]
@@ -190,39 +208,45 @@ inherited = @script("modules/value.fix")
             "recipes/main.fix",
         ],
     );
-    let fields = value(&directory, &["read-tree", &parsed]);
+    let fields = value(&directory, &["plumbing", "read-tree", &parsed]);
     let fields: Vec<_> = fields.lines().collect();
-    assert_eq!(value(&directory, &["get-type", fields[0]]), "encode");
-    let result = expression(&directory, &["-j", "2", "eval", &handle(&parsed)]);
-    let fields = value(&directory, &["read-tree", &result]);
+    assert_eq!(
+        value(&directory, &["plumbing", "get-type", fields[0]]),
+        "encode"
+    );
+    let result = expression(
+        &directory,
+        &["--config", "jobs=2", "eval", &handle(&parsed)],
+    );
+    let fields = value(&directory, &["plumbing", "read-tree", &result]);
     let fields: Vec<_> = fields.lines().collect();
     assert_eq!(fields[0], fields[2]);
     assert_eq!(
-        run(&directory, &["read-blob", fields[1]], b"", 0),
+        run(&directory, &["plumbing", "read-blob", fields[1]], b"", 0),
         b"outside"
     );
-    let imported = value(&directory, &["read-tree", fields[0]]);
+    let imported = value(&directory, &["plumbing", "read-tree", fields[0]]);
     let imported: Vec<_> = imported.lines().collect();
     assert_eq!(
-        run(&directory, &["read-blob", imported[0]], b"", 0),
+        run(&directory, &["plumbing", "read-blob", imported[0]], b"", 0),
         b"inside"
     );
     assert_eq!(
-        run(&directory, &["read-blob", imported[1]], b"", 0),
+        run(&directory, &["plumbing", "read-blob", imported[1]], b"", 0),
         b"module payload"
     );
     assert_eq!(
-        run(&directory, &["read-blob", imported[2]], b"", 0),
+        run(&directory, &["plumbing", "read-blob", imported[2]], b"", 0),
         b"outside"
     );
-    let inherited = value(&directory, &["read-tree", fields[3]]);
+    let inherited = value(&directory, &["plumbing", "read-tree", fields[3]]);
     let inherited: Vec<_> = inherited.lines().collect();
     assert_eq!(
-        run(&directory, &["read-blob", inherited[2]], b"", 0),
+        run(&directory, &["plumbing", "read-blob", inherited[2]], b"", 0),
         b"global"
     );
     assert_eq!(
-        run(&directory, &["read-blob", fields[4]], b"", 0),
+        run(&directory, &["plumbing", "read-blob", fields[4]], b"", 0),
         b"caller file"
     );
     std::fs::write(directory.join("recipes/a.fix"), "@script(\"b.fix\")\n").unwrap();
@@ -236,7 +260,10 @@ fn expressions_are_used_for_cli_values_and_script_arguments() {
     let directory = Directory::new("expressions");
     bootstrap(&directory, &[("identity", env!("FIX_IDENTITY"))]);
     let number = expression(&directory, &["42u64"]);
-    assert_eq!(value(&directory, &["read-blob", "--u64", &number]), "42");
+    assert_eq!(
+        value(&directory, &["plumbing", "read-blob", "--u64", &number]),
+        "42"
+    );
     std::fs::create_dir(directory.join("recipes")).unwrap();
     std::fs::write(directory.join("recipes/input.bin"), b"local input").unwrap();
     std::fs::write(directory.join("recipes/leaf.fix"), "$message\n").unwrap();
@@ -262,15 +289,21 @@ fn expressions_are_used_for_cli_values_and_script_arguments() {
             "@script(\"recipes/main.fix\" 7u64 message=\"outer\")",
         ],
     );
-    let fields = value(&directory, &["read-tree", &result]);
+    let fields = value(&directory, &["read", r#"@label("result")"#]);
     let fields: Vec<_> = fields.lines().collect();
-    assert_eq!(value(&directory, &["read-blob", "--u64", fields[0]]), "7");
+    assert_eq!(
+        value(&directory, &["plumbing", "read-blob", "--u64", fields[0]]),
+        "7"
+    );
     for (field, expected) in
         fields[1..]
             .iter()
             .zip([b"outer".as_slice(), b"outer", b"inner", b"local input"])
     {
-        assert_eq!(run(&directory, &["read-blob", field], b"", 0), expected);
+        assert_eq!(
+            run(&directory, &["plumbing", "read-blob", field], b"", 0),
+            expected
+        );
     }
     assert_eq!(expression(&directory, &["@label(\"result\")"]), result);
     assert_eq!(expression(&directory, &[&handle(&result)]), result);
@@ -297,27 +330,36 @@ fn expressions_are_used_for_cli_values_and_script_arguments() {
         &directory,
         &["-b", "message=\"CLI\"", "@script(\"recipes/leaf.fix\")"],
     );
-    assert_eq!(run(&directory, &["read-blob", &inherited], b"", 0), b"CLI");
+    assert_eq!(
+        run(&directory, &["plumbing", "read-blob", &inherited], b"", 0),
+        b"CLI"
+    );
     let unforced = expression(&directory, &["#(268435456u64 @label(\"identity\") 9u64)"]);
-    assert_eq!(value(&directory, &["get-type", &unforced]), "thunk");
+    assert_eq!(
+        value(&directory, &["plumbing", "get-type", &unforced]),
+        "thunk"
+    );
     let forced = expression(&directory, &["*#(268435456u64 @label(\"identity\") 9u64)"]);
-    assert_eq!(value(&directory, &["get-type", &forced]), "object");
+    assert_eq!(
+        value(&directory, &["plumbing", "get-type", &forced]),
+        "object"
+    );
     let graph = expression(
         &directory,
         &["(1u64 *#(268435456u64 @label(\"identity\") 2u64))"],
     );
-    let children = value(&directory, &["read-tree", &graph]);
+    let children = value(&directory, &["plumbing", "read-tree", &graph]);
     let children: Vec<_> = children.lines().collect();
-    assert_eq!(value(&directory, &["get-type", children[1]]), "encode");
     assert_eq!(
-        expression(
-            &directory,
-            &["think", "#(268435456u64 @label(\"identity\") 9u64)"]
-        ),
+        value(&directory, &["plumbing", "get-type", children[1]]),
+        "encode"
+    );
+    assert_eq!(
+        value(&directory, &["plumbing", "think", &unforced]),
         expression(&directory, &["(268435456u64 @label(\"identity\") 9u64)"])
     );
-    let forty_two = value(&directory, &["create-blob", "--u64", "42"]);
-    let forty_three = value(&directory, &["create-blob", "--u64", "43"]);
+    let forty_two = value(&directory, &["plumbing", "create-blob", "--u64", "42"]);
+    let forty_three = value(&directory, &["plumbing", "create-blob", "--u64", "43"]);
     run(
         &directory,
         &["label", "set", &forty_two, &forty_three],
@@ -332,38 +374,27 @@ fn expressions_are_used_for_cli_values_and_script_arguments() {
 }
 
 #[test]
-fn compilation_uses_the_compile_runnable() {
+fn compiled_imports_compose_with_applications() {
     let directory = Directory::new("compile-command");
     bootstrap(&directory, &[]);
     let wasm = runfiles().join(env!("FIX_ADD_MODULE"));
-    let add = expression(
-        &directory,
-        &[
-            "-j",
-            "4",
-            "compile",
-            &format!("@file({:?})", wasm.to_str().unwrap()),
-            "2",
-        ],
+    let sum = format!(
+        "*#(268435456u64 @compile({:?}) 2u64 3u64)",
+        wasm.to_str().unwrap()
     );
-    run(&directory, &["is-tag", &add], b"", 0);
-    let fields = value(&directory, &["read-tree", &add]);
-    let fields: Vec<_> = fields.lines().collect();
     assert_eq!(
-        fields[0],
-        value(&directory, &["resolve", "trusted-compiler"])
+        run(&directory, &["--config", "jobs=4", "read", &sum], b"", 0),
+        5u64.to_le_bytes()
     );
-    let sum = expression(
+    let error = expression(
         &directory,
-        &[&format!("*#(268435456u64 {} 2u64 3u64)", handle(&add))],
+        &[r#"*#(536870912u64 @label("compile") "not WebAssembly")"#],
     );
-    assert_eq!(value(&directory, &["read-blob", "--u64", &sum]), "5");
-    let error = expression(&directory, &["compile", "\"not WebAssembly\""]);
-    let fields = value(&directory, &["read-tree", &error]);
+    let fields = value(&directory, &["plumbing", "read-tree", &error]);
     assert_eq!(
         run(
             &directory,
-            &["read-blob", fields.lines().nth(2).unwrap()],
+            &["plumbing", "read-blob", fields.lines().nth(2).unwrap()],
             b"",
             0
         ),
@@ -394,7 +425,7 @@ fn flatware_directories_round_trip_through_native_import_and_export() {
         .set_times(std::fs::FileTimes::new().set_modified(time))
         .unwrap();
     let fields = |handle: &str| {
-        value(&directory, &["read-tree", handle])
+        value(&directory, &["plumbing", "read-tree", handle])
             .lines()
             .map(str::to_owned)
             .collect::<Vec<_>>()
@@ -405,22 +436,27 @@ fn flatware_directories_round_trip_through_native_import_and_export() {
             .enumerate()
             .map(|(index, field)| {
                 if index == 1 {
-                    run(&directory, &["read-blob", field], b"", 0)[0].to_string()
+                    run(&directory, &["plumbing", "read-blob", field], b"", 0)[0].to_string()
                 } else {
-                    value(&directory, &["read-blob", "--u64", field])
+                    value(&directory, &["plumbing", "read-blob", "--u64", field])
                 }
             })
             .collect::<Vec<_>>()
     };
-    let root = value(&directory, &["-l", "root", "flatware-import", "input"]);
-    assert_eq!(value(&directory, &["resolve", "root"]), root);
+    let root = value(&directory, &["-l", "root", "flatware", "import", "input"]);
+    assert_eq!(value(&directory, &["plumbing", "resolve", "root"]), root);
     assert_eq!(
-        value(&directory, &["flatware-import", "input", "input"]),
+        value(&directory, &["flatware", "import", "input", "input"]),
         root
     );
     let descriptor = fields(&root);
     assert_eq!(
-        run(&directory, &["read-blob", &descriptor[0]], b"", 0),
+        run(
+            &directory,
+            &["plumbing", "read-blob", &descriptor[0]],
+            b"",
+            0
+        ),
         b"input"
     );
     assert_eq!(numbers(&descriptor[1]), ["0", "3", "1", "3", "0", "0", "0"]);
@@ -430,12 +466,24 @@ fn flatware_directories_round_trip_through_native_import_and_export() {
         .collect();
     let names: Vec<_> = entries
         .iter()
-        .map(|entry| text(run(&directory, &["read-blob", &entry[0]], b"", 0)))
+        .map(|entry| {
+            text(run(
+                &directory,
+                &["plumbing", "read-blob", &entry[0]],
+                b"",
+                0,
+            ))
+        })
         .collect();
     assert_eq!(names, ["binary\nfile", "hard", "nested"]);
     assert_eq!(entries[0][2], entries[1][2]);
     assert_eq!(
-        run(&directory, &["read-blob", &entries[0][2]], b"", 0),
+        run(
+            &directory,
+            &["plumbing", "read-blob", &entries[0][2]],
+            b"",
+            0
+        ),
         payload
     );
     assert_eq!(
@@ -449,22 +497,35 @@ fn flatware_directories_round_trip_through_native_import_and_export() {
     assert_eq!(nested.len(), 2);
     assert_eq!(numbers(&nested[1][1])[1], "7");
     assert_eq!(
-        run(&directory, &["read-blob", &nested[1][2]], b"", 0),
+        run(
+            &directory,
+            &["plumbing", "read-blob", &nested[1][2]],
+            b"",
+            0
+        ),
         b"../binary\nfile\n"
     );
     let deeper: Vec<_> = fields(&nested[0][2])
         .iter()
         .map(|entry| fields(entry))
         .collect();
-    assert_eq!(run(&directory, &["read-blob", &deeper[0][0]], b"", 0), b"a");
+    assert_eq!(
+        run(
+            &directory,
+            &["plumbing", "read-blob", &deeper[0][0]],
+            b"",
+            0
+        ),
+        b"a"
+    );
     let single = value(
         &directory,
-        &["flatware-import", "input/nested/link", "link"],
+        &["flatware", "import", "input/nested/link", "link"],
     );
     assert_eq!(fields(&single)[1], nested[1][1]);
     expression(
         &directory,
-        &["flatware-export", "@label(\"root\")", "output"],
+        &["flatware", "export", "@label(\"root\")", "output"],
     );
     assert!(!directory.join("output/.fix").exists());
     assert_eq!(
@@ -484,27 +545,44 @@ fn flatware_directories_round_trip_through_native_import_and_export() {
         PathBuf::from("../binary\nfile\n")
     );
     assert_eq!(
-        value(&directory, &["flatware-import", "output", "input"]),
+        value(&directory, &["flatware", "import", "output", "input"]),
         root
     );
     frontend(
         &directory,
-        &["flatware-export", &handle(&root), "output"],
+        &["flatware", "export", &handle(&root), "output"],
         false,
     );
-    let bad_name = text(run(&directory, &["create-blob", "-"], b"../escape", 0));
+    let bad_name = text(run(
+        &directory,
+        &["plumbing", "create-blob", "-"],
+        b"../escape",
+        0,
+    ));
     let malicious = value(
         &directory,
-        &["create-tree", &bad_name, &entries[0][1], &entries[0][2]],
+        &[
+            "plumbing",
+            "create-tree",
+            &bad_name,
+            &entries[0][1],
+            &entries[0][2],
+        ],
     );
-    let contents = value(&directory, &["create-tree", &malicious]);
+    let contents = value(&directory, &["plumbing", "create-tree", &malicious]);
     let malformed = value(
         &directory,
-        &["create-tree", &descriptor[0], &descriptor[1], &contents],
+        &[
+            "plumbing",
+            "create-tree",
+            &descriptor[0],
+            &descriptor[1],
+            &contents,
+        ],
     );
     frontend(
         &directory,
-        &["flatware-export", &handle(&malformed), "invalid"],
+        &["flatware", "export", &handle(&malformed), "invalid"],
         false,
     );
     assert!(!directory.join("escape").exists());

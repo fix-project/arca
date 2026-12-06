@@ -47,7 +47,7 @@ cd project
 "$fix" remote labels origin
 "$fix" pull origin example
 "$fix" -l distributed "@compile(\"$module\")"
-"$fix" --scheduler distributed eval 1u64
+"$fix" --config scheduler=distributed eval 1u64
 ```
 
 The clone stores `origin`'s label names and canonical values, then `pull`
@@ -87,11 +87,11 @@ fix remote remove backup
 fix remote list
 ```
 
-Repeat `--remote NAME=URL` to add remotes for one command. A command-line remote overrides the repository remote with the same name, without saving the override.
+Use `--config remote.NAME.url=URL` to add or override a remote for one invocation.
 
 For SSH remotes, the active scheduler is transferred and selected on demand.
-Use `set-scheduler` or `--remote-scheduler REMOTE=FIX_NAME` to select a scheduler
-in the remote repository. TCP connections use the scheduler running on their
+Use `fix remote set-scheduler NAME FIX_NAME` to save a scheduler selection or
+`--config remote.NAME.scheduler=FIX_NAME` to select one for an invocation. TCP connections use the scheduler running on their
 server. Each machine's Fix kernel performs its own coupon collection.
 
 ## Remote refs
@@ -107,8 +107,8 @@ Both commands use `REMOTE [SOURCE [DESTINATION]]`:
 
 ```sh
 fix pull origin
-fix pull origin program local-program --strict
-fix push origin local-program program --exact
+fix --config pull.mode=strict pull origin program local-program
+fix --config push.mode=exact push origin local-program program
 ```
 
 Omitting SOURCE selects all labels. Bare `fix pull` selects every configured
@@ -118,7 +118,7 @@ servers reject label updates.
 
 `pull` batches the selected labels into one scheduler evaluation. Label snapshots
 also use proposal/accept; repeating a pull reuses unchanged snapshots and memoized
-results. `-j0` with Hint, OnePass, or Distributed delegates applications while retaining local scheduling and coupon collection. Add `--summarize` for the
+results. `--config jobs=0` with Hint, OnePass, or Distributed delegates applications while retaining local scheduling and coupon collection. Add `--config summarize=true` for the
 per-machine resource table. Coupon transfers about labeled inputs or results
 include their claim, for example `Load Eval(origin:program, result-name)`.
 Storage supplies friendly names using labels, Fix notation (such as `*'name`),
@@ -127,7 +127,7 @@ Label transformations use sigils: `&name`, `*'name`, `#name`, and `[value index]
 When no faithful sigil form is available, the canonical prefix retains the type byte.
 Coupon descriptions use only resident metadata, without loading referenced data.
 
-Both commands accept mutually exclusive `--shallow`, `--strict`, and `--exact`:
+The `pull.mode` and `push.mode` settings accept `shallow`, `strict`, and `exact`.
 
 | Mode | Result |
 | --- | --- |
@@ -170,7 +170,7 @@ fix trust add-tagger TAGGER_HANDLE
 fix trust list
 ```
 
-`add-agent` adds every Ed25519 key loaded in ssh-agent to both signing identities and trusted keys. `remove-key`, `remove-identity`, `remove-compiler`, and `remove-tagger` remove entries. Compiler and tagger operands can also name repository labels, such as `trusted-compiler`, or synced remote refs, such as `origin:trusted-compiler`. Remote refs resolve without downloading backing data; run `fix pull origin` to refresh them. Selecting a signing identity does not automatically authorize its signatures; add its public key to `authorized_keys` too. Repeat `--identity KEY` to replace the configured signing identities for one command. KEY can be a public-key file or a complete OpenSSH public-key line.
+`add-agent` adds every Ed25519 key loaded in ssh-agent to both signing identities and trusted keys. `remove-key`, `remove-identity`, `remove-compiler`, and `remove-tagger` remove entries. Compiler and tagger operands can also name repository labels, such as `trusted-compiler`, or synced remote refs, such as `origin:trusted-compiler`. Remote refs resolve without downloading backing data; run `fix pull origin` to refresh them. Selecting a signing identity does not automatically authorize its signatures; add its public key to `authorized_keys` too. Repeat `--config identity=KEY` to replace the configured signing identities for one command. KEY can be a public-key file or a complete OpenSSH public-key line.
 
 Signing uses the Linux host's `SSH_AUTH_SOCK`. Load the chosen keys with `ssh-add`; private keys stay in ssh-agent and are never passed to the guest. Newly persisted Tags and explicit `fix sign` operations use every selected identity. Network transfers select a certificate after the receiver advertises its trusted keys. `fix export` adds the selected identities to archived Tag certificates without changing the source Tags. Existing signatures are preserved. Exports containing no Tags, or reusing an existing certificate, need no signing agent. Using a stored Tag requires a valid signature by at least one authorized key. Reading signed data requires no agent.
 
@@ -228,7 +228,7 @@ fix init
 
 `fix import --sign ARCHIVE` imports and signs only the Tags in that archive. `fix bootstrap SEED` also trusts the seed compiler in user configuration.
 
-Build tools use `--unsigned` or `FIX_UNSIGNED=true` for staging repositories. Their unsigned output still requires explicit trust and signing when imported into a normal repository. Staging mode does not authorize unsigned Tags received from the network.
+Build tools use `FIX_UNSIGNED=true` for staging repositories. Their unsigned output still requires explicit trust and signing when imported into a normal repository. Staging mode does not authorize unsigned Tags received from the network.
 
 ## Sharing a lazy compilation
 

@@ -12,7 +12,6 @@ use crate::{
 };
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use bytes::Buf;
-use fix::Memoization;
 
 pub type Result<T> = core::result::Result<T, String>;
 
@@ -27,9 +26,9 @@ pub struct Backend {
 }
 
 impl Backend {
-    pub fn new(storage: Arc<RepositoryStorage>, trust: Trust, memoize: Memoization) -> Self {
+    pub fn new(storage: Arc<RepositoryStorage>, trust: Trust) -> Self {
         Self {
-            runtime: Arc::new(FixOnArca::memoized(storage.clone(), memoize).with_trust(trust)),
+            runtime: Arc::new(FixOnArca::with_saved_claims(storage.clone()).with_trust(trust)),
             storage,
             profile: false,
             workers: kernel::ncores(),
@@ -257,9 +256,6 @@ impl Backend {
             Ok(result) => result,
             failure => return Ok(failure),
         };
-        if self.runtime.memoize == Memoization::Never {
-            return Ok(Ok(result));
-        }
         let invalid = |reason: &str| self.scheduler_result_error(scheduler, result, reason);
         let coupon =
             Tree::try_from(result).map_err(|_| invalid("did not return an evaluation coupon"))?;

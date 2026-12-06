@@ -2,7 +2,7 @@ use crate::parallel::Parallel;
 use core::cell::RefCell;
 use fixscheduler::executor::Graph;
 use fixscheduler::executor::graph::Node;
-use fixscheduler::{executor::Scheduler, kernel::Advice, remote::Cluster, shell::Value};
+use fixscheduler::{executor::Scheduler, remote::Cluster, shell::Value, storage};
 use fixwasm::Error;
 
 pub struct Distributed<'a> {
@@ -12,6 +12,11 @@ pub struct Distributed<'a> {
     io: &'a fixscheduler::io::Io,
 }
 impl Scheduler for Distributed<'_> {
+    fn complete(&self, result: &Value) -> Result<(), Error> {
+        fixscheduler::storage::persist(result)?;
+        Ok(())
+    }
+
     /// Delegate top-level Eval to a remote; use Parallel for local dependencies.
     async fn eval(&self, input: &Value) -> Result<Value, Error> {
         let node = Node::eval(input)?;
@@ -46,10 +51,6 @@ impl Scheduler for Distributed<'_> {
     /// Retrieve data using the composed scheduler's source order.
     async fn load(&self, value: &Value) -> Result<Value, Error> {
         self.parallel.load(value).await
-    }
-    /// Forward advisory notifications to the composed scheduler.
-    fn on_advice(&self, advice: &Advice) -> Result<(), Error> {
-        self.parallel.on_advice(advice)
     }
 }
 
@@ -92,15 +93,14 @@ impl<'a> Distributed<'a> {
             .await
             .unwrap_or_else(|error| panic!("remote execution failed: {error:?}"))
             .expect("remote worker is unavailable");
-        self.parallel
-            .retain(&fixwasm::backend::Tree::try_from(coupon.clone())?)?;
+        storage::cache(&coupon)?;
         Ok(coupon)
     }
 }
 
-/// Run this scheduler and retain the final coupon when requested by the caller.
+/// Run this scheduler and return its result.
 pub fn run(combination: &fixwasm::Handle<fixwasm::Object<fixwasm::Tree>>) -> Result<Value, Error> {
-    use fixscheduler::{executor, kernel::worker, storage};
+    use fixscheduler::{executor, kernel::worker};
     let graph = Graph::default();
     let io = fixscheduler::io::Io;
     let policy = Distributed {
@@ -110,23 +110,6 @@ pub fn run(combination: &fixwasm::Handle<fixwasm::Object<fixwasm::Tree>>) -> Res
         cluster: RefCell::new(None),
     };
     let result = executor::run(combination, &policy, &graph, &io)?;
-    let raw = fixwasm::Value::equals(
-        &fixwasm::Value::get(combination, 2),
-        fixwasm::Blob::create(b"load"),
-    )?;
-    let result = if !raw
-        && !worker::returns_coupon()?
-        && !fixwasm::Value::equals(
-            &fixwasm::Value::get(combination, 2),
-            fixwasm::Blob::create(b"todo"),
-        )? {
-        fixscheduler::collector::result(&result)?
-    } else {
-        result
-    };
-    if !raw && worker::returns_coupon()? {
-        storage::cache(&result, true)?;
-    }
     worker::finish(&result)?;
     Ok(result)
 }

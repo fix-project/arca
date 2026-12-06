@@ -203,23 +203,14 @@ fix_procedure(name = "check_result_native", wasm = ":check_result_wasm", memorie
     ]
 ]
 
-rust_shared_library(
-    name = "compiler_tool_wasm",
-    srcs = ["compiler_tool.rs"],
-    platform = WASM,
-    deps = ["//fix/sdk"],
-)
-fix_procedure(name = "compiler_tool_native", wasm = ":compiler_tool_wasm", memories = 3)
-
 rust_test(
     name = "cli_test",
     srcs = ["cli.rs"],
     edition = "2024",
-    data = ["//fix/cli:fix", "//bootstrap:seed_tool", ":compiler_tool_native", "//programs/fix:compile_elf", "//programs/fix:scheduler_elf", ":continuation_native", "//programs/fix:identity_elf"],
+    data = ["//fix/cli:fix", "//bootstrap:seed_tool", "//programs/fix:compile_elf", "//programs/fix:scheduler_elf", ":continuation_native", "//programs/fix:identity_elf"],
     rustc_env = {
         "FIX_CLI": "$(rootpath //fix/cli:fix)",
         "FIX_SEED": "$(rootpath //bootstrap:seed_tool)",
-        "FIX_COMPILER_TOOL": "$(rootpath :compiler_tool_native)",
         "FIX_COMPILE": "$(rootpath //programs/fix:compile_elf)",
         "FIX_SCHEDULER": "$(rootpath //programs/fix:scheduler_elf)",
         "FIX_CONTINUATION": "$(rootpath :continuation_native)",

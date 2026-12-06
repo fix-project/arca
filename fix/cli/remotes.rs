@@ -171,16 +171,6 @@ impl std::str::FromStr for Mode {
 }
 
 impl Mode {
-    pub fn configured(operation: &str, override_mode: Option<Self>) -> Result<Self> {
-        if let Some(mode) = override_mode {
-            return Ok(mode);
-        }
-        crate::configuration::settings()?
-            .get(&format!("{operation}.mode"))
-            .map(|value| value.parse())
-            .unwrap_or(Ok(Self::default()))
-    }
-
     fn realize(self, value: Value) -> Result<Value> {
         let value = self.encode(value)?;
         if self == Self::Exact {

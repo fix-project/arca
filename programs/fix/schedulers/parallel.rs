@@ -1,10 +1,8 @@
-use alloc::collections::BTreeSet;
 use core::cell::RefCell;
 use fixscheduler::collector;
 use fixscheduler::executor::Graph;
 use fixscheduler::{
     executor::{Scheduler, graph::Node},
-    kernel::Advice,
     shell::{Value, ValueType, fields},
     storage,
 };
@@ -13,11 +11,15 @@ use fixwasm::{Error, Value as AsValue};
 
 pub struct Parallel<'a> {
     graph: &'a Graph,
-    requested: RefCell<BTreeSet<[u8; 32]>>,
     cluster: RefCell<Option<alloc::rc::Rc<fixscheduler::remote::Cluster>>>,
 }
 
 impl Scheduler for Parallel<'_> {
+    fn complete(&self, result: &Value) -> Result<(), Error> {
+        fixscheduler::storage::persist(result)?;
+        Ok(())
+    }
+
     /// Reuse an Eval coupon or queue dependency evaluation for any worker.
     async fn eval(&self, input: &Value) -> Result<Value, Error> {
         if let Some(coupon) = collector::claims(1, input)?.into_iter().next() {
@@ -30,7 +32,7 @@ impl Scheduler for Parallel<'_> {
         }
         self.graph
             .evaluate(&node, async {
-                Self::eval_using(self, input, &mut |coupon| self.retain(coupon)).await
+                Self::eval_using(self, input, &mut |coupon| storage::cache(coupon).map(drop)).await
             })
             .await
     }
@@ -43,7 +45,7 @@ impl Scheduler for Parallel<'_> {
         let node = Node::think(input)?;
         self.graph
             .evaluate(&node, async {
-                collector::think(self, input, &mut |coupon| self.retain(coupon)).await
+                collector::think(self, input, &mut |coupon| storage::cache(coupon).map(drop)).await
             })
             .await
     }
@@ -56,7 +58,7 @@ impl Scheduler for Parallel<'_> {
         let node = Node::force(input)?;
         self.graph
             .evaluate(&node, async {
-                collector::force(self, input, &mut |coupon| self.retain(coupon)).await
+                collector::force(self, input, &mut |coupon| storage::cache(coupon).map(drop)).await
             })
             .await
     }
@@ -72,7 +74,7 @@ impl Scheduler for Parallel<'_> {
         }
         self.graph
             .evaluate(&node, async {
-                collector::apply(self, input, &mut |coupon| self.retain(coupon)).await
+                collector::apply(self, input, &mut |coupon| storage::cache(coupon).map(drop)).await
             })
             .await
     }
@@ -88,7 +90,7 @@ impl Scheduler for Parallel<'_> {
         }
         self.graph
             .evaluate(&node, async {
-                collector::select(self, input, &mut |coupon| self.retain(coupon)).await
+                collector::select(self, input, &mut |coupon| storage::cache(coupon).map(drop)).await
             })
             .await
     }
@@ -116,26 +118,6 @@ impl Scheduler for Parallel<'_> {
             panic!("could not load data: {}", failures.join("; "));
         }
         Err(Error::OutOfBounds)
-    }
-
-    /// Remember canonicalization advice for an available target.
-    fn on_advice(&self, advice: &Advice) -> Result<(), Error> {
-        if advice.key_is("fix::canonicalize")? {
-            let target = if matches!(
-                advice.target.value_type(),
-                ValueType::Thunk | ValueType::Ref | ValueType::Encode
-            ) {
-                storage::identify(&advice.target)?
-            } else {
-                Some(advice.target.clone())
-            };
-            if let Some(target) = target {
-                self.requested
-                    .borrow_mut()
-                    .insert(target.raw_handle_bytes()?);
-            }
-        }
-        Ok(())
     }
 }
 
@@ -178,65 +160,22 @@ impl<'a> Parallel<'a> {
         Ok(self.cluster.borrow_mut().get_or_insert(cluster).clone())
     }
 
-    /// Cache coupons, retaining results for the advised input and its Thunk/Encode forms.
-    pub fn retain(&self, coupon: &Tree) -> Result<(), Error> {
-        let claim = storage::identify(&fixscheduler::shell::child(coupon, 1)?)?
-            .ok_or(Error::OutOfBounds)?;
-        let input = fixscheduler::shell::child(&claim, 1)?;
-        let input = if matches!(
-            input.value_type(),
-            ValueType::Thunk | ValueType::Ref | ValueType::Encode
-        ) {
-            storage::identify(&input)?
-        } else {
-            Some(input)
-        };
-        let requested = match input {
-            Some(input) => self.requested.borrow().contains(&input.raw_handle_bytes()?),
-            None => false,
-        };
-        if requested {
-            storage::recommend(coupon)?;
-        } else {
-            storage::cache(coupon, false)?;
-        }
-        Ok(())
-    }
-
     /// Share local evaluation through the supplied dependency graph.
     pub fn new(graph: &'a Graph) -> Result<Self, Error> {
         Ok(Self {
             graph,
-            requested: RefCell::default(),
             cluster: RefCell::new(None),
         })
     }
 }
 
-/// Run this scheduler and retain the final coupon when requested by the caller.
+/// Run this scheduler and return its result.
 pub fn run(combination: &fixwasm::Handle<fixwasm::Object<fixwasm::Tree>>) -> Result<Value, Error> {
-    use fixscheduler::{executor, kernel::worker, storage};
+    use fixscheduler::{executor, kernel::worker};
     let graph = Graph::default();
     let policy = Parallel::new(&graph)?;
     let io = fixscheduler::io::Io;
     let result = executor::run(combination, &policy, &graph, &io)?;
-    let raw = fixwasm::Value::equals(
-        &fixwasm::Value::get(combination, 2),
-        fixwasm::Blob::create(b"load"),
-    )?;
-    let result = if !raw
-        && !worker::returns_coupon()?
-        && !fixwasm::Value::equals(
-            &fixwasm::Value::get(combination, 2),
-            fixwasm::Blob::create(b"todo"),
-        )? {
-        fixscheduler::collector::result(&result)?
-    } else {
-        result
-    };
-    if !raw && worker::returns_coupon()? {
-        storage::cache(&result, true)?;
-    }
     worker::finish(&result)?;
     Ok(result)
 }

@@ -1,10 +1,10 @@
-use crate::onepass::{self, Job, candidate};
+use crate::onepass::{self, CouponPolicy, Job, advice_subject, candidate};
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     vec,
     vec::Vec,
 };
-use core::future::Future;
+use core::{cell::RefCell, future::Future};
 use fixscheduler::collector;
 use fixscheduler::executor::Graph;
 use fixscheduler::executor::graph::Node;
@@ -12,9 +12,59 @@ use fixscheduler::{
     executor::Scheduler,
     kernel::Advice,
     remote::protocol::Information,
-    shell::{AsValue, DataType, Value, ValueType},
+    shell::{AsValue, DataType, Value, ValueType, child},
+    storage,
 };
 use fixwasm::Error;
+
+enum Retention {
+    Pending(Vec<Value>),
+    Requested,
+}
+
+#[derive(Default)]
+struct CanonicalizationHints(RefCell<BTreeMap<[u8; 32], Retention>>);
+
+impl CouponPolicy for CanonicalizationHints {
+    fn on_advice(&self, advice: &Advice) -> Result<(), Error> {
+        if !advice.key_is(fixwasm::advice::CANONICALIZE)? {
+            return Ok(());
+        }
+        let Some(target) = advice_subject(&advice.target)? else {
+            return Ok(());
+        };
+        let canonical = storage::canonical_value(&target)?;
+        for subject in [target, canonical] {
+            let pending = self
+                .0
+                .borrow_mut()
+                .insert(subject.raw_handle_bytes()?, Retention::Requested);
+            if let Some(Retention::Pending(coupons)) = pending {
+                for coupon in coupons {
+                    storage::persist(&coupon)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn retain(&self, coupon: &Value) -> Result<(), Error> {
+        let claim = collector::claim(coupon)?;
+        if matches!(child(&claim, 0)?.read_u64()?, 1 | 2)
+            && let Some(target) = advice_subject(&child(&claim, 1)?)?
+        {
+            let mut hints = self.0.borrow_mut();
+            match hints
+                .entry(target.raw_handle_bytes()?)
+                .or_insert_with(|| Retention::Pending(Vec::new()))
+            {
+                Retention::Requested => return storage::persist(coupon).map(drop),
+                Retention::Pending(coupons) => coupons.push(coupon.clone()),
+            }
+        }
+        storage::cache(coupon).map(drop)
+    }
+}
 
 pub struct Hint<'a> {
     graph: &'a Graph,
@@ -22,6 +72,11 @@ pub struct Hint<'a> {
 }
 
 impl Scheduler for Hint<'_> {
+    fn complete(&self, result: &Value) -> Result<(), Error> {
+        fixscheduler::storage::persist(result)?;
+        Ok(())
+    }
+
     /// Resolve eval using this scheduler's evaluation and placement choices.
     async fn eval(&self, input: &Value) -> Result<Value, Error> {
         let node = Node::eval(input)?;
@@ -323,33 +378,17 @@ impl<'a> Hint<'a> {
     }
 }
 
-/// Run this scheduler and retain the final coupon when requested by the caller.
+/// Run this scheduler and return its result.
 pub fn run(combination: &fixwasm::Handle<fixwasm::Object<fixwasm::Tree>>) -> Result<Value, Error> {
-    use fixscheduler::{executor, kernel::worker, storage};
+    use fixscheduler::{executor, kernel::worker};
     let graph = Graph::default();
     let io = fixscheduler::io::Io;
+    let hints = CanonicalizationHints::default();
     let policy = Hint {
         graph: &graph,
-        onepass: onepass::OnePass::new(&graph)?,
+        onepass: onepass::OnePass::new(&graph, &hints)?,
     };
     let result = executor::run(combination, &policy, &graph, &io)?;
-    let raw = fixwasm::Value::equals(
-        &fixwasm::Value::get(combination, 2),
-        fixwasm::Blob::create(b"load"),
-    )?;
-    let result = if !raw
-        && !worker::returns_coupon()?
-        && !fixwasm::Value::equals(
-            &fixwasm::Value::get(combination, 2),
-            fixwasm::Blob::create(b"todo"),
-        )? {
-        fixscheduler::collector::result(&result)?
-    } else {
-        result
-    };
-    if !raw && worker::returns_coupon()? {
-        storage::cache(&result, true)?;
-    }
     worker::finish(&result)?;
     Ok(result)
 }

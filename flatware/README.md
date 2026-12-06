@@ -36,11 +36,11 @@ library programs in the VM, checking status, output, and returned files.
 
 ## Host files
 
-`fix flatware-import PATH [NAME]` snapshots a file, directory, or symlink as a
+`fix flatware import PATH [NAME]` snapshots a file, directory, or symlink as a
 descriptor named NAME (default: the input basename). Directory entries are
 sorted by name and `.fix` entries are skipped. Device, link count, and all
 three timestamps are normalized to zero, one, and zero; a directory's size is
-its entry count. `fix flatware-export DESCRIPTOR PATH` writes a descriptor to a
+its entry count. `fix flatware export DESCRIPTOR PATH` writes a descriptor to a
 new PATH. Ownership and permissions are not represented; exported directories
 and files use the host's default modes. Both commands use the native library
 `//flatware:tree`, which the bootstrap seed tool also uses to build `/toolchain`.

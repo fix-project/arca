@@ -39,6 +39,11 @@ pub trait Scheduler {
         Ok(())
     }
 
+    /// Handle a completed evaluation request before returning its result.
+    fn complete(&self, _result: &Value) -> Result<(), Error> {
+        Ok(())
+    }
+
     fn discovering(&self) -> bool {
         false
     }

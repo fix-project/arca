@@ -166,18 +166,6 @@ fn execute(
     };
     let mut arguments = arguments[1..].to_vec();
     let repository = Repository::discover(".")?.with_policy(remotes.policy.clone());
-    let mut memoize = fix::Memoization::Auto;
-    if let Some(index) = arguments.iter().position(|arg| arg == "--memoize") {
-        memoize = arguments
-            .get(index + 1)
-            .ok_or(CliError::Usage("missing memoization mode"))?
-            .parse()
-            .map_err(CliError::Usage)?;
-        arguments.drain(index..index + 2);
-    }
-    if let Some(session) = &session {
-        memoize = session.memoize;
-    }
     let storage = {
         let mut retained = retained.lock();
         if retained.is_none() {
@@ -204,14 +192,15 @@ fn execute(
     if command == "call" {
         if workers == 0 {
             return Err(CliError::Backend(
-                "local application execution is disabled (-j0); use a distributed scheduler".into(),
+                "local application execution is disabled (jobs=0); use a distributed scheduler"
+                    .into(),
             ));
         }
         let [combination] = arguments.as_slice() else {
             return Err(CliError::Usage("expected a callable combination"));
         };
         let combination = Tree::try_from(crate::api::resolve(repository, combination)?)?;
-        let backend = crate::api::Backend::new(storage, trust, memoize)
+        let backend = crate::api::Backend::new(storage, trust)
             .with_workers(workers)
             .with_profile(profile)
             .with_remotes(remotes)
@@ -253,7 +242,7 @@ fn execute(
                 .add_tagger(&*storage, tagger)
                 .map_err(CliError::Trust)?;
         }
-        let backend = crate::api::Backend::new(storage, trust, memoize)
+        let backend = crate::api::Backend::new(storage, trust)
             .with_workers(workers)
             .with_profile(profile)
             .with_remotes(remotes)
@@ -269,7 +258,7 @@ fn execute(
         };
         let scheduler = Tree::try_from(crate::api::resolve(repository, scheduler)?)?;
         let value = crate::api::resolve(repository, value)?;
-        let backend = crate::api::Backend::new(storage, trust, memoize)
+        let backend = crate::api::Backend::new(storage, trust)
             .with_workers(workers)
             .with_profile(profile)
             .with_remotes(remotes)
@@ -281,15 +270,10 @@ fn execute(
 }
 
 pub fn daemon(arguments: &[String]) -> Result<(), CliError> {
-    let [scheduler, memoize, prefix @ ..] = arguments else {
-        return Err(CliError::Usage(
-            "expected session scheduler and memoization",
-        ));
+    let [scheduler, prefix @ ..] = arguments else {
+        return Err(CliError::Usage("expected a session scheduler"));
     };
-    let scheduler = crate::session::Scheduler::new(
-        scheduler.clone(),
-        memoize.parse().map_err(CliError::Usage)?,
-    );
+    let scheduler = crate::session::Scheduler::new(scheduler.clone());
     let storage = Arc::new(KMutex::new(None));
     loop {
         let Some(command) = kernel::host::session::next()? else {

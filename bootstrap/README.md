@@ -42,7 +42,7 @@ cd fix-repo
 
 `fix bootstrap` creates a store at `$XDG_DATA_HOME/fix/bootstrap/.fix` (default
 `~/.local/share/fix/bootstrap/.fix`), imports and signs the
-seed's compiler, parser, and scheduler, and trusts the compiler. `--unsigned` is for isolated staging builds; it leaves newly
+seed's compiler, parser, and scheduler, and trusts the compiler. `FIX_UNSIGNED=true` is for isolated staging builds; it leaves newly
 generated Tags and coupons unsigned. Bootstrap records these seed
 program handles in XDG user configuration. Later label changes do not change
 the selections. The seed's scheduler is Hint.
@@ -70,18 +70,20 @@ The seed has no coupons. It labels `trusted-compiler`, `compile` (the closure
 Additional tools can be compiled or imported later.
 The enabled code-generation targets remain X86 and WebAssembly.
 
-Applying `compile` to a Wasm module, as in `#(536870912u64 compile module)`, yields a
-Runnable for that module, compiled as one translated C unit per 128 KiB of Wasm.
-An explicit unit count, as in `#(4294967296u64 compile module 512u64)`, overrides that.
-An optional final pair `(wasm2c_bytes clang_bytes)` overrides tool memory budgets;
-zero selects the default for that tool. For example,
-`#(4294967296u64 compile module 512u64 (8589934592u64 17179869184u64))`
-gives wasm2c 8 GiB and each Clang invocation 16 GiB. The CLI exposes these as
-`fix compile MODULE [UNITS] --wasm2c-memory MIB --clang-memory MIB`.
-`--compile-memory MIB` overrides the wrapper's own budget. Its CLI default is
-512 MiB plus 4 MiB per C job, including the runtime source. The job count uses
-the explicit unit count or the known Blob length; an unevaluated producer with
-an unknown output length uses one unit for this estimate.
+Use `fix '@compile("program.wasm")'` to compile a file with the configured
+compiler. The default is one translated C unit per 128 KiB of Wasm and a wrapper
+budget of 512 MiB plus 4 MiB per C job, including the runtime source.
+
+For explicit budgets and unit counts, apply the compiler in a Fix expression.
+
+```sh
+fix '*#(4294967296u64 @label("compile") @file("program.wasm") 512u64
+       (8589934592u64 17179869184u64))'
+```
+
+This sets a 4 GiB wrapper budget, 512 translation units, 8 GiB for wasm2c, and
+16 GiB per Clang invocation. Omit the final pair to use the tool defaults.
+A zero in either position selects the default for that tool.
 
 The default Clang compilation budget is 768 MiB plus 64 bytes per source byte
 for the first 16 MiB and 128 bytes per source byte beyond that. The fixed runtime

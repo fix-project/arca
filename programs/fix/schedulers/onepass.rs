@@ -29,26 +29,51 @@ use fixscheduler::{
 };
 use fixwasm::{Error, ThunkType, tree};
 
+pub(crate) trait CouponPolicy {
+    fn on_advice(&self, _advice: &Advice) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn retain(&self, coupon: &Value) -> Result<(), Error> {
+        storage::cache(coupon).map(drop)
+    }
+}
+
+impl CouponPolicy for () {}
+
+pub(crate) fn advice_subject(value: &Value) -> Result<Option<Value>, Error> {
+    match value.value_type() {
+        ValueType::Thunk | ValueType::Ref | ValueType::Encode => storage::identify(value),
+        _ => Ok(Some(value.clone())),
+    }
+}
+
 pub struct OnePass<'a> {
     graph: &'a Graph,
     parallel: Parallel<'a>,
+    coupons: &'a dyn CouponPolicy,
     advice: RefCell<BTreeMap<[u8; 32], u64>>,
     sketch: RefCell<Option<BTreeMap<Node, Job>>>,
     placed_locally: RefCell<BTreeSet<Node>>,
 }
 
 impl Scheduler for OnePass<'_> {
+    fn complete(&self, result: &Value) -> Result<(), Error> {
+        fixscheduler::storage::persist(result)?;
+        Ok(())
+    }
+
     /// Resolve eval using this scheduler's evaluation and placement choices.
     async fn eval(&self, input: &Value) -> Result<Value, Error> {
         let node = Node::eval(input)?;
         if self.graph.current().is_none() {
             self.schedule(&node, || async {
-                Parallel::eval_using(self, input, &mut |coupon| self.parallel.retain(coupon)).await
+                Parallel::eval_using(self, input, &mut |coupon| self.retain(coupon)).await
             })
             .await
         } else {
             self.get(&node, || async {
-                Parallel::eval_using(self, input, &mut |coupon| self.parallel.retain(coupon)).await
+                Parallel::eval_using(self, input, &mut |coupon| self.retain(coupon)).await
             })
             .await
         }
@@ -58,12 +83,12 @@ impl Scheduler for OnePass<'_> {
         let node = Node::think(input)?;
         if self.graph.current().is_none() {
             self.schedule(&node, || async {
-                collector::think(self, input, &mut |coupon| self.parallel.retain(coupon)).await
+                collector::think(self, input, &mut |coupon| self.retain(coupon)).await
             })
             .await
         } else {
             self.get(&node, || async {
-                collector::think(self, input, &mut |coupon| self.parallel.retain(coupon)).await
+                collector::think(self, input, &mut |coupon| self.retain(coupon)).await
             })
             .await
         }
@@ -73,12 +98,12 @@ impl Scheduler for OnePass<'_> {
         let node = Node::force(input)?;
         if self.graph.current().is_none() {
             self.schedule(&node, || async {
-                collector::force(self, input, &mut |coupon| self.parallel.retain(coupon)).await
+                collector::force(self, input, &mut |coupon| self.retain(coupon)).await
             })
             .await
         } else {
             self.get(&node, || async {
-                collector::force(self, input, &mut |coupon| self.parallel.retain(coupon)).await
+                collector::force(self, input, &mut |coupon| self.retain(coupon)).await
             })
             .await
         }
@@ -88,12 +113,12 @@ impl Scheduler for OnePass<'_> {
         let node = Node::apply(input)?;
         if self.graph.current().is_none() {
             self.schedule(&node, || async {
-                collector::apply(self, input, &mut |coupon| self.parallel.retain(coupon)).await
+                collector::apply(self, input, &mut |coupon| self.retain(coupon)).await
             })
             .await
         } else {
             self.get(&node, || async {
-                collector::apply(self, input, &mut |coupon| self.parallel.retain(coupon)).await
+                collector::apply(self, input, &mut |coupon| self.retain(coupon)).await
             })
             .await
         }
@@ -123,12 +148,12 @@ impl Scheduler for OnePass<'_> {
         let node = Node::select(input)?;
         if self.graph.current().is_none() {
             self.schedule(&node, || async {
-                collector::select(self, input, &mut |coupon| self.parallel.retain(coupon)).await
+                collector::select(self, input, &mut |coupon| self.retain(coupon)).await
             })
             .await
         } else {
             self.get(&node, || async {
-                collector::select(self, input, &mut |coupon| self.parallel.retain(coupon)).await
+                collector::select(self, input, &mut |coupon| self.retain(coupon)).await
             })
             .await
         }
@@ -150,23 +175,14 @@ impl Scheduler for OnePass<'_> {
         self.sketch.borrow().is_some()
     }
 
-    /// Extend Parallel's advice handling with output-size and parallelism estimates.
     fn on_advice(&self, advice: &Advice) -> Result<(), Error> {
-        self.parallel.on_advice(advice)?;
+        self.coupons.on_advice(advice)?;
         if !(advice.key_is("fix::output-size")? || advice.key_is("fix::parallel")?)
             || unsigned(&advice.payload)?.is_none()
         {
             return Ok(());
         }
-        let target = if matches!(
-            advice.target.value_type(),
-            ValueType::Thunk | ValueType::Ref | ValueType::Encode
-        ) {
-            storage::identify(&advice.target)?
-        } else {
-            Some(advice.target.clone())
-        };
-        if let Some(target) = target {
+        if let Some(target) = advice_subject(&advice.target)? {
             let key = storage::canonical_value(&fixscheduler::shell::capture(tree![
                 target,
                 &advice.key
@@ -397,19 +413,19 @@ fn output_size(
 
 impl<'a> OnePass<'a> {
     /// Use the supplied graph for local dependency evaluation.
-    pub fn new(graph: &'a Graph) -> Result<Self, Error> {
+    pub(crate) fn new(graph: &'a Graph, coupons: &'a dyn CouponPolicy) -> Result<Self, Error> {
         Ok(Self {
             graph,
             parallel: Parallel::new(graph)?,
+            coupons,
             advice: RefCell::default(),
             sketch: RefCell::new(None),
             placed_locally: RefCell::default(),
         })
     }
 
-    /// Retain coupons using the local scheduler's advice and memoization choices.
-    pub fn retain(&self, coupon: &fixwasm::backend::Tree) -> Result<(), Error> {
-        self.parallel.retain(coupon)
+    pub(crate) fn retain(&self, coupon: &Value) -> Result<(), Error> {
+        self.coupons.retain(coupon)
     }
 
     async fn cluster(&self) -> Result<alloc::rc::Rc<Cluster>, Error> {
@@ -529,8 +545,7 @@ impl<'a> OnePass<'a> {
                             }
                         };
                         if let Some(coupon) = coupon {
-                            self.parallel
-                                .retain(&fixwasm::backend::Tree::try_from(coupon.clone())?)?;
+                            self.retain(&coupon)?;
                             self.graph.complete(&request, &coupon)?;
                         } else if reservation.is_some() {
                             self.placed_locally.borrow_mut().insert(request);
@@ -895,30 +910,13 @@ impl<'a> OnePass<'a> {
     }
 }
 
-/// Run this scheduler and retain the final coupon when requested by the caller.
+/// Run this scheduler and return its result.
 pub fn run(combination: &fixwasm::Handle<fixwasm::Object<fixwasm::Tree>>) -> Result<Value, Error> {
-    use fixscheduler::{executor, kernel::worker, storage};
+    use fixscheduler::{executor, kernel::worker};
     let graph = Graph::default();
     let io = fixscheduler::io::Io;
-    let policy = OnePass::new(&graph)?;
+    let policy = OnePass::new(&graph, &())?;
     let result = executor::run(combination, &policy, &graph, &io)?;
-    let raw = fixwasm::Value::equals(
-        &fixwasm::Value::get(combination, 2),
-        fixwasm::Blob::create(b"load"),
-    )?;
-    let result = if !raw
-        && !worker::returns_coupon()?
-        && !fixwasm::Value::equals(
-            &fixwasm::Value::get(combination, 2),
-            fixwasm::Blob::create(b"todo"),
-        )? {
-        fixscheduler::collector::result(&result)?
-    } else {
-        result
-    };
-    if !raw && worker::returns_coupon()? {
-        storage::cache(&result, true)?;
-    }
     worker::finish(&result)?;
     Ok(result)
 }

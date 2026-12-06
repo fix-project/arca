@@ -60,7 +60,7 @@ def _fix_run_impl(ctx):
     bindings = " ".join(["-b " + shell.quote(name + "=" + expression) for name, expression in ctx.attr.bindings.items()])
     commands += [
         'export FIX_TRUST="$work/.fix/trust"',
-        '"$fix" -j %d --memory %d %s eval %s > "$execroot"/%s' % (jobs, memory, bindings, shell.quote(ctx.attr.expression), shell.quote(handle.path)),
+        '"$fix" --config jobs=%d --config memory=%d %s eval %s > "$execroot"/%s' % (jobs, memory, bindings, shell.quote(ctx.attr.expression), shell.quote(handle.path)),
         _archive(archive.path, "--exclude=.fix/labels "),
     ]
     _run(ctx, commands, inputs + archives, [archive, handle], "FixRun", jobs, memory)

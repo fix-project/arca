@@ -1,5 +1,4 @@
 use super::test_program;
-use fix::Memoization;
 use fixruntime::{
     Blob, Handle, Storage, Tree, api::Backend, arca::trust::Trust, repository::Repository,
     storage::repository::RepositoryStorage,
@@ -19,7 +18,7 @@ fn backend_executes_with_the_configured_authorities() {
         .into_ref();
     let author: Handle = storage.canonicalize(author.into()).unwrap().into();
     let trust = Trust::parse(&format!("{author}\n")).unwrap();
-    let backend = Arc::new(Backend::new(storage, trust, Memoization::Auto));
+    let backend = Arc::new(Backend::new(storage, trust));
     {
         fixruntime::api::Shell::initialize(backend.clone(), scheduler);
         let child = {
@@ -60,7 +59,7 @@ fn backend_executes_with_the_configured_authorities() {
 
 fn data_backend() -> Backend {
     let storage = Arc::new(RepositoryStorage::new(Repository::init(".fix").unwrap()));
-    Backend::new(storage, Trust::default(), Memoization::Never)
+    Backend::new(storage, Trust::default())
 }
 
 #[kernel::test]

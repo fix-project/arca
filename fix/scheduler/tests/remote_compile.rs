@@ -35,7 +35,12 @@ impl Machine {
     ) -> Output {
         let mut command = Command::new(fixture(env!("FIX")));
         command
-            .args(["-j", &jobs.to_string(), "--memory", "8192"])
+            .args([
+                "--config",
+                &format!("jobs={jobs}"),
+                "--config",
+                "memory=8192",
+            ])
             .args(arguments)
             .current_dir(cwd)
             .env("FIX_CONFIG_DIR", self.directory.join("config"))
@@ -101,13 +106,19 @@ fn cloned_compilation_thunks_can_be_applied() {
     source.run(&repository, &["init"], None);
     source.run(
         &repository,
-        &["pull", "--exact", "bootstrap", "compile"],
+        &[
+            "--config",
+            "pull.mode=exact",
+            "pull",
+            "bootstrap",
+            "compile",
+        ],
         None,
     );
     let module = fixture(env!("MODULE"));
     let wasm = source.run(
         &repository,
-        &["create-blob", module.to_str().unwrap()],
+        &["plumbing", "create-blob", module.to_str().unwrap()],
         None,
     );
     let wasm_name = String::from_utf8(wasm.stdout).unwrap();
@@ -131,7 +142,7 @@ fn cloned_compilation_thunks_can_be_applied() {
     std::fs::create_dir(&bin).unwrap();
     let quote = |path: &Path| format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"));
     let script = format!(
-        "#!/bin/sh\nexport FIX_CONFIG_DIR={} XDG_DATA_HOME={} SSH_AUTH_SOCK={}\nexec {} -C {} -j 4 --memory 8192 serve --stdio\n",
+        "#!/bin/sh\nexport FIX_CONFIG_DIR={} XDG_DATA_HOME={} SSH_AUTH_SOCK={}\nexec {} -C {} --config jobs=4 --config memory=8192 serve --stdio\n",
         quote(&source.directory.join("config")),
         quote(&source.directory.join("data")),
         quote(&source.agent.socket),
@@ -167,12 +178,17 @@ fn cloned_compilation_thunks_can_be_applied() {
         "{diagnostics}"
     );
     let result = String::from_utf8(evaluated.stdout).unwrap();
-    let value = destination.run(&cloned, &["read-blob", "--u64", result.trim()], None);
+    let value = destination.run(
+        &cloned,
+        &["plumbing", "read-blob", "--u64", result.trim()],
+        None,
+    );
     assert_eq!(String::from_utf8(value.stdout).unwrap().trim(), "42");
     let evaluated = destination.run_with_jobs(
         &cloned,
         &[
-            "--summarize",
+            "--config",
+            "summarize=true",
             "*#(1073741824u64 *@label(\"origin:addblob\") 1u64 2u64)",
         ],
         Some(&bin),
@@ -186,6 +202,10 @@ fn cloned_compilation_thunks_can_be_applied() {
     let fields: Vec<_> = row.split_whitespace().collect();
     assert_eq!(&fields[1..3], &["0", "0"], "{diagnostics}");
     let result = String::from_utf8(evaluated.stdout).unwrap();
-    let value = destination.run(&cloned, &["read-blob", "--u64", result.trim()], None);
+    let value = destination.run(
+        &cloned,
+        &["plumbing", "read-blob", "--u64", result.trim()],
+        None,
+    );
     assert_eq!(String::from_utf8(value.stdout).unwrap().trim(), "3");
 }

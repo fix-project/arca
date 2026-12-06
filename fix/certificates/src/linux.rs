@@ -45,6 +45,12 @@ pub struct Config {
     pub jobs: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summarize: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abbreviate: Option<String>,
 }
 
 pub fn read_config(path: &Path) -> Result<Config, Error> {

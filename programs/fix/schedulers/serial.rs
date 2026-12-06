@@ -1,28 +1,29 @@
-use alloc::collections::BTreeSet;
 use core::cell::RefCell;
 use fixscheduler::collector;
 use fixscheduler::{
     executor::Scheduler,
-    kernel::Advice,
-    shell::{Value, ValueType, fields},
+    shell::{Value, fields},
     storage,
 };
-use fixwasm::backend::Tree;
-use fixwasm::{Error, Value as AsValue};
+use fixwasm::Error;
 
 pub struct Serial {
-    requested: RefCell<BTreeSet<[u8; 32]>>,
     cluster: RefCell<Option<alloc::rc::Rc<fixscheduler::remote::Cluster>>>,
 }
 
 impl Scheduler for Serial {
+    fn complete(&self, result: &Value) -> Result<(), Error> {
+        fixscheduler::storage::persist(result)?;
+        Ok(())
+    }
+
     /// For eval, reuse a coupon or execute inline.
     async fn eval(&self, input: &Value) -> Result<Value, Error> {
         if let Some(coupon) = collector::claims(1, input)?.into_iter().next() {
             fixscheduler::kernel::cached(1, input)?;
             return Ok(coupon);
         }
-        collector::eval(self, input, &mut |coupon| self.retain(coupon)).await
+        collector::eval(self, input, &mut |coupon| storage::cache(coupon).map(drop)).await
     }
     /// For think, reuse a coupon or execute inline.
     async fn think(&self, input: &Value) -> Result<Value, Error> {
@@ -30,7 +31,7 @@ impl Scheduler for Serial {
             fixscheduler::kernel::cached(4, input)?;
             return Ok(coupon);
         }
-        collector::think(self, input, &mut |coupon| self.retain(coupon)).await
+        collector::think(self, input, &mut |coupon| storage::cache(coupon).map(drop)).await
     }
     /// For force, reuse a coupon or execute inline.
     async fn force(&self, input: &Value) -> Result<Value, Error> {
@@ -38,7 +39,7 @@ impl Scheduler for Serial {
             fixscheduler::kernel::cached(3, input)?;
             return Ok(coupon);
         }
-        collector::force(self, input, &mut |coupon| self.retain(coupon)).await
+        collector::force(self, input, &mut |coupon| storage::cache(coupon).map(drop)).await
     }
     /// For apply, reuse a coupon or execute inline.
     async fn apply(&self, input: &Value) -> Result<Value, Error> {
@@ -46,7 +47,7 @@ impl Scheduler for Serial {
             fixscheduler::kernel::cached(2, input)?;
             return Ok(coupon);
         }
-        collector::apply(self, input, &mut |coupon| self.retain(coupon)).await
+        collector::apply(self, input, &mut |coupon| storage::cache(coupon).map(drop)).await
     }
     /// For select, reuse a coupon or execute inline.
     async fn select(&self, input: &Value) -> Result<Value, Error> {
@@ -54,7 +55,7 @@ impl Scheduler for Serial {
             fixscheduler::kernel::cached(6, input)?;
             return Ok(coupon);
         }
-        collector::select(self, input, &mut |coupon| self.retain(coupon)).await
+        collector::select(self, input, &mut |coupon| storage::cache(coupon).map(drop)).await
     }
 
     /// Identify data locally, then try its registered sources in order.
@@ -81,26 +82,6 @@ impl Scheduler for Serial {
         }
         Err(Error::OutOfBounds)
     }
-
-    /// Remember canonicalization advice for an available target.
-    fn on_advice(&self, advice: &Advice) -> Result<(), Error> {
-        if advice.key_is("fix::canonicalize")? {
-            let target = if matches!(
-                advice.target.value_type(),
-                ValueType::Thunk | ValueType::Ref | ValueType::Encode
-            ) {
-                storage::identify(&advice.target)?
-            } else {
-                Some(advice.target.clone())
-            };
-            if let Some(target) = target {
-                self.requested
-                    .borrow_mut()
-                    .insert(target.raw_handle_bytes()?);
-            }
-        }
-        Ok(())
-    }
 }
 
 impl Serial {
@@ -117,62 +98,18 @@ impl Serial {
         Ok(self.cluster.borrow_mut().get_or_insert(cluster).clone())
     }
 
-    /// Cache coupons, retaining results for the advised input and its Thunk/Encode forms.
-    pub fn retain(&self, coupon: &Tree) -> Result<(), Error> {
-        let claim = storage::identify(&fixscheduler::shell::child(coupon, 1)?)?
-            .ok_or(Error::OutOfBounds)?;
-        let input = fixscheduler::shell::child(&claim, 1)?;
-        let input = if matches!(
-            input.value_type(),
-            ValueType::Thunk | ValueType::Ref | ValueType::Encode
-        ) {
-            storage::identify(&input)?
-        } else {
-            Some(input)
-        };
-        let requested = match input {
-            Some(input) => self.requested.borrow().contains(&input.raw_handle_bytes()?),
-            None => false,
-        };
-        if requested {
-            storage::recommend(coupon)?;
-        } else {
-            storage::cache(coupon, false)?;
-        }
-        Ok(())
-    }
-
-    /// Create a scheduler with no canonicalization advice.
     pub fn new() -> Result<Self, Error> {
         Ok(Self {
-            requested: RefCell::default(),
             cluster: RefCell::new(None),
         })
     }
 }
 
-/// Run this scheduler and retain the final coupon when requested by the caller.
+/// Run this scheduler and return its result.
 pub fn run(combination: &fixwasm::Handle<fixwasm::Object<fixwasm::Tree>>) -> Result<Value, Error> {
-    use fixscheduler::{executor, kernel::worker, storage};
+    use fixscheduler::{executor, kernel::worker};
     let io = fixscheduler::io::Io;
     let result = executor::run_inline(combination, &Serial::new()?, &io)?;
-    let raw = fixwasm::Value::equals(
-        &fixwasm::Value::get(combination, 2),
-        fixwasm::Blob::create(b"load"),
-    )?;
-    let result = if !raw
-        && !worker::returns_coupon()?
-        && !fixwasm::Value::equals(
-            &fixwasm::Value::get(combination, 2),
-            fixwasm::Blob::create(b"todo"),
-        )? {
-        fixscheduler::collector::result(&result)?
-    } else {
-        result
-    };
-    if !raw && worker::returns_coupon()? {
-        storage::cache(&result, true)?;
-    }
     worker::finish(&result)?;
     Ok(result)
 }

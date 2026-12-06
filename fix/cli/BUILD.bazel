@@ -30,14 +30,17 @@ rust_test(
     srcs = ["client_tests.rs"],
     edition = "2024",
     deps = [":client", "//fix/api:api_alloc", "//fix/repository"],
-    data = [":fix", "//bootstrap:seed_tool", "//programs/fix:compile_elf", "//programs/fix:scheduler_elf", "//programs/fix:addblob_elf", "//programs/fix/parser:parser_elf", ":scheduler_failure_elf"],
+    data = [":fix", "//bootstrap:seed_tool", "//programs/fix:compile_elf", "//programs/fix:scheduler_elf", "//programs/fix/schedulers:recompute_elf", "//programs/fix:addblob_elf", "//programs/fix/parser:parser_elf", ":scheduler_failure_elf", ":memo_hint_elf", "//programs/fix/schedulers:serial_elf"],
     rustc_env = {
         "BACKEND": "$(rootpath :fix)",
         "SEED": "$(rootpath //bootstrap:seed_tool)",
         "COMPILER": "$(rootpath //programs/fix:compile_elf)",
+        "RECOMPUTE": "$(rootpath //programs/fix/schedulers:recompute_elf)",
         "SCHEDULER": "$(rootpath //programs/fix:scheduler_elf)",
         "ADD": "$(rootpath //programs/fix:addblob_elf)",
         "PARSER": "$(rootpath //programs/fix/parser:parser_elf)",
+        "MEMO_HINT": "$(rootpath :memo_hint_elf)",
+        "SERIAL": "$(rootpath //programs/fix/schedulers:serial_elf)",
         "SCHEDULER_FAILURE": "$(rootpath :scheduler_failure_elf)",
     },
     size = "medium",
@@ -74,6 +77,22 @@ rust_shared_library(
 fix_procedure(
     name = "scheduler_failure",
     wasm = ":scheduler_failure_wasm",
+    memories = 3,
+    runnable = True,
+)
+
+rust_shared_library(
+    name = "memo_hint_wasm",
+    srcs = ["tests/memo_hint.rs"],
+    crate_root = "tests/memo_hint.rs",
+    edition = "2024",
+    platform = WASM,
+    deps = ["//fix/sdk"],
+)
+
+fix_procedure(
+    name = "memo_hint",
+    wasm = ":memo_hint_wasm",
     memories = 3,
     runnable = True,
 )

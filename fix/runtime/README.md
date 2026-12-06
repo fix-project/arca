@@ -6,29 +6,31 @@ Run commands with `bazel run //fix -- COMMAND …`.
 An invalid local `.fix` reports an error rather than selecting a parent.
 
 Use `-C DIRECTORY` before the command to run from another directory, as in Git:
-`bazel run //fix -- -C /path/to/project read-tree inputs`.
+`bazel run //fix -- -C /path/to/project plumbing read-tree inputs`.
 Repository discovery and relative file arguments use that directory; repeated
 `-C` options are applied in order.
 
 ```sh
 fix init
-blob=$(fix create-blob input.bin)
-tree=$(fix create-tree "$blob" -l inputs)
-fix read-tree inputs
-fix create-application-thunk inputs -l pending
-fix resolve pending
+blob=$(fix plumbing create-blob input.bin)
+tree=$(fix -l inputs plumbing create-tree "$blob")
+fix plumbing read-tree inputs
+fix -l pending plumbing create-application-thunk inputs
+fix plumbing resolve pending
 ```
 
-Constructors print a canonical hexadecimal handle. Values can be full handles
+Prefix the parser-free commands below with `fix plumbing`. The `label`
+commands run directly under `fix`. Constructors print a canonical
+hexadecimal handle. Values can be full handles
 or label names; hexadecimal handles take precedence. Unary commands read one
 whitespace-separated value from stdin when their argument is `-`.
 
 | Command | Input and result |
 | --- | --- |
 | `repository` | Print the absolute path to the active `.fix` directory |
-| `schedule [-j N] [--memoize=auto|always|never] [--trusted-tagger CALLABLE]… COMBINATION` | Run a Fix combination with kernel scheduler effects; persist and print its result |
+| `think VALUE` | Take one Think step on a stored Thunk and print the result handle |
+| `schedule [--trusted-tagger CALLABLE]… COMBINATION` | Run a Fix combination with kernel scheduler effects; persist and print its result |
 | `visit [--paths] VALUE` | Print reachable stored Objects once each; `--paths` prints NUL-separated data, record, index, and explicitly selected label paths relative to the repository's parent; omit literal Blobs and do not evaluate thunks |
-
 | `create-blob FILE… \| --files-from MANIFEST \| --string TEXT \| --u8 NUMBER \| --u32 NUMBER \| --u64 NUMBER` | File bytes or formatted argument → Blob handle(s); manifests contain NUL-separated paths, `-` reads stdin |
 | `create-tree [--bindings] VALUE… \| -` | Arguments, or stdin tokens → ordered Tree handle; `--bindings -` reads NUL-separated name/value pairs |
 | `read-blob [--string \| --u8 \| --u32 \| --u64] VALUE` | Blob Object → bytes, text, or unsigned decimal integer |
@@ -79,24 +81,16 @@ Evaluation defaults to the host's available parallelism. Input objects are read
 from the repository on demand; newly produced objects are persisted before the
 result handle is printed.
 
-`eval` and `think` accept `--scheduler CALLABLE`, which defaults to
-`FIX_SCHEDULER` or the repository's `scheduler` label. The scheduler callable
-needs ordinary Runnable admission. The wrappers construct
+The `scheduler` setting selects the scheduler for `eval` and `plumbing think`. The
+callable needs ordinary Runnable admission. The wrappers construct
 `[memory_limit, scheduler, mode, input]` and run `schedule`. They check the
 claim and kernel author of the returned coupon before printing the result.
-The request mode chooses an Eval or Think coupon. Combination metadata is an
-little-endian u64 byte limit; an omitted or malformed limit rejects the application;
-the prototype uses it for placement and does not enforce it. `--memoize=auto` (the default) keeps
-intermediate coupons in memory and persists only the final evaluation coupon. `always` persists intermediate coupons too;
-`never` disables automatic persistence and disk cache lookup. In `never` mode the scheduler returns the result directly; generated coupons
-are not published and the wrappers skip coupon verification.
-`-j 1` uses the same userspace evaluator serially; multiple workers share a work
-queue and help execute queued work while waiting for their child evaluations.
+Combination metadata is a little-endian u64 byte limit.
 
-`eval --memoize=always` saves application coupons and reuses existing zero-author
-application coupons for the same canonical combination. A hit returns the
-existing certificate unchanged. Conditional coupons are indexed but not reused;
-their assumptions must first be propagated through collector derivations.
+The scheduler chooses whether to read cached claims, index coupons in memory,
+or persist them. The supplied schedulers persist final evaluation coupons and
+index intermediate coupons in memory. Hint also persists Apply and Eval
+coupons for targets marked with `fix::canonicalize` advice.
 Saved coupons retain their inputs and results, increasing repository size.
 
 Stored Tags are indexed at
@@ -125,16 +119,16 @@ executable or kernel file. Besides the plumbing above, it provides:
 
 | Command | Input and result |
 | --- | --- |
-| `parse SCRIPT [-b NAME=EXPRESSION]...` | Construct a value from a script (`-` reads stdin) |
-| `run SCRIPT [-b NAME=EXPRESSION]...` | Parse and evaluate a script |
-| `compile EXPRESSION [UNITS]` | Evaluate `compile` applied to a Wasm module, yielding a Runnable or an Error Tag |
-| `flatware-import PATH [NAME]` | UNIX file, directory, or symlink → Flatware descriptor |
-| `flatware-export EXPRESSION PATH` | Flatware descriptor → new UNIX path |
+| `parse SCRIPT` | Construct a value from a script (`-` reads stdin) |
+| `eval EXPRESSION` | Evaluate an expression recursively (`-` reads a script from stdin) |
+| `read EXPRESSION` | Write Blob bytes or one canonical Tree child handle per line |
+| `flatware import PATH [NAME]` | UNIX file, directory, or symlink → Flatware descriptor |
+| `flatware export EXPRESSION PATH` | Flatware descriptor → new UNIX path |
 | `export [--without-backing EXPRESSION]... EXPRESSION ARCHIVE [EXPRESSION...]` | Package values and their reachable records and data |
 | `sign TAG` / `sign --all` | Add the selected identities’ signatures to one Tag or every stored Tag |
 | `import [--sign] ARCHIVE` | Import repository data, optionally signing imported Tags |
 
-The [compiler wrapper](../../programs/fix/compile.rs) behind `compile`
+The [compiler wrapper](../../programs/fix/compile.rs) used by `@compile("PATH")`
 authenticates its resources and phase state, checks command exit statuses, and
 returns a `[author, ELF, "Runnable"]` Tag or an Error Tag containing the failed
 Flatware result. Flatware import and export use the native library described in
@@ -145,5 +139,5 @@ Flatware result. Flatware import and export use the native library described in
 integers with checked bounds. `read-blob` writes raw bytes by default; matching
 format flags read UTF-8 text or decimal integers of the specified exact width.
 
-Construction and evaluation are separate: `parse` constructs a value and `run`
-evaluates it. `eval --encode` wraps an input Thunk in a strict Encode before evaluation.
+Use `parse` to construct a value from a script and `eval` for recursive
+evaluation. Prefix a Thunk with `*` to request strict evaluation in an expression.

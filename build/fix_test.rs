@@ -63,16 +63,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     assert!(seed.status()?.success(), "test seeding failed");
-    let mut arguments = vec!["run".to_owned(), env::var("FIX_TEST_SCRIPT")?];
+    let mut arguments = Vec::new();
     for label in labels {
         arguments.extend(["-b".into(), format!("{label}=@label(\"{label}\")")]);
     }
+    let script = env::var("FIX_TEST_SCRIPT")?
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    arguments.extend(["eval".into(), format!("@script(\"{script}\")")]);
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let handle = call(&fix, &arguments);
-    let value = command(&fix, &["read-blob", &handle]);
+    let value = command(&fix, &["plumbing", "read-blob", &handle]);
     assert!(
         value.status.success(),
-        "fix read-blob {handle} failed: {}",
+        "fix plumbing read-blob {handle} failed: {}",
         String::from_utf8_lossy(&value.stderr)
     );
     assert_eq!(hex::encode(value.stdout), env::var("FIX_TEST_EXPECTED")?);

@@ -187,11 +187,8 @@ pub enum LabelCommand {
     Delete { name: String },
 }
 
-/// Commands whose value operands are handles or label names.
 #[derive(Subcommand, Debug)]
-pub enum Plumbing {
-    /// Print the repository path.
-    Repository,
+pub enum StorageCommand {
     /// Import an archive into the repository.
     Import {
         archive: PathBuf,
@@ -205,13 +202,23 @@ pub enum Plumbing {
         #[arg(required_unless_present = "all")]
         value: Option<String>,
     },
-    /// Import a directory as a Flatware tree.
-    FlatwareImport { path: PathBuf, name: Option<String> },
     /// List, read, or write labels.
     #[command(subcommand)]
     Label(LabelCommand),
     /// Analyze a name or label without evaluation or retrieval.
     Info(Operand),
+    /// Use parser-free operations on stored handles and labels.
+    #[command(subcommand)]
+    Plumbing(Plumbing),
+}
+
+/// Parser-free commands whose operands are handles or label names.
+#[derive(Subcommand, Debug)]
+pub enum Plumbing {
+    /// Print the repository path.
+    Repository,
+    /// Take one Think step on a stored thunk and print the result.
+    Think(Operand),
     /// Print a value's handle.
     Resolve(Operand),
     /// Write a Blob's contents to stdout.
@@ -288,10 +295,10 @@ pub enum Plumbing {
 
 impl Plumbing {
     /// Whether `-l` can label this command's result.
-    pub fn creates(&self) -> bool {
+    fn labels_result(&self) -> bool {
         matches!(
             self,
-            Self::FlatwareImport { .. }
+            Self::Think(_)
                 | Self::CreateBlob(_)
                 | Self::CreateTree { .. }
                 | Self::CreateRef(_)
@@ -395,6 +402,29 @@ pub fn visit(
     Ok(())
 }
 
+pub fn flatware_import(
+    path: &Path,
+    name: Option<String>,
+    label: &Option<String>,
+    options: &crate::Options,
+) -> Result<(), CliError> {
+    let repository = options.configure(Repository::discover(".")?);
+    let name = match name {
+        Some(name) => name.into_bytes(),
+        None => {
+            use std::os::unix::ffi::OsStrExt;
+            std::path::absolute(path)
+                .map_err(io_error)?
+                .file_name()
+                .map(|name| name.as_bytes().to_vec())
+                .unwrap_or_default()
+        }
+    };
+    let tree = flatware_tree::import(&repository, path, &name, flatware_tree::Symlinks::Preserve)
+        .map_err(|error| CliError::Backend(error.to_string()))?;
+    created(&repository, label, tree.into())
+}
+
 pub fn flatware_export(value: &str, path: &Path) -> Result<(), CliError> {
     let repository = Repository::discover(".")?;
     let tree = Tree::try_from(resolve(&repository, value)?)?;
@@ -406,10 +436,15 @@ fn backend(error: crate::Error) -> CliError {
     CliError::Backend(error.to_string())
 }
 
-fn execute(options: crate::Options, profile: bool, arguments: Vec<String>) -> Result<u8, CliError> {
+fn execute(
+    options: crate::Options,
+    profile: bool,
+    label: Option<String>,
+    operation: impl FnOnce(&mut crate::Client) -> Result<crate::Value, crate::Error>,
+) -> Result<u8, CliError> {
     let mut client = crate::Client::open(Path::new("."), options).map_err(backend)?;
     client.set_profile(profile);
-    let value = match client.execute(&arguments) {
+    let value = match operation(&mut client) {
         Ok(value) => value,
         Err(error @ crate::Error::Execution { status, .. }) => {
             common::progress::println(error.to_string());
@@ -417,24 +452,28 @@ fn execute(options: crate::Options, profile: bool, arguments: Vec<String>) -> Re
         }
         Err(error) => return Err(backend(error)),
     };
+    if let Some(label) = label {
+        client.label(&label, &value).map_err(backend)?;
+    }
     print(&mut Output, client.save(&value).map_err(backend)?)?;
     Ok(0)
 }
 
 pub fn run(
-    command: Plumbing,
+    command: StorageCommand,
     label: Option<String>,
     options: crate::Options,
     profile: bool,
 ) -> Result<u8, CliError> {
-    if label.is_some() && !command.creates() {
+    if label.is_some()
+        && !matches!(&command, StorageCommand::Plumbing(command) if command.labels_result())
+    {
         return Err(CliError::Usage("-l labels an expression result"));
     }
     let repository = options.configure(Repository::discover(".")?);
     let mut output = Output;
     match command {
-        Plumbing::Repository => print(&mut output, repository.path())?,
-        Plumbing::Info(operand) => {
+        StorageCommand::Info(operand) => {
             let report = crate::info::describe(
                 &repository,
                 &single(&operand.value)?,
@@ -442,44 +481,45 @@ pub fn run(
             )?;
             output.try_write_all(report.as_bytes())?;
         }
-        Plumbing::Import { archive, sign } => crate::archive::import(&repository, &archive, sign)?,
-        Plumbing::Sign { all, value } => match (all, value) {
+        StorageCommand::Import { archive, sign } => {
+            crate::archive::import(&repository, &archive, sign)?
+        }
+        StorageCommand::Sign { all, value } => match (all, value) {
             (true, None) => repository.sign_all_tags()?,
             (false, Some(value)) => repository.sign_tag(&value)?,
             _ => return Err(CliError::Usage("expected a Tag or --all")),
         },
-        Plumbing::FlatwareImport { path, name } => {
-            let name = match name {
-                Some(name) => name.into_bytes(),
-                None => {
-                    use std::os::unix::ffi::OsStrExt;
-                    std::path::absolute(&path)
-                        .map_err(io_error)?
-                        .file_name()
-                        .map(|name| name.as_bytes().to_vec())
-                        .unwrap_or_default()
-                }
-            };
-            let tree =
-                flatware_tree::import(&repository, &path, &name, flatware_tree::Symlinks::Preserve)
-                    .map_err(|error| CliError::Backend(error.to_string()))?;
-            created(&repository, &label, tree.into())?;
-        }
-        Plumbing::Label(LabelCommand::List) => {
+        StorageCommand::Label(LabelCommand::List) => {
             for name in repository.labels()? {
                 print(&mut output, name)?;
             }
         }
-        Plumbing::Label(LabelCommand::Get { name }) => {
+        StorageCommand::Label(LabelCommand::Get { name }) => {
             print(&mut output, repository.read_label(&name)?)?;
         }
-        Plumbing::Label(LabelCommand::Set { name, value }) => {
+        StorageCommand::Label(LabelCommand::Set { name, value }) => {
             let value = resolve(&repository, &single(&value)?)?;
             repository.write_label(&name, value)?;
         }
-        Plumbing::Label(LabelCommand::Delete { name }) => {
+        StorageCommand::Label(LabelCommand::Delete { name }) => {
             repository.remove_label(&name)?;
         }
+        StorageCommand::Plumbing(command) => {
+            return run_plumbing(command, repository, label, options, profile);
+        }
+    }
+    Ok(0)
+}
+
+fn run_plumbing(
+    command: Plumbing,
+    repository: Repository,
+    label: Option<String>,
+    options: crate::Options,
+    profile: bool,
+) -> Result<u8, CliError> {
+    let mut output = Output;
+    match command {
         Plumbing::ReadBlob { format, value } => {
             let blob = Blob::try_from(resolve(&repository, &single(&value)?)?)?;
             let bytes = repository.read_blob(blob)?;
@@ -610,19 +650,25 @@ pub fn run(
         } => {
             visit(&values, &without_backing, paths, None, &options)?;
         }
+        Plumbing::Repository => print(&mut output, repository.path())?,
+        Plumbing::Think(operand) => {
+            let name = value(&repository, operand)?.to_string();
+            return execute(options, profile, label, |client| {
+                let thunk = client.lookup(&name)?;
+                client.think(&thunk)
+            });
+        }
         Plumbing::Call { combination } => {
-            return execute(options, profile, vec!["call".into(), combination]);
+            return execute(options, profile, None, |client| {
+                client.execute(&["call".into(), combination])
+            });
         }
         Plumbing::Schedule {
             trusted_taggers,
             todo,
             combination,
         } => {
-            let mut arguments = vec![
-                "schedule".into(),
-                "--memoize".into(),
-                options.memoize.to_string(),
-            ];
+            let mut arguments = vec!["schedule".into()];
             for tagger in trusted_taggers {
                 arguments.extend(["--trusted-tagger".into(), tagger]);
             }
@@ -631,7 +677,7 @@ pub fn run(
                 arguments.extend_from_slice(pair);
             }
             arguments.push(combination);
-            return execute(options, profile, arguments);
+            return execute(options, profile, None, |client| client.execute(&arguments));
         }
         Plumbing::Resolve(operand) => print(&mut output, value(&repository, operand)?)?,
         Plumbing::Len(operand) => {

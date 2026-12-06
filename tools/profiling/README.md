@@ -3,8 +3,8 @@
 Capture a guest call graph with the normal command:
 
 ```sh
-fix --perf run.perf.data -j 1 run /path/to/workload.fix
-fix --perf bootstrap.perf.data -j 16 --memory 16384 bootstrap /path/to/seed.tar
+fix --config perf=run.perf.data --config jobs=1 eval '@script("/path/to/workload.fix")'
+fix --config perf=bootstrap.perf.data --config jobs=16 --config memory=16384 bootstrap /path/to/seed.tar
 ```
 
 Open the report:
@@ -21,7 +21,7 @@ perf report --no-inline -i run.perf.data --children -g graph,0.5,caller
 perf script --no-inline -i run.perf.data -F +period
 ```
 
-`--perf` needs no external tool to record or export. It writes a Linux
+`--config perf=PATH` needs no external tool to record or export. It writes a Linux
 `perf.data` file with `PERF_SAMPLE_CALLCHAIN`, per-vCPU CPU numbers and thread
 names, monotonic timestamps, and nanosecond sample periods. Existing outputs
 are not overwritten. The exact sampled ELF images, ambiguous image candidates, kernel, raw snapshots,
@@ -35,7 +35,7 @@ with an explicit event name. Weights include halted vCPUs and time spent in
 KVM while the guest instruction pointer remains stopped. Sum over workers
 is capacity time, so a 16-vCPU, 10-second interval can contain 160 seconds of
 weight. Do not interpret those weights as an exclusive CPU-time partition.
-Sample counts are not invocation counts. Use `--profile` alongside `--perf`
+Sample counts are not invocation counts. Use `--config profile=true` alongside `--config perf=PATH`
 when request counts and coarse runtime spans are also needed.
 
 Guest kernel and user ELFs use separate synthetic process address spaces to

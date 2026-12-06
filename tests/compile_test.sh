@@ -8,12 +8,12 @@ export FIX_CONFIG_DIR="$TEST_TMPDIR/config"
 "$fix" init
 "$fix" import "$root/$4"
 export FIX_TRUST="$TEST_TMPDIR/.fix/trust"
-fib=$("$fix" -j 4 compile "@file(\"$root/$2\")" 2)
-"$fix" is-tag "$fib"
-add=$("$fix" -j 4 compile "@file(\"$root/$3\")" 2)
-result=$("$fix" -j 4 "*#(536870912u64 @handle(\"$fib\") 5u64 @handle(\"$add\"))")
-test "$("$fix" read-blob --u64 "$result")" = 8
-error=$("$fix" -j 4 compile '"not WebAssembly"')
-"$fix" is-tag "$error"
-mapfile -t fields < <("$fix" read-tree "$error")
-test "$("$fix" read-blob --string "${fields[2]}")" = Error
+fib=$("$fix" --config jobs=4 "*#(549453824u64 @label(\"compile\") @file(\"$root/$2\") 2u64)")
+"$fix" plumbing is-tag "$fib"
+add=$("$fix" --config jobs=4 "*#(549453824u64 @label(\"compile\") @file(\"$root/$3\") 2u64)")
+result=$("$fix" --config jobs=4 "*#(536870912u64 @handle(\"$fib\") 5u64 @handle(\"$add\"))")
+test "$("$fix" plumbing read-blob --u64 "$result")" = 8
+error=$("$fix" --config jobs=4 '*#(545259520u64 @label("compile") "not WebAssembly")')
+"$fix" plumbing is-tag "$error"
+mapfile -t fields < <("$fix" plumbing read-tree "$error")
+test "$("$fix" plumbing read-blob --string "${fields[2]}")" = Error

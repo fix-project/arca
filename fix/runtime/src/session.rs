@@ -45,15 +45,13 @@ struct State {
 }
 pub struct Scheduler {
     pub scheduler: String,
-    pub memoize: fix::Memoization,
     state: KMutex<State>,
     ready: KCondvar,
 }
 impl Scheduler {
-    pub fn new(scheduler: String, memoize: fix::Memoization) -> Arc<Self> {
+    pub fn new(scheduler: String) -> Arc<Self> {
         Arc::new(Self {
             scheduler,
-            memoize,
             state: KMutex::new(State {
                 started: false,
                 stopped: None,

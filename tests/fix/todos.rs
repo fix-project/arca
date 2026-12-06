@@ -82,11 +82,12 @@ fn scheduler_acquires_the_named_blob_and_skips_a_mismatching_body() {
     let object = text(run(
         &directory,
         &[
+            "-l",
+            "source",
+            "plumbing",
             "create-blob",
             "--string",
             std::str::from_utf8(contents).unwrap(),
-            "-l",
-            "source",
         ],
         true,
     ));
@@ -134,19 +135,38 @@ fn scheduler_acquires_the_named_blob_and_skips_a_mismatching_body() {
     std::fs::remove_file(backing).unwrap();
     run(
         &directory,
-        &["create-identification-thunk", "source", "-l", "identify"],
+        &[
+            "-l",
+            "identify",
+            "plumbing",
+            "create-identification-thunk",
+            "source",
+        ],
         true,
     );
     run(
         &directory,
-        &["create-strict-encode", "identify", "-l", "input"],
+        &[
+            "-l",
+            "input",
+            "plumbing",
+            "create-strict-encode",
+            "identify",
+        ],
         true,
     );
     assert_eq!(
-        text(run(&directory, &["-j", "1", "eval", &label("input")], true)),
+        text(run(
+            &directory,
+            &["--config", "jobs=1", "eval", &label("input")],
+            true
+        )),
         object
     );
-    assert_eq!(run(&directory, &["read-blob", "source"], true), contents);
+    assert_eq!(
+        run(&directory, &["plumbing", "read-blob", "source"], true),
+        contents
+    );
     server.join().unwrap();
 }
 
@@ -155,15 +175,15 @@ fn named_references_do_not_grant_object_authority() {
     let directory = Directory::new("reference-authority");
     run(&directory, &["init"], true);
     seed(&directory);
-    let empty = text(run(&directory, &["create-tree", "-"], true));
+    let empty = text(run(&directory, &["plumbing", "create-tree", "-"], true));
     let claim = text(run(
         &directory,
-        &["create-blob", "--string", "Runnable"],
+        &["plumbing", "create-blob", "--string", "Runnable"],
         true,
     ));
     let tree = text(run(
         &directory,
-        &["create-tree", &empty, &empty, &claim],
+        &["plumbing", "create-tree", &empty, &empty, &claim],
         true,
     ));
     let flags = u8::from_str_radix(&tree[62..], 16).unwrap();
@@ -180,11 +200,11 @@ fn named_references_do_not_grant_object_authority() {
         text(run(&directory, &["parse", "pinned.fix"], true)),
         reference
     );
-    run(&directory, &["resolve", &tag], false);
-    run(&directory, &["read-tree", &tag], false);
+    run(&directory, &["plumbing", "resolve", &tag], false);
+    run(&directory, &["plumbing", "read-tree", &tag], false);
     run(&directory, &["parse", "raw.fix"], false);
     assert_eq!(
-        run(&directory, &["read-tree", &tree], true)
+        run(&directory, &["plumbing", "read-tree", &tree], true)
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.is_empty())
             .count(),
@@ -202,10 +222,10 @@ fn pinned_script_imports_remain_nonresident_until_evaluation() {
     std::fs::write(&path, contents).unwrap();
     let object = text(run(
         &directory,
-        &["create-blob", path.to_str().unwrap()],
+        &["plumbing", "create-blob", path.to_str().unwrap()],
         true,
     ));
-    let reference = text(run(&directory, &["create-ref", &object], true));
+    let reference = text(run(&directory, &["plumbing", "create-ref", &object], true));
     let record = directory.join(".fix/objects").join(&object);
     std::fs::remove_file(
         record
@@ -227,7 +247,7 @@ fn pinned_script_imports_remain_nonresident_until_evaluation() {
         text(run(&directory, &["parse", "recipes/source.fix"], true)),
         reference
     );
-    run(&directory, &["read-blob", &object], false);
+    run(&directory, &["plumbing", "read-blob", &object], false);
     assert_eq!(
         text(run(
             &directory,
@@ -247,14 +267,14 @@ fn pinned_script_imports_remain_nonresident_until_evaluation() {
     run(&imported, &["import", "../source.tar"], true);
     seed(&imported);
     assert_eq!(
-        text(run(&imported, &["resolve", &reference], true)),
+        text(run(&imported, &["plumbing", "resolve", &reference], true)),
         reference
     );
     assert_eq!(
         text(run(&imported, &["todo", "list", &handle(&reference)], true)),
         uri
     );
-    run(&imported, &["resolve", &object], false);
+    run(&imported, &["plumbing", "resolve", &object], false);
     std::fs::write(
         recipe.join("source.fix"),
         format!("*'@todo(\"{reference}\" \"file:../source.bin\")\n"),
@@ -263,12 +283,20 @@ fn pinned_script_imports_remain_nonresident_until_evaluation() {
     assert_eq!(
         text(run(
             &directory,
-            &["-j", "2", "run", "recipes/source.fix"],
+            &[
+                "--config",
+                "jobs=2",
+                "eval",
+                r#"@script("recipes/source.fix")"#
+            ],
             true
         )),
         object
     );
-    assert_eq!(run(&directory, &["read-blob", &object], true), contents);
+    assert_eq!(
+        run(&directory, &["plumbing", "read-blob", &object], true),
+        contents
+    );
 }
 
 fn git_server(connections: usize) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
@@ -350,29 +378,46 @@ fn hydrate(directory: &Path, object: &str, uris: &[&str]) {
     std::fs::remove_file(backing).unwrap();
     run(
         directory,
-        &["create-identification-thunk", object, "-l", "identify"],
+        &[
+            "-l",
+            "identify",
+            "plumbing",
+            "create-identification-thunk",
+            object,
+        ],
         true,
     );
     run(
         directory,
-        &["create-strict-encode", "identify", "-l", "input"],
+        &[
+            "-l",
+            "input",
+            "plumbing",
+            "create-strict-encode",
+            "identify",
+        ],
         true,
     );
     assert_eq!(
-        text(run(directory, &["-j", "2", "eval", &label("input")], true)),
+        text(run(
+            directory,
+            &["--config", "jobs=2", "eval", &label("input")],
+            true
+        )),
         object
     );
 }
 
 fn expected_git_directory(directory: &Path) -> String {
     let value = |arguments: &[&str]| text(run(directory, arguments, true));
-    let zero = value(&["create-blob", "--u64", "0"]);
-    let one = value(&["create-blob", "--u64", "1"]);
+    let zero = value(&["plumbing", "create-blob", "--u64", "0"]);
+    let one = value(&["plumbing", "create-blob", "--u64", "1"]);
     let descriptor = |name: &str, kind: &str, size: usize, contents: &str| {
-        let name = value(&["create-blob", "--string", name]);
-        let kind = value(&["create-blob", "--u8", kind]);
-        let size = value(&["create-blob", "--u64", &size.to_string()]);
+        let name = value(&["plumbing", "create-blob", "--string", name]);
+        let kind = value(&["plumbing", "create-blob", "--u8", kind]);
+        let size = value(&["plumbing", "create-blob", "--u64", &size.to_string()]);
         let stat = value(&[
+            "plumbing",
             "create-tree",
             &zero,
             &kind,
@@ -382,17 +427,17 @@ fn expected_git_directory(directory: &Path) -> String {
             &zero,
             &zero,
         ]);
-        value(&["create-tree", &name, &stat, contents])
+        value(&["plumbing", "create-tree", &name, &stat, contents])
     };
-    let original = value(&["create-blob", "--string", "hello world\n"]);
-    let changed = value(&["create-blob", "--string", "hello world!\n"]);
+    let original = value(&["plumbing", "create-blob", "--string", "hello world\n"]);
+    let changed = value(&["plumbing", "create-blob", "--string", "hello world!\n"]);
     let payload_path = directory.join("payload");
     let payload_bytes = include_bytes!(env!("FIX_GIT_PAYLOAD"));
     std::fs::write(&payload_path, payload_bytes).unwrap();
-    let payload = value(&["create-blob", payload_path.to_str().unwrap()]);
-    let empty = value(&["create-tree", "-"]);
+    let payload = value(&["plumbing", "create-blob", payload_path.to_str().unwrap()]);
+    let empty = value(&["plumbing", "create-tree", "-"]);
     let child = descriptor("child", "4", 12, &original);
-    let children = value(&["create-tree", &child]);
+    let children = value(&["plumbing", "create-tree", &child]);
     let entries = [
         descriptor("file", "4", 13, &changed),
         descriptor("link", "7", 12, &original),
@@ -401,7 +446,7 @@ fn expected_git_directory(directory: &Path) -> String {
         descriptor("payload", "4", payload_bytes.len(), &payload),
         descriptor("submodule", "3", 0, &empty),
     ];
-    let mut arguments = vec!["create-tree"];
+    let mut arguments = vec!["plumbing", "create-tree"];
     arguments.extend(entries.iter().map(String::as_str));
     value(&arguments)
 }
@@ -418,17 +463,25 @@ fn schedulers_share_git_directory_import_and_normalization() {
     add(&directory, "importer", env!("FIX_IMPORTER"));
     let metadata = text(run(
         &directory,
-        &["create-blob", "--u64", "536870912"],
+        &["plumbing", "create-blob", "--u64", "536870912"],
         true,
     ));
-    let uri = text(run(&directory, &["create-blob", "--string", &uri], true));
+    let uri = text(run(
+        &directory,
+        &["plumbing", "create-blob", "--string", &uri],
+        true,
+    ));
     let request = text(run(
         &directory,
-        &["create-tree", &metadata, "importer", &uri],
+        &["plumbing", "create-tree", &metadata, "importer", &uri],
         true,
     ));
     assert_eq!(
-        text(run(&directory, &["-j", "1", "schedule", &request], true)),
+        text(run(
+            &directory,
+            &["--config", "jobs=1", "plumbing", "schedule", &request],
+            true
+        )),
         object
     );
     server.join().unwrap();
@@ -453,14 +506,18 @@ fn directory_contents_agree_across_host_paths_and_file_uris() {
     symlink(&source, directory.join("alias")).unwrap();
     let descriptor = text(run(
         &directory,
-        &["flatware-import", source.to_str().unwrap(), "source"],
+        &["flatware", "import", source.to_str().unwrap(), "source"],
         true,
     ));
-    let fields = text(run(&directory, &["read-tree", &descriptor], true));
+    let fields = text(run(
+        &directory,
+        &["plumbing", "read-tree", &descriptor],
+        true,
+    ));
     let expected = fields.lines().nth(2).unwrap();
     std::fs::write(directory.join("source.fix"), "@file(\"alias\")\n").unwrap();
     assert_eq!(
-        text(run(&directory, &["run", "source.fix"], true)),
+        text(run(&directory, &["eval", r#"@script("source.fix")"#], true)),
         expected
     );
     let uri = format!("file://{}", source.to_str().unwrap().replace(' ', "%20"));
@@ -472,17 +529,25 @@ fn directory_contents_agree_across_host_paths_and_file_uris() {
     add(&directory, "importer", env!("FIX_IMPORTER"));
     let metadata = text(run(
         &directory,
-        &["create-blob", "--u64", "536870912"],
+        &["plumbing", "create-blob", "--u64", "536870912"],
         true,
     ));
-    let uri = text(run(&directory, &["create-blob", "--string", &uri], true));
+    let uri = text(run(
+        &directory,
+        &["plumbing", "create-blob", "--string", &uri],
+        true,
+    ));
     let request = text(run(
         &directory,
-        &["create-tree", &metadata, "importer", &uri],
+        &["plumbing", "create-tree", &metadata, "importer", &uri],
         true,
     ));
     assert_eq!(
-        text(run(&directory, &["-j", "2", "schedule", &request], true)),
+        text(run(
+            &directory,
+            &["--config", "jobs=2", "plumbing", "schedule", &request],
+            true
+        )),
         expected
     );
 }

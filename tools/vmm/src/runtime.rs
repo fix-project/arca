@@ -592,12 +592,7 @@ impl Runtime {
         settings: common::protocol::session::Settings,
         broker: Arc<crate::service::Broker>,
     ) -> u8 {
-        let mut arguments = vec![
-            "fix".into(),
-            "--daemon".into(),
-            settings.scheduler,
-            settings.memoize,
-        ];
+        let mut arguments = vec!["fix".into(), "--daemon".into(), settings.scheduler];
         arguments.extend(settings.arguments);
         self.run_session(
             arguments,

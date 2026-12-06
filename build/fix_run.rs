@@ -54,7 +54,7 @@ fn run() -> Result<()> {
     checked(
         Command::new(&fix)
             .current_dir(&repository.0)
-            .arg("--unsigned")
+            .env("FIX_UNSIGNED", "true")
             .arg("import")
             .arg(archive),
     )?;

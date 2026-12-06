@@ -14,6 +14,10 @@ fn input(name: &str) -> PathBuf {
         .join(name)
 }
 fn repository(name: &str) -> PathBuf {
+    repository_with_programs(name, &[])
+}
+
+fn repository_with_programs(name: &str, programs: &[(&str, &str)]) -> PathBuf {
     let directory = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap()).join(name);
     std::fs::create_dir(&directory).unwrap();
     let output = Command::new(input(env!("BACKEND")))
@@ -31,6 +35,11 @@ fn repository(name: &str) -> PathBuf {
         .arg("toolchain")
         .arg(format!("scheduler={}", input(env!("SCHEDULER")).display()))
         .arg(format!("add={}", input(env!("ADD")).display()))
+        .args(
+            programs
+                .iter()
+                .map(|(name, program)| format!("{name}={}", input(program).display())),
+        )
         .arg(format!("fix-parser={}", input(env!("PARSER")).display()))
         .arg(format!(
             "scheduler-failure={}",
@@ -143,7 +152,14 @@ fn parser_failures_are_distinct_from_literal_error_values() {
     let directory = repository("parser-responses");
     let invoke = |source: &str, config: &Path| {
         Command::new(input(env!("BACKEND")))
-            .args(["-j", "1", "--memory", "2048", "eval", source])
+            .args([
+                "--config",
+                "jobs=1",
+                "--config",
+                "memory=2048",
+                "eval",
+                source,
+            ])
             .current_dir(&directory)
             .env("FIX_TRUST", directory.join(".fix/trust"))
             .env("FIX_UNSIGNED", "true")
@@ -265,7 +281,14 @@ fn an_empty_repository_uses_user_default_programs() {
         assert!(configured.status.success());
     }
     let output = Command::new(input(env!("BACKEND")))
-        .args(["-j", "1", "--memory", "2048", "eval", "1u64"])
+        .args([
+            "--config",
+            "jobs=1",
+            "--config",
+            "memory=2048",
+            "eval",
+            "1u64",
+        ])
         .current_dir(&project)
         .env("FIX_CONFIG_DIR", user.join("config"))
         .env("XDG_DATA_HOME", &data)
@@ -303,7 +326,7 @@ fn an_empty_repository_uses_user_default_programs() {
         .unwrap();
     assert!(added.status.success());
     let synced = Command::new(input(env!("BACKEND")))
-        .args(["pull", "--exact", "home", "payload"])
+        .args(["--config", "pull.mode=exact", "pull", "home", "payload"])
         .current_dir(&project)
         .env("FIX_CONFIG_DIR", user.join("config"))
         .env("XDG_DATA_HOME", &data)
@@ -319,7 +342,14 @@ fn an_empty_repository_uses_user_default_programs() {
     let replacement = home_client.blob(b"new home").unwrap();
     home_client.label("payload", &replacement).unwrap();
     let pulled = Command::new(input(env!("BACKEND")))
-        .args(["pull", "--exact", "home", "payload", "from-home"])
+        .args([
+            "--config",
+            "pull.mode=exact",
+            "pull",
+            "home",
+            "payload",
+            "from-home",
+        ])
         .current_dir(&project)
         .env("FIX_CONFIG_DIR", user.join("config"))
         .env("XDG_DATA_HOME", &data)
@@ -356,7 +386,14 @@ fn an_empty_repository_uses_user_default_programs() {
             .contains("home:payload\t")
     );
     let pushed = Command::new(input(env!("BACKEND")))
-        .args(["push", "--exact", "home", "payload", "project-copy"])
+        .args([
+            "--config",
+            "push.mode=exact",
+            "push",
+            "home",
+            "payload",
+            "project-copy",
+        ])
         .current_dir(&project)
         .env("FIX_CONFIG_DIR", user.join("config"))
         .env("XDG_DATA_HOME", &data)
@@ -497,7 +534,7 @@ fn a_trapped_invocation_does_not_terminate_the_host() {
 }
 
 #[test]
-fn coupon_persistence_modes() {
+fn schedulers_choose_whether_to_persist_coupons() {
     fn claims(directory: &Path) -> std::collections::BTreeSet<String> {
         fixrepository::Repository::open(directory.join(".fix").to_str().unwrap())
             .unwrap()
@@ -508,12 +545,11 @@ fn coupon_persistence_modes() {
             .map(|tree| tree.as_handle().to_string())
             .collect()
     }
-    for mode in [
-        fixcli::Memoization::Auto,
-        fixcli::Memoization::Always,
-        fixcli::Memoization::Never,
-    ] {
-        let directory = repository(&format!("memoize-{mode}"));
+    for (scheduler, persists) in [("scheduler", true), ("recompute", false)] {
+        let directory = repository_with_programs(
+            &format!("persist-{scheduler}"),
+            &[("recompute", env!("RECOMPUTE"))],
+        );
         let before = claims(&directory);
         let mut session = Client::open(
             &directory,
@@ -522,7 +558,7 @@ fn coupon_persistence_modes() {
                 trust: Some(directory.join(".fix/trust")),
                 unsigned: true,
                 memory_mib: 2048,
-                memoize: mode,
+                scheduler: scheduler.into(),
                 ..Options::default()
             },
         )
@@ -539,15 +575,126 @@ fn coupon_persistence_modes() {
         session.read(&result, 0, &mut bytes).unwrap();
         assert_eq!(u64::from_le_bytes(bytes), 42);
         let after = claims(&directory);
-        if mode == fixcli::Memoization::Never {
-            assert_eq!(after, before);
-        } else {
-            assert!(after.difference(&before).next().is_some());
-        }
+        assert_eq!(after.difference(&before).next().is_some(), persists);
         let again = session.eval(&request).unwrap();
         session.read(&again, 0, &mut bytes).unwrap();
         assert_eq!(u64::from_le_bytes(bytes), 42);
         session.close().unwrap();
+    }
+}
+
+#[test]
+fn hint_persists_apply_and_eval_coupons_for_advised_inputs() {
+    use fixrepository::handle::{Blob, Handle, Ref, Tree};
+
+    for (scheduler, memoizes) in [("scheduler", true), ("serial", false)] {
+        let directory = repository_with_programs(
+            &format!("canonicalization-{scheduler}"),
+            &[("memo-hint", env!("MEMO_HINT")), ("serial", env!("SERIAL"))],
+        );
+        let mut options = client(&directory).options().clone();
+        options.scheduler = scheduler.into();
+        let mut client = Client::open(&directory, options).unwrap();
+        let metadata = client.blob(&(512u64 << 20).to_le_bytes()).unwrap();
+        let add = client.lookup("add").unwrap();
+        let advisor = client.lookup("memo-hint").unwrap();
+        let mut subjects = Vec::new();
+        let mut inputs = Vec::new();
+        for number in [21u64, 22] {
+            let operand = client.blob(&number.to_le_bytes()).unwrap();
+            let combination = client
+                .tree(&[metadata.clone(), add.clone(), operand.clone(), operand])
+                .unwrap();
+            let application = client.application(&combination).unwrap();
+            let evaluation = client.strict(&application).unwrap();
+            subjects.push([
+                (1, client.save(&evaluation).unwrap()),
+                (2, client.save(&combination).unwrap()),
+                (3, client.save(&application).unwrap()),
+            ]);
+            inputs.push((combination, evaluation));
+        }
+        let [(advised, dependency), (_, other)] = inputs.try_into().unwrap();
+        let late = client.blob(b"late").unwrap();
+        let call = client
+            .tree(&[metadata, advisor, late, advised, dependency])
+            .unwrap();
+        let thunk = client.application(&call).unwrap();
+        let entry = client.strict(&thunk).unwrap();
+        let request = client.tree(&[entry, other]).unwrap();
+        let expected_final = (1, client.save(&request).unwrap());
+        let repository = fixrepository::Repository::open(directory.join(".fix").to_str().unwrap())
+            .unwrap()
+            .unsigned();
+        let before: std::collections::BTreeSet<_> = repository
+            .claims(&[])
+            .unwrap()
+            .into_iter()
+            .map(|coupon| coupon.as_handle().to_string())
+            .collect();
+
+        let result = client.eval(&request).unwrap();
+        for (index, expected) in [42u64, 44].into_iter().enumerate() {
+            let field = client.get(&result, index).unwrap();
+            let mut bytes = [0; 8];
+            client.read(&field, 0, &mut bytes).unwrap();
+            assert_eq!(u64::from_le_bytes(bytes), expected);
+        }
+
+        let mut saved = std::collections::BTreeSet::new();
+        for coupon in repository.claims(&[]).unwrap() {
+            let name = coupon.as_handle().to_string();
+            if before.contains(&name) {
+                continue;
+            }
+            let coupon = repository.read_tree(coupon).unwrap();
+            let claim = Ref::try_from(coupon[1]).unwrap().object_descriptor();
+            let fields = repository
+                .read_tree(Tree::try_from(Handle::from(claim)).unwrap())
+                .unwrap();
+            let operation = repository
+                .read_blob(Blob::try_from(fields[0]).unwrap())
+                .unwrap();
+            saved.insert((
+                u64::from_le_bytes(operation.as_ref().try_into().unwrap()),
+                fields[1].to_string(),
+            ));
+        }
+        assert!(saved.contains(&expected_final));
+        let [advised, unadvised] = subjects.try_into().unwrap();
+        for claim in advised.iter().take(2) {
+            assert_eq!(saved.contains(claim), memoizes, "{scheduler}: {claim:?}");
+        }
+        assert!(!saved.contains(&advised[2]));
+        assert!(unadvised.iter().all(|claim| !saved.contains(claim)));
+        client.close().unwrap();
+    }
+}
+
+#[test]
+fn hint_reuses_eval_for_a_reconstructed_advised_tree() {
+    let directory =
+        repository_with_programs("reconstructed-hint", &[("memo-hint", env!("MEMO_HINT"))]);
+    let mut client = client(&directory);
+    let answer = client.blob(&42u64.to_le_bytes()).unwrap();
+    let answer = client.tree(&[answer]).unwrap();
+
+    for salt in [1u64, 2] {
+        let salt_blob = client.blob(&salt.to_le_bytes()).unwrap();
+        let expected = client.tree(&[salt_blob, answer.clone()]).unwrap();
+        let expected = client.save(&expected).unwrap();
+        let expression = format!(r#"*#(536870912u64 @label("memo-hint") "early" 42u64 {salt}u64)"#);
+        let output = Command::new(input(env!("BACKEND")))
+            .args(["--config", "jobs=1", "eval", &expression])
+            .env("FIX_UNSIGNED", "true")
+            .env("FIX_TRUST", directory.join(".fix/trust"))
+            .current_dir(&directory)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+        assert_eq!(stderr.contains("memoization probe"), salt == 1, "{stderr}");
     }
 }
 
@@ -582,9 +729,17 @@ fn perf_capture_preserves_results_and_exports_callchains() {
     session.close().unwrap();
     let profile = directory.join("evaluation.perf.data");
     let output = Command::new(input(env!("BACKEND")))
-        .arg("--perf")
-        .arg(&profile)
-        .args(["--memory", "2048", "-j", "2", "call", &combination])
+        .arg("--config")
+        .arg(format!("perf={}", profile.display()))
+        .args([
+            "--config",
+            "memory=2048",
+            "--config",
+            "jobs=2",
+            "plumbing",
+            "call",
+            &combination,
+        ])
         .current_dir(&directory)
         .env("FIX_UNSIGNED", "true")
         .env("FIX_TRUST", directory.join(".fix/trust"))
@@ -683,7 +838,8 @@ fn info_describes_unloaded_names_metadata_and_coupon_claims() {
     ] {
         repository.write_label(label, value).unwrap();
         let inspected = Command::new(input(env!("BACKEND")))
-            .args(["--unsigned", "info", label])
+            .args(["info", label])
+            .env("FIX_UNSIGNED", "true")
             .current_dir(&directory)
             .output()
             .unwrap();
@@ -699,8 +855,8 @@ fn info_describes_unloaded_names_metadata_and_coupon_claims() {
         );
     }
     let output = Command::new(input(env!("BACKEND")))
+        .env("FIX_UNSIGNED", "true")
         .args([
-            "--unsigned",
             "info",
             &format!(
                 "{}.{:02x}",
@@ -734,33 +890,29 @@ fn info_describes_unloaded_names_metadata_and_coupon_claims() {
     ] {
         assert!(report.contains(text), "missing {text:?}: {report}");
     }
-    for arguments in [
-        vec!["--unsigned", "--no-abbrev", "info", "payload"],
-        vec!["--unsigned", "info", "payload", "--no-abbrev"],
+    let output = Command::new(input(env!("BACKEND")))
+        .env("FIX_UNSIGNED", "true")
+        .args(["--config", "abbreviate=false", "info", "payload"])
+        .current_dir(&directory)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).unwrap();
+    for text in [
+        format!("Name: {}\n", reference.as_handle()),
+        coupon.as_handle().to_string(),
+        result.as_handle().to_string(),
+        format!(
+            "Evaluate: {} -> {}",
+            reference.as_handle(),
+            result.as_handle()
+        ),
     ] {
-        let output = Command::new(input(env!("BACKEND")))
-            .args(arguments)
-            .current_dir(&directory)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let report = String::from_utf8(output.stdout).unwrap();
-        for text in [
-            format!("Name: {}\n", reference.as_handle()),
-            coupon.as_handle().to_string(),
-            result.as_handle().to_string(),
-            format!(
-                "Evaluate: {} -> {}",
-                reference.as_handle(),
-                result.as_handle()
-            ),
-        ] {
-            assert!(report.contains(&text), "missing {text:?}: {report}");
-        }
+        assert!(report.contains(&text), "missing {text:?}: {report}");
     }
 }
 
@@ -768,14 +920,13 @@ fn info_describes_unloaded_names_metadata_and_coupon_claims() {
 fn zero_workers_reject_local_applications_without_waiting_for_a_worker() {
     let directory = repository("zero-workers");
     let output = Command::new(input(env!("BACKEND")))
+        .env("FIX_UNSIGNED", "true")
         .args([
-            "--unsigned",
-            "-j0",
-            "--memory",
-            "2048",
-            "eval",
-            "--encode",
-            "#(268435456u64 @label(\"add\") 1u64 2u64)",
+            "--config",
+            "jobs=0",
+            "--config",
+            "memory=2048",
+            "*#(268435456u64 @label(\"add\") 1u64 2u64)",
         ])
         .env("FIX_TRUST", directory.join(".fix/trust"))
         .current_dir(&directory)
@@ -796,7 +947,7 @@ fn account_resource_defaults_and_command_overrides() {
     std::fs::create_dir(&config).unwrap();
     let run = |arguments: &[&str]| {
         Command::new(input(env!("BACKEND")))
-            .args(["--unsigned", "--memoize", "never"])
+            .env("FIX_UNSIGNED", "true")
             .args(arguments)
             .env("FIX_CONFIG_DIR", &config)
             .env("FIX_TRUST", directory.join(".fix/trust"))
@@ -816,22 +967,29 @@ fn account_resource_defaults_and_command_overrides() {
     };
     succeeds(&["config", "--global", "jobs", "0"]);
     succeeds(&["config", "--global", "memory", "2048"]);
-    let expression = "#(1073741824u64 @label(\"add\") 1u64 2u64)";
-    let output = run(&["eval", "--encode", expression]);
+    let expression = "*#(1073741824u64 @label(\"add\") 1u64 2u64)";
+    let output = run(&[expression]);
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("local application execution is disabled")
     );
-    succeeds(&["-j", "1", "eval", "--encode", expression]);
+    succeeds(&["--config", "jobs=1", "--config", "memory=2048", expression]);
+    assert_eq!(
+        String::from_utf8(succeeds(&["config", "jobs"]).stdout)
+            .unwrap()
+            .trim(),
+        "0"
+    );
     succeeds(&["config", "jobs", "1"]);
-    succeeds(&["eval", "--encode", expression]);
+    succeeds(&[expression]);
     succeeds(&["config", "--global", "memory", "512"]);
-    let output = run(&["eval", "--encode", expression]);
+    let expression = "*#(1073741824u64 @label(\"add\") 1u64 3u64)";
+    let output = run(&[expression]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("memory admission rejected"));
-    succeeds(&["--memory", "2048", "eval", "--encode", expression]);
+    succeeds(&["--config", "memory=2048", expression]);
     succeeds(&["config", "memory", "2048"]);
-    succeeds(&["eval", "--encode", expression]);
+    succeeds(&["*#(1073741824u64 @label(\"add\") 1u64 4u64)"]);
     for (key, value) in [
         ("jobs", "-1"),
         ("jobs", "bad"),
@@ -839,5 +997,10 @@ fn account_resource_defaults_and_command_overrides() {
         ("memory", "17"),
     ] {
         assert!(!run(&["config", "--global", key, value]).status.success());
+        assert!(
+            !run(&["--config", &format!("{key}={value}"), "1u64"])
+                .status
+                .success()
+        );
     }
 }

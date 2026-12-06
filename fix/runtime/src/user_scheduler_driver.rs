@@ -1320,7 +1320,7 @@ fn handle_async_task<
         (b"application_start", [effect]) => {
             if shared.executed.is_empty() {
                 return Err(
-                    "local application execution is disabled (-j0); configure a reachable execution remote and a distributed scheduler",
+                    "local application execution is disabled (jobs=0); configure a reachable execution remote and a distributed scheduler",
                 );
             }
             let call = storage
@@ -1410,7 +1410,7 @@ fn handle_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
     let storage = runtime.storage();
     if shared.executed.is_empty() && matches!(name, b"callable_run" | b"callable_apply") {
         return Err(
-            "local application execution is disabled (-j0); configure a reachable execution remote and a distributed scheduler",
+            "local application execution is disabled (jobs=0); configure a reachable execution remote and a distributed scheduler",
         );
     }
     if coordination_only
@@ -2328,9 +2328,8 @@ fn execute_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                 0 => worker,
                 1 => shared.executed.len(),
                 2 => usize::from(shared.stopped()),
-                3 => usize::from(runtime.memoize != fix::Memoization::Never),
-                4 => kernel::memory::available(),
-                5 => common::buddy::BuddyAllocator.total_size(),
+                3 => kernel::memory::available(),
+                4 => common::buddy::BuddyAllocator.total_size(),
                 _ => return Err(Error::Invalid.into()),
             };
             Ok(number(value))
@@ -2516,13 +2515,13 @@ fn execute_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                 .map_err(|_| Error::Invalid)?;
             Ok(number(0))
         }
-        (b"storage_cache", [value, completed]) => {
-            runtime.index_claim(*value).map_err(|_| Error::Invalid)?;
-            let recommendation = unsigned(storage, *completed)?;
-            if recommendation > 2 {
+        (b"storage_cache", [value, persist]) => {
+            let persist = unsigned(storage, *persist)?;
+            if persist > 1 {
                 return Err(Error::Invalid.into());
             }
-            if runtime.persists_coupon(recommendation) {
+            runtime.index_claim(*value).map_err(|_| Error::Invalid)?;
+            if persist == 1 {
                 shared.saver.push(*value);
             }
             Ok(*value)

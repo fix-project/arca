@@ -1,4 +1,3 @@
-pub use fix::Memoization;
 use fix::{DataType, EncodeType, ValueType};
 use fixhandle::{Encode, EncodeView, Handle, HandleView, Object, Ref, Thunk, Tree, TreeRef};
 use fixrepository::{Repository, RepositoryError};
@@ -100,7 +99,6 @@ pub struct Options {
     pub memory_mib: usize,
     pub session_id: Option<[u8; 16]>,
     pub join_session: bool,
-    pub memoize: Memoization,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -118,7 +116,6 @@ impl Default for Options {
             memory_mib: 16384,
             session_id: None,
             join_session: false,
-            memoize: Memoization::Auto,
         }
     }
 }
@@ -234,7 +231,6 @@ impl Client {
                 workers: self.options.jobs,
                 memory,
                 scheduler: self.options.scheduler.clone(),
-                memoize: self.options.memoize.to_string(),
                 arguments,
                 profile: vmm::profiling::output_directory()
                     .map(|path| path.to_string_lossy().into_owned()),
@@ -250,7 +246,6 @@ impl Client {
             self.options.jobs = session.settings.workers;
             self.options.memory_mib = session.settings.memory >> 20;
             self.options.scheduler = session.settings.scheduler.clone();
-            self.options.memoize = session.settings.memoize.parse().map_err(message)?;
             self.session = Some(session);
         }
         Ok(self.session.as_mut().unwrap())
@@ -495,12 +490,7 @@ impl Client {
         if self.profile {
             common::progress::println(format!("profile schedule input: {:?}", start.elapsed()));
         }
-        self.execute(&[
-            "schedule".into(),
-            "--memoize".into(),
-            self.options.memoize.to_string(),
-            name,
-        ])
+        self.execute(&["schedule".into(), name])
     }
     pub fn close(self) -> Result<(), Error> {
         Ok(())
@@ -595,9 +585,6 @@ impl Client {
         self.ensure_session()?;
         let combination = self.scheduler_request("think", value)?;
         let coupon = self.schedule(&combination)?;
-        if self.options.memoize == Memoization::Never {
-            return Ok(coupon);
-        }
         self.claimed(&coupon, 4, value)
     }
 
@@ -903,13 +890,7 @@ impl Client {
         if self.profile {
             common::progress::println(format!("profile evaluate input: {:?}", start.elapsed()));
         }
-        self.execute(&[
-            "evaluate".into(),
-            "--memoize".into(),
-            self.options.memoize.to_string(),
-            scheduler,
-            name,
-        ])
+        self.execute(&["evaluate".into(), scheduler, name])
     }
 }
 

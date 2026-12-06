@@ -16,6 +16,9 @@ const KEYS: &[(&str, &str)] = &[
     ("push.mode", "shallow"),
     ("jobs", "auto"),
     ("memory", "16384"),
+    ("profile", "false"),
+    ("summarize", "false"),
+    ("abbreviate", "true"),
 ];
 
 #[derive(Subcommand)]
@@ -53,6 +56,9 @@ fn selected<'a>(
         "push.mode" => config.push_mode.as_ref(),
         "jobs" => config.jobs.as_ref(),
         "memory" => config.memory.as_ref(),
+        "profile" => config.profile.as_ref(),
+        "summarize" => config.summarize.as_ref(),
+        "abbreviate" => config.abbreviate.as_ref(),
         _ => return Err(format!("unknown Fix setting {key:?}").into()),
     })
 }
@@ -63,12 +69,20 @@ fn select(
     value: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(value) = &value {
+        if value.is_empty() {
+            return Err(format!("Fix setting {key:?} cannot be empty").into());
+        }
         match key {
             "jobs" => {
                 jobs(value)?;
             }
             "memory" => {
                 memory(value)?;
+            }
+            "profile" | "summarize" | "abbreviate" => {
+                value
+                    .parse::<bool>()
+                    .map_err(|_| format!("{key} must be true or false"))?;
             }
             _ => {}
         }
@@ -86,6 +100,9 @@ fn select(
         "push.mode" => &mut config.push_mode,
         "jobs" => &mut config.jobs,
         "memory" => &mut config.memory,
+        "profile" => &mut config.profile,
+        "summarize" => &mut config.summarize,
+        "abbreviate" => &mut config.abbreviate,
         _ => return Err(format!("unknown Fix setting {key:?}").into()),
     } = value;
     Ok(())
@@ -109,7 +126,72 @@ pub fn memory(value: &str) -> Result<usize, Box<dyn std::error::Error>> {
         .ok_or_else(|| "memory must be a power of two in MiB, at least 16 MiB".into())
 }
 
-pub fn settings() -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
+pub fn override_argument(argument: &str) -> Result<(String, String), String> {
+    let (key, value) = argument.split_once('=').ok_or("expected KEY=VALUE")?;
+    Ok((key.into(), value.into()))
+}
+
+#[derive(Default)]
+pub struct Overrides {
+    pub settings: BTreeMap<String, String>,
+    pub perf: Option<PathBuf>,
+    pub join: bool,
+    pub remotes: Vec<Remote>,
+    pub remote_schedulers: Vec<(String, String)>,
+    pub identities: Vec<String>,
+}
+
+impl Overrides {
+    pub fn parse(arguments: Vec<(String, String)>) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut overrides = Self::default();
+        for (key, value) in arguments {
+            if value.is_empty() {
+                return Err(format!("Fix setting {key:?} cannot be empty").into());
+            }
+            match key.as_str() {
+                "perf" => overrides.perf = Some(value.into()),
+                "join" => {
+                    overrides.join = value.parse().map_err(|_| "join must be true or false")?;
+                }
+                "identity" => overrides
+                    .identities
+                    .push(fixcertificates::linux::key(&value)?),
+                _ => {
+                    if let Some((name, field)) = key
+                        .strip_prefix("remote.")
+                        .and_then(|key| key.rsplit_once('.'))
+                        && !name.is_empty()
+                        && !name.contains([':', '/', '\0'])
+                    {
+                        match field {
+                            "url" => {
+                                overrides.remotes.push(Remote {
+                                    name: name.into(),
+                                    address: value,
+                                    scheduler: None,
+                                });
+                                continue;
+                            }
+                            "scheduler" => {
+                                fixcertificates::linux::compiler(&value)?;
+                                overrides.remote_schedulers.push((name.into(), value));
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    default(&key)?;
+                    overrides.settings.insert(key, value);
+                }
+            }
+        }
+        Ok(overrides)
+    }
+}
+
+pub fn settings_with<'a>(
+    overrides: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
     let mut config = read_config(&global_path()?)?;
     if let Ok(path) = local_path() {
         let local = read_config(&path)?;
@@ -119,14 +201,18 @@ pub fn settings() -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>
             }
         }
     }
+    for (key, value) in overrides {
+        select(&mut config, key, Some(value.into()))?;
+    }
     let mut settings = BTreeMap::new();
-    for (key, _) in KEYS {
-        if let Some(value) = selected(&config, key)? {
-            if value.is_empty() {
-                return Err(format!("Fix setting {key:?} cannot be empty").into());
-            }
-            settings.insert((*key).into(), value.clone());
+    for (key, fallback) in KEYS {
+        let value = selected(&config, key)?
+            .map(String::as_str)
+            .unwrap_or(fallback);
+        if value.is_empty() {
+            return Err(format!("Fix setting {key:?} cannot be empty").into());
         }
+        settings.insert((*key).into(), value.into());
     }
     Ok(settings)
 }
@@ -166,7 +252,7 @@ pub fn config(
         }
         values
     } else {
-        settings()?
+        settings_with([])?
     };
     match command {
         ConfigCommand::Get { key } => {
@@ -423,28 +509,4 @@ pub fn trust(command: TrustCommand) -> Result<(), Box<dyn std::error::Error>> {
         value
     };
     Ok(linux::update(kind, &value, add)?)
-}
-
-pub fn remote_argument(value: &str) -> Result<Remote, String> {
-    let (name, address) = value.split_once('=').ok_or("expected NAME=URL")?;
-    if name.is_empty() || address.is_empty() {
-        return Err("expected nonempty NAME=URL".into());
-    }
-    Ok(Remote {
-        name: name.into(),
-        address: address.into(),
-        scheduler: None,
-    })
-}
-
-pub fn remote_name_argument(value: &str) -> Result<(String, String), String> {
-    let (remote, name) = value.split_once('=').ok_or("expected REMOTE=FIX_NAME")?;
-    if remote.is_empty() || fixcertificates::linux::compiler(name).is_err() {
-        return Err("expected REMOTE=FIX_NAME with a canonical Fix name".into());
-    }
-    Ok((remote.into(), name.into()))
-}
-
-pub fn identity_argument(value: &str) -> Result<String, String> {
-    fixcertificates::linux::key(value).map_err(|error| error.to_string())
 }

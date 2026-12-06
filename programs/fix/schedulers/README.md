@@ -14,7 +14,7 @@ All scheduler programs use the `fixscheduler` SDK. Each policy implements `execu
 
 [Serial](serial.rs) checks memoized and persisted coupons, then explicitly calls the collector's corresponding coupon-evaluation helper. Its callbacks resolve dependencies immediately by recursive evaluation. [Parallel](parallel.rs) claims shared work, queues dependency evaluations, applications, and selections, and wakes their futures when coupons become available. Their execution policies differ even with one worker.
 
-Both files explicitly choose memoization, registered-source retrieval order, and coupon retention. These choices are not defaults in the SDK. Each program's `run` function chooses its worker count and final-result retention.
+Both files explicitly choose memoization, registered-source retrieval order, and coupon retention. These choices are not defaults in the SDK. Each policy chooses final-result retention in `Scheduler::complete`.
 
 [Distributed](distributed.rs) delegates whole Eval/Think requests to the first reachable remote and explicitly uses Parallel for local requests, retrieval, and retention.
 
@@ -44,9 +44,18 @@ Hint starts with OnePass's assignments. It pulls back work when the estimated ou
 
 These follow the original OnePass and Hint design without its pass-class hierarchy. Eval, Think, Force, and Select requests can be assigned remotely. Force and Encode wrappers follow a single dependency’s placement. Known descriptor sizes and Tree dependencies supply output estimates; unknown application output defaults to one byte. Inventories and cached-result advertisements are hints; imported coupons still require valid certificates and the kernel author and a matching operation and input.
 
+The shipped schedulers persist the final coupon for each evaluation. Hint also
+persists Apply and Eval coupons for available targets explicitly marked with
+`fix::canonicalize` advice. An advised value and its backing object, Ref, thunk,
+or encode forms identify the same target for this purpose. Hint canonicalizes
+the backing object when it receives the advice so it can look up saved coupons
+for a reconstructed target. Advice can arrive before or after the coupon is
+produced in the same evaluation.
+
 ## Advice and memory limits
 
-Applications can use `fixwasm::advise(target, key, payload)` with these keys:
+OnePass and Hint accept these placement estimates through
+`fixwasm::advise(target, key, payload)`:
 
 - `fix::output-size`: estimated output bytes.
 - `fix::parallel`: estimated number of independent jobs. One means serial work; larger counts describe parallelism that will become available after expansion. Zero leaves parallelism unspecified.
@@ -71,7 +80,7 @@ receive the coordinator's selected scheduler, then runs with that selection.
 For a prestarted TCP worker, run:
 
 ```sh
-fix -C /path/to/worker serve --listen 127.0.0.1:9000 -j 4 --memory 16384
+fix -C /path/to/worker --config jobs=4 --config memory=16384 serve --listen 127.0.0.1:9000
 fix remote add worker tcp://worker.example:9000
 ```
 

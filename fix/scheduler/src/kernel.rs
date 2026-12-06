@@ -169,15 +169,11 @@ pub mod worker {
     }
 
     pub fn available_memory() -> Result<u64, Error> {
-        config(4)
+        config(3)
     }
 
     pub fn memory_capacity() -> Result<u64, Error> {
-        config(5)
-    }
-
-    pub fn returns_coupon() -> Result<bool, Error> {
-        Ok(config(3)? != 0)
+        config(4)
     }
 
     pub fn stopped() -> Result<bool, Error> {
