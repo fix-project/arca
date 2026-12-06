@@ -88,8 +88,13 @@ jobs:
           test -c /dev/kvm
           sudo chown "$(id -u):$(id -g)" /dev/kvm
           test -r /dev/kvm && test -w /dev/kvm
+      - name: Allow sparse guest memory reservations
+        run: |
+          sysctl vm.overcommit_memory
+          awk '/^(MemTotal|MemAvailable|SwapTotal|CommitLimit|Committed_AS):/' /proc/meminfo
+          sudo sysctl -w vm.overcommit_memory=1
       - name: Test
-        run: bazel test --config=ci --keep_going --local_test_jobs=2 //:tests
+        run: bazel test --config=ci --keep_going --local_test_jobs=1 //:tests
       - name: Test logs
         if: always()
         uses: actions/upload-artifact@v4
