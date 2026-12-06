@@ -30,7 +30,6 @@ fn repository(name: &str) -> PathBuf {
         .arg(input(env!("ADD")))
         .arg("toolchain")
         .arg(format!("scheduler={}", input(env!("SCHEDULER")).display()))
-        .arg(format!("collector={}", input(env!("COLLECTOR")).display()))
         .arg(format!("add={}", input(env!("ADD")).display()))
         .arg(format!("fix-parser={}", input(env!("PARSER")).display()))
         .arg(format!(
@@ -48,16 +47,6 @@ fn repository(name: &str) -> PathBuf {
     CONFIGURE_TRUST.call_once(|| {
         let config = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap()).join("api-config");
         std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(
-            config.join("trusted_taggers"),
-            format!(
-                "{}\n",
-                std::fs::read_to_string(directory.join(".fix/labels/collector"))
-                    .unwrap()
-                    .trim()
-            ),
-        )
-        .unwrap();
         unsafe { std::env::set_var("FIX_CONFIG_DIR", config) };
     });
     directory
@@ -90,13 +79,11 @@ fn repository_sessions_join_once_and_keep_their_settings() {
     proposed.jobs = 3;
     proposed.memory_mib = 4096;
     proposed.scheduler = "unused-proposed-scheduler".into();
-    proposed.collector = "unused-proposed-collector".into();
     let mut repeated = Client::open(&directory, proposed.clone()).unwrap();
     assert_eq!(repeated.node_identity().unwrap(), node);
     assert_eq!(repeated.options().jobs, options.jobs);
     assert_eq!(repeated.options().memory_mib, options.memory_mib);
     assert_eq!(repeated.options().scheduler, options.scheduler);
-    assert_eq!(repeated.options().collector, options.collector);
     proposed.session_id = Some([29; 16]);
     let mut conflicting = Client::open(&directory, proposed.clone()).unwrap();
     assert!(
@@ -198,17 +185,6 @@ fn parser_failures_are_distinct_from_literal_error_values() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), name);
-
-    let untrusted = directory.join("untrusted-config");
-    std::fs::create_dir(&untrusted).unwrap();
-    let output = invoke(r#""input""#, &untrusted);
-    assert_eq!(output.status.code(), Some(2));
-    let diagnostic = String::from_utf8(output.stderr).unwrap();
-    assert!(diagnostic.contains("not a trusted tagger"), "{diagnostic}");
-    assert!(
-        diagnostic.contains("evaluate ") && diagnostic.contains("failed:"),
-        "{diagnostic}"
-    );
 }
 
 #[test]
@@ -265,13 +241,6 @@ fn an_empty_repository_uses_user_default_programs() {
                 .to_string(),
         ),
         (
-            "collector",
-            bootstrap_repository
-                .read_label("collector")
-                .unwrap()
-                .to_string(),
-        ),
-        (
             "parser",
             bootstrap_repository
                 .read_label("fix-parser")
@@ -295,14 +264,6 @@ fn an_empty_repository_uses_user_default_programs() {
             .unwrap();
         assert!(configured.status.success());
     }
-    std::fs::write(
-        user.join("config/trusted_taggers"),
-        format!(
-            "{}\n",
-            bootstrap_repository.read_label("collector").unwrap()
-        ),
-    )
-    .unwrap();
     let output = Command::new(input(env!("BACKEND")))
         .args(["-j", "1", "--memory", "2048", "eval", "1u64"])
         .current_dir(&project)
@@ -833,11 +794,6 @@ fn account_resource_defaults_and_command_overrides() {
     let directory = repository("resource-defaults");
     let config = directory.join("account-config");
     std::fs::create_dir(&config).unwrap();
-    std::fs::copy(
-        directory.join(".fix/labels/collector"),
-        config.join("trusted_taggers"),
-    )
-    .unwrap();
     let run = |arguments: &[&str]| {
         Command::new(input(env!("BACKEND")))
             .args(["--unsigned", "--memoize", "never"])

@@ -34,8 +34,6 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub collector: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parser: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compiler: Option<String>,

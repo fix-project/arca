@@ -34,7 +34,6 @@ fn seed_with(directory: &Path, wasm2c: &str, clang: &str, programs: &[(&str, &st
     }
     arguments.push(toolchain.display().to_string());
     arguments.push(program("evaluator", env!("FIX_SCHEDULER")));
-    arguments.push(program("coupon-collector", env!("FIX_COLLECTOR")));
     arguments.extend(programs.iter().map(|(name, path)| program(name, path)));
     seed_tool(directory, &arguments);
     std::fs::remove_dir(&toolchain).unwrap();
@@ -55,18 +54,6 @@ fn trust_file() -> &'static Path {
         let directory = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap()).join("authority");
         std::fs::create_dir_all(&directory).unwrap();
         seed(&directory, &[]);
-        let output = Command::new(runfiles().join(env!("FIX_CLI")))
-            .args(["trust", "add-tagger", "coupon-collector"])
-            .env("FIX_UNSIGNED", "true")
-            .env("FIX_CONFIG_DIR", configuration())
-            .current_dir(&directory)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
         directory.join(".fix/trust")
     })
 }
@@ -89,7 +76,6 @@ fn command(directory: &Path, arguments: &[&str]) -> Command {
             PathBuf::from(std::env::var("TEST_TMPDIR").unwrap()).join("data"),
         )
         .env("FIX_SCHEDULER", "evaluator")
-        .env("FIX_COLLECTOR", "coupon-collector")
         .env_remove("BUILD_WORKSPACE_DIRECTORY");
     command
 }
@@ -152,12 +138,11 @@ fn evaluate_raw(
             &value(directory, &["create-blob", "--u64", "2147483648"]),
             scheduler,
             &mode,
-            "coupon-collector",
             input,
         ],
     );
     let mut arguments = globals.to_vec();
-    arguments.extend(["schedule", "--trusted-tagger", "coupon-collector", &request]);
+    arguments.extend(["schedule", &request]);
     text(run(directory, &arguments, b"", status))
 }
 
@@ -273,11 +258,6 @@ fn runnable_trust_configuration() {
     let application = value(&directory, &["create-application-thunk", &combination]);
     let config = directory.join("config");
     std::fs::create_dir_all(&config).unwrap();
-    std::fs::copy(
-        configuration().join("trusted_taggers"),
-        config.join("trusted_taggers"),
-    )
-    .unwrap();
     let request = |mode: &str, input: &str| {
         let mode = value(&directory, &["create-blob", "--string", mode]);
         value(
@@ -287,22 +267,12 @@ fn runnable_trust_configuration() {
                 &value(&directory, &["create-blob", "--u64", "536870912"]),
                 "evaluator",
                 &mode,
-                "coupon-collector",
                 input,
             ],
         )
     };
     let schedule = |directory: &Path, memoize: &str, request: &str, trust: Option<&Path>| {
-        let mut command = command(
-            directory,
-            &[
-                memoize,
-                "schedule",
-                "--trusted-tagger",
-                "coupon-collector",
-                request,
-            ],
-        );
+        let mut command = command(directory, &[memoize, "schedule", request]);
         command
             .env_remove("FIX_TRUST")
             .env("FIX_CONFIG_DIR", &config);
@@ -313,8 +283,12 @@ fn runnable_trust_configuration() {
     };
     let think = request("think", &application);
     let denied = schedule(&directory, "--memoize=never", &think, None);
-    assert!(!denied.status.success());
-    assert!(String::from_utf8_lossy(&denied.stderr).contains("untrusted author"));
+    assert_eq!(denied.status.code(), Some(2));
+    let diagnostic = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        diagnostic.contains("cannot apply combination"),
+        "{diagnostic}"
+    );
     std::fs::copy(trust_file(), config.join("trusted_compilers")).unwrap();
     let accepted = schedule(&directory, "--memoize=never", &think, None);
     assert!(

@@ -59,7 +59,6 @@ pub trait Services: Send + Sync {
     }
     fn information(
         &self,
-        _: Handle,
         parallelism: u32,
         memory: u64,
     ) -> Result<fixremote::protocol::Information, alloc::string::String> {
@@ -72,7 +71,6 @@ pub trait Services: Send + Sync {
     fn file_information(
         &self,
         _: &str,
-        _: Handle,
     ) -> Result<fixremote::protocol::Information, alloc::string::String> {
         Err("file remote inventory is unsupported".into())
     }
@@ -165,6 +163,9 @@ fn coupon_offer(
     let [author, reference] = *fields else {
         return None;
     };
+    if !crate::arca::trust::is_kernel_author(author) {
+        return None;
+    }
     let reference = fixhandle::TreeRef::try_from(reference).ok()?;
     let claim = storage.get_tree(reference.object_descriptor()).ok()?;
     let [_, input, result] = *claim else {
@@ -192,15 +193,13 @@ impl Services for RepositoryServices {
     fn file_information(
         &self,
         address: &str,
-        collector: Handle,
     ) -> Result<fixremote::protocol::Information, alloc::string::String> {
         let path = address
             .strip_prefix("file://")
             .ok_or("expected a file remote")?;
         let repository =
             fixrepository::Repository::open(path).map_err(|error| error.to_string())?;
-        fixremote::information(&repository, self.put(collector)?, 0, None)
-            .map_err(|error| error.to_string())
+        fixremote::information(&repository, 0, None).map_err(|error| error.to_string())
     }
     fn export_object(
         &self,
@@ -294,18 +293,11 @@ impl Services for RepositoryServices {
     }
     fn information(
         &self,
-        collector: Handle,
         parallelism: u32,
         memory: u64,
     ) -> Result<fixremote::protocol::Information, alloc::string::String> {
-        let collector = self.put(collector)?;
-        fixremote::information(
-            self.storage.repository(),
-            collector,
-            parallelism,
-            Some(memory),
-        )
-        .map_err(|error| error.to_string())
+        fixremote::information(self.storage.repository(), parallelism, Some(memory))
+            .map_err(|error| error.to_string())
     }
     fn trusted_keys(&self) -> Result<Vec<alloc::string::String>, fixremote::Error> {
         fixremote::trusted_keys(&self.remotes)
@@ -658,12 +650,11 @@ struct Shared {
     started: Duration,
     busy: AtomicUsize,
     peak_busy: AtomicUsize,
-    privileged_completed: AtomicUsize,
+    coupons_collected: AtomicUsize,
     cpu_started: Option<u64>,
     bytes_sent: AtomicU64,
     bytes_received: AtomicU64,
     scheduler: Handle,
-    collector: Handle,
     saved_claims: SavedClaims,
     applications: Applications,
     saver: Arc<Saver>,
@@ -786,7 +777,7 @@ impl Shared {
                     .iter()
                     .map(|count| count.load(Ordering::Relaxed) as u64)
                     .sum(),
-                privileged_completed: self.privileged_completed.load(Ordering::Relaxed) as u64,
+                coupons_collected: self.coupons_collected.load(Ordering::Relaxed) as u64,
                 cpu_ns: self
                     .cpu_started
                     .zip(kernel::host::os::cpu_time())
@@ -906,9 +897,6 @@ fn start_with_session<
     let scheduler = *fields
         .get(1)
         .ok_or("scheduler combination needs a callable")?;
-    let collector = *fields
-        .get(3)
-        .ok_or("scheduler combination needs a collector")?;
     if profile {
         runtime.enable_profile();
     }
@@ -961,12 +949,11 @@ fn start_with_session<
         started: kernel::tsc::read(),
         busy: AtomicUsize::new(0),
         peak_busy: AtomicUsize::new(0),
-        privileged_completed: AtomicUsize::new(0),
+        coupons_collected: AtomicUsize::new(0),
         cpu_started: kernel::host::os::cpu_time(),
         bytes_sent: AtomicU64::new(0),
         bytes_received: AtomicU64::new(0),
         scheduler,
-        collector,
         saved_claims: SavedClaims::with_profile(profile),
         pending_effects: KMutex::new(BTreeMap::new()),
         next_effect: AtomicUsize::new(0),
@@ -1197,7 +1184,7 @@ fn start_with_session<
             claims.map_or(0, |entry| entry.nonempty_claims),
             claims.map_or(0, |entry| entry.returned_claims),
             profile
-                .get(b"callable_invoke".as_slice())
+                .get(b"coupon_collect".as_slice())
                 .map_or(0, |entry| entry.calls),
         );
         let (hits, misses) = shared.saved_claims.counts();
@@ -1348,7 +1335,6 @@ fn handle_async_task<
             let operation: &'static [u8] = match operation.as_ref() {
                 b"callable_run" => b"callable_run",
                 b"callable_apply" => b"callable_apply",
-                b"callable_invoke" => b"callable_invoke",
                 _ => return Err("invalid invocation operation"),
             };
             let id = shared.next_effect.fetch_add(1, Ordering::Relaxed);
@@ -1422,12 +1408,7 @@ fn handle_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
 ) -> Result<(u64, Handle), &'static str> {
     let start = shared.profile.as_ref().map(|_| kernel::tsc::read());
     let storage = runtime.storage();
-    if shared.executed.is_empty()
-        && matches!(
-            name,
-            b"callable_run" | b"callable_apply" | b"callable_invoke"
-        )
-    {
+    if shared.executed.is_empty() && matches!(name, b"callable_run" | b"callable_apply") {
         return Err(
             "local application execution is disabled (-j0); configure a reachable execution remote and a distributed scheduler",
         );
@@ -1435,7 +1416,7 @@ fn handle_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
     if coordination_only
         && !matches!(
             name,
-            b"callable_invoke"
+            b"coupon_collect"
                 | b"map_create"
                 | b"map_named"
                 | b"map_count"
@@ -1472,18 +1453,18 @@ fn handle_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
     let task: Result<(u64, Handle), TaskError> = (|| match (name, args) {
         (b"callable_run", [value]) => {
             let execution = runtime.run_observed(value_combination(*value)?);
-            observed_reply(runtime, shared, worker, true, *value, execution, request)
-                .map_err(Into::into)
+            observed_reply(runtime, shared, worker, *value, execution, request).map_err(Into::into)
         }
         (b"callable_apply", [value]) => {
             let execution = runtime.execute_observed(value_combination(*value)?, false);
-            observed_reply(runtime, shared, worker, true, *value, execution, request)
-                .map_err(Into::into)
+            observed_reply(runtime, shared, worker, *value, execution, request).map_err(Into::into)
         }
-        (b"callable_invoke", [value]) => {
-            let execution = runtime.execute_observed(combination(*value)?, true);
-            observed_reply(runtime, shared, worker, false, *value, execution, request)
-                .map_err(Into::into)
+        (b"coupon_collect", [value]) => {
+            let coupon = runtime
+                .collect(combination(*value)?)
+                .ok_or(Error::Invalid)?;
+            shared.coupons_collected.fetch_add(1, Ordering::Relaxed);
+            Ok((0, coupon.into()))
         }
         _ => execute_task(runtime, shared, worker, name, args).map(|value| (0, value)),
     })();
@@ -1536,7 +1517,6 @@ fn observed_reply<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
     runtime: &FixOnArca<S>,
     shared: &Shared,
     worker: usize,
-    application: bool,
     task: Handle,
     mut execution: Result<Execution, ExecutionError>,
     request: Option<usize>,
@@ -1546,17 +1526,13 @@ fn observed_reply<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
     loop {
         match execution {
             Ok(Execution::Complete(value)) => {
-                if application && let Ok(task) = storage.canonicalize(task).map(Handle::from) {
+                if let Ok(task) = storage.canonicalize(task).map(Handle::from) {
                     shared.finish_task(
                         (*task.as_bytes(), Some(EvaluationOperation::Apply)),
                         EvaluationOutcome::Completed,
                     );
                 }
-                if application {
-                    shared.executed[worker].fetch_add(1, Ordering::Relaxed);
-                } else {
-                    shared.privileged_completed.fetch_add(1, Ordering::Relaxed);
-                }
+                shared.executed[worker].fetch_add(1, Ordering::Relaxed);
                 return if advice.is_empty() {
                     Ok((0, value))
                 } else {
@@ -1581,8 +1557,7 @@ fn observed_reply<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                 {
                     return Ok((0, storage.add_blob(b"").into()));
                 }
-                if application
-                    && event.key == b"fix::title"
+                if event.key == b"fix::title"
                     && let Ok(title) = core::str::from_utf8(&event.payload)
                     && !title.is_empty()
                     && let Ok(input) = storage.canonicalize(task).map(Handle::from)
@@ -1611,7 +1586,7 @@ fn observed_reply<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
             }
             Err(ExecutionError::Admission(error)) => return Ok(admission_reply(storage, error)),
             Err(error) => {
-                if application && let Ok(task) = storage.canonicalize(task).map(Handle::from) {
+                if let Ok(task) = storage.canonicalize(task).map(Handle::from) {
                     shared.finish_task(
                         (*task.as_bytes(), Some(EvaluationOperation::Apply)),
                         EvaluationOutcome::Failed,
@@ -1967,33 +1942,13 @@ fn execute_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                             storage
                                 .add_blob(remote.scheduler.as_deref().unwrap_or("").as_bytes())
                                 .into(),
-                            storage
-                                .add_blob(remote.collector.as_deref().unwrap_or("").as_bytes())
-                                .into(),
                         ])
                         .into()
                 })
                 .collect::<Vec<_>>();
             Ok(storage.add_tree(&remotes).into())
         }
-        (b"remote_programs", []) => Ok(storage
-            .add_tree(&[shared.scheduler, shared.collector])
-            .into()),
-        (b"remote_trust_collector", [collector]) => {
-            let collector = Tree::try_from(*collector).map_err(|_| {
-                TaskError::Message("requested coupon collector is not a Tree".into())
-            })?;
-            if !runtime.trusts_tagger(collector).map_err(|error| {
-                TaskError::Message(alloc::format!(
-                    "cannot validate requested coupon collector: {error}"
-                ))
-            })? {
-                return Err(TaskError::Message(
-                    "requested coupon collector is not a trusted tagger on this machine".into(),
-                ));
-            }
-            Ok(number(0))
-        }
+        (b"remote_scheduler", []) => Ok(shared.scheduler),
         (b"remote_labels", []) => {
             let labels = shared
                 .services
@@ -2057,10 +2012,10 @@ fn execute_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                 .map_err(|error| TaskError::Message(error.to_string()))?;
             Ok(number(0))
         }
-        (b"remote_inventory", [collector]) => {
+        (b"remote_inventory", []) => {
             let information = shared
                 .services
-                .information(*collector, 0, 0)
+                .information(0, 0)
                 .map_err(TaskError::Message)?;
             let inventory = fixremote::protocol::Inventory {
                 data: information.data,
@@ -2088,25 +2043,19 @@ fn execute_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
             let coupons = runtime
                 .cached_claims_in(&[kind, input], &shared.saved_claims)
                 .map_err(|_| Error::Invalid)?;
-            let kernel = Tree::empty();
             coupons
                 .into_iter()
                 .find(|coupon| {
-                    coupon_offer(storage, *coupon, task.operation).is_some_and(|offer| {
-                        offer.input == task.input
-                            && offer.result == expected
-                            && (offer.author == task.collector
-                                || offer.author == *kernel.as_handle().as_bytes())
-                    })
+                    coupon_offer(storage, *coupon, task.operation)
+                        .is_some_and(|offer| offer.input == task.input && offer.result == expected)
                 })
                 .map(Into::into)
                 .ok_or_else(|| Error::Empty.into())
         }
-        (b"remote_information", [collector, memory]) => {
+        (b"remote_information", [memory]) => {
             let mut information = shared
                 .services
                 .information(
-                    *collector,
                     shared
                         .executed
                         .len()
@@ -2121,10 +2070,10 @@ fn execute_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
             let bytes = postcard::to_allocvec(&information).map_err(|_| Error::Invalid)?;
             Ok(storage.add_blob(&bytes).into())
         }
-        (b"remote_file_information", [address, collector]) => {
+        (b"remote_file_information", [address]) => {
             let information = shared
                 .services
-                .file_information(&text(storage, *address)?, *collector)
+                .file_information(&text(storage, *address)?)
                 .map_err(TaskError::Message)?;
             let bytes = postcard::to_allocvec(&information).map_err(|_| Error::Invalid)?;
             Ok(storage.add_blob(&bytes).into())
@@ -2229,14 +2178,12 @@ fn execute_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                 kernel::host::net::Stream::try_connect(&host, port).map_err(|_| Error::Invalid)?;
             Ok(number(add_stream(shared, stream)))
         }
-        (b"ssh_connect", [host, repository, scheduler, collector]) => {
+        (b"ssh_connect", [host, repository, scheduler]) => {
             let scheduler = text(storage, *scheduler)?;
-            let collector = text(storage, *collector)?;
             let stream = kernel::host::net::Stream::ssh_connect(
                 &text(storage, *host)?,
                 &text(storage, *repository)?,
                 (!scheduler.is_empty()).then_some(scheduler.as_str()),
-                (!collector.is_empty()).then_some(collector.as_str()),
             )
             .map_err(|_| Error::Invalid)?;
             Ok(number(add_stream(shared, stream)))

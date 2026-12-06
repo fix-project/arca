@@ -224,7 +224,6 @@ mod tests {
 
         fn collect(
             runtime: &FixOnArca,
-            collector: Tree,
             exchange: Exchange,
             input: Handle,
             result: Handle,
@@ -232,14 +231,12 @@ mod tests {
         ) -> Handle {
             let storage = runtime.storage();
             let request = storage.add_tree(&[
-                Blob::literal(&(2u64 << 30).to_le_bytes()).unwrap().into(),
-                collector.into(),
                 number(exchange as u64),
                 input,
                 result,
                 storage.add_tree(witnesses).into(),
             ]);
-            let coupon = Tree::try_from(runtime.execute_privileged(request).unwrap()).unwrap();
+            let coupon = runtime.collect(request).unwrap();
             assert!(coupon.is_tag());
             let claim = storage.certificate_claim(coupon).unwrap();
             let assertion = storage.get_tree(claim).unwrap();
@@ -253,33 +250,32 @@ mod tests {
             assert!(assertion[1].same_encoding(&input));
             assert!(assertion[2].same_encoding(&result));
             let fields = storage.get_tree(coupon).unwrap();
-            assert!(fields[0].same_encoding(&collector.into()));
+            assert!(fields[0].same_encoding(&Tree::empty().into()));
             witness(storage, coupon)
         }
 
-        fn value(runtime: &FixOnArca, collector: Tree, input: Handle) -> Handle {
+        fn value(runtime: &FixOnArca, input: Handle) -> Handle {
             if let Ok(tree) = Tree::try_from(input) {
                 let witnesses: Vec<_> = runtime
                     .storage()
                     .get_tree(tree)
                     .unwrap()
                     .iter()
-                    .map(|child| value(runtime, collector, *child))
+                    .map(|child| value(runtime, *child))
                     .collect();
-                collect(runtime, collector, Exchange::Eval, input, input, &witnesses)
+                collect(runtime, Exchange::Eval, input, input, &witnesses)
             } else {
-                collect(runtime, collector, Exchange::Eval, input, input, &[])
+                collect(runtime, Exchange::Eval, input, input, &[])
             }
         }
 
         let evaluator = Evaluation::new(test_runtime());
         let runtime = evaluator.runtime();
         let storage = runtime.storage();
-        let collector = test_program(storage, kernel::testing::fixture("FIX_COLLECTOR"));
         let collect = |rule, input, result, witnesses: &[Handle]| {
-            collect(runtime, collector, rule, input, result, witnesses)
+            collect(runtime, rule, input, result, witnesses)
         };
-        let value = |input| value(runtime, collector, input);
+        let value = |input| value(runtime, input);
         let metadata: Handle = Blob::literal(&(2u64 << 30).to_le_bytes()).unwrap().into();
         let blob = storage.add_blob(&[42; 64]);
         let reference: Handle = blob.into_ref().into();
@@ -391,7 +387,6 @@ mod tests {
     fn collector_composes_authenticated_coupons() {
         let runtime = test_runtime();
         let storage = runtime.storage();
-        let program = test_program(storage, kernel::testing::fixture("FIX_COLLECTOR"));
         let number = |n: u64| Handle::from(Blob::literal(&n.to_le_bytes()).unwrap());
         let value = number(42);
         let coupon = storage.certificate(0, value, value);
@@ -400,17 +395,15 @@ mod tests {
         for _ in 0..32 {
             let witnesses = storage.add_tree(&[witness.into(), witness.into()]);
             let combination = storage.add_tree(&[
-                Blob::literal(&(2u64 << 30).to_le_bytes()).unwrap().into(),
-                program.into(),
                 number(fixruntime::coupon::Exchange::Transitivity as u64),
                 value,
                 value,
                 witnesses.into(),
             ]);
-            let coupon = Tree::try_from(runtime.execute_privileged(combination).unwrap()).unwrap();
+            let coupon = runtime.collect(combination).unwrap();
             assert!(coupon.is_tag());
             let fields = storage.get_tree(coupon).unwrap();
-            assert!(fields[0].same_encoding(&program.into()));
+            assert!(fields[0].same_encoding(&Tree::empty().into()));
             let result = storage.certificate_claim(coupon).unwrap();
             let fields = storage.get_tree(result).unwrap();
             assert!(
@@ -424,10 +417,9 @@ mod tests {
     }
 
     #[kernel::test]
-    fn privileged_collector() {
+    fn collector_accepts_only_kernel_premises() {
         let runtime = test_runtime();
         let storage = runtime.storage();
-        let program = test_program(storage, kernel::testing::fixture("FIX_COLLECTOR"));
         let number = |n: u64| Handle::from(Blob::literal(&n.to_le_bytes()).unwrap());
         let left: Handle = storage
             .add_blob(b"left")
@@ -449,18 +441,28 @@ mod tests {
             storage.add_tree(&[tag.into(), claim.into()]).into()
         };
         let coupons = storage.add_tree(&[
-            coupon(program.into(), left, middle),
-            coupon(program.into(), middle, right),
+            coupon(Tree::empty().into(), left, middle),
+            coupon(Tree::empty().into(), middle, right),
         ]);
         let combination = storage.add_tree(&[
-            Blob::literal(&(2u64 << 30).to_le_bytes()).unwrap().into(),
-            program.into(),
             number(fixruntime::coupon::Exchange::Transitivity as u64),
             left,
             right,
             coupons.into(),
         ]);
-        let result = Tree::try_from(runtime.execute_privileged(combination).unwrap()).unwrap();
+        let foreign = storage.add_blob(b"foreign author").into();
+        let forged = storage.add_tree(&[
+            coupon(foreign, left, middle),
+            coupon(Tree::empty().into(), middle, right),
+        ]);
+        let invalid = storage.add_tree(&[
+            number(fixruntime::coupon::Exchange::Transitivity as u64),
+            left,
+            right,
+            forged.into(),
+        ]);
+        assert!(runtime.collect(invalid).is_none());
+        let result = runtime.collect(combination).unwrap();
         assert!(result.is_tag());
         let fields = storage.get_tree(result).unwrap();
         let claim = storage
@@ -469,7 +471,7 @@ mod tests {
         assert!(claim[0].same_encoding(&number(0)));
         assert!(claim[1].same_encoding(&left));
         assert!(claim[2].same_encoding(&right));
-        assert!(fields[0].same_encoding(&program.into()));
+        assert!(fields[0].same_encoding(&Tree::empty().into()));
         let a = storage.add_blob(b"a");
         let b = storage.add_blob(b"b");
         let xs = storage.add_tree(&[a.into()]);
@@ -511,16 +513,15 @@ mod tests {
                 tb.into(),
             ),
         ] {
-            let proofs = storage.add_tree(&[coupon(program.into(), premise_lhs, premise_rhs)]);
+            let proofs =
+                storage.add_tree(&[coupon(Tree::empty().into(), premise_lhs, premise_rhs)]);
             let request = storage.add_tree(&[
-                Blob::literal(&(2u64 << 30).to_le_bytes()).unwrap().into(),
-                program.into(),
                 number(fixruntime::coupon::Exchange::Congruence as u64),
                 lhs,
                 rhs,
                 proofs.into(),
             ]);
-            let output = Tree::try_from(runtime.execute_privileged(request).unwrap()).unwrap();
+            let output = runtime.collect(request).unwrap();
             let claim = storage
                 .get_tree(storage.certificate_claim(output).unwrap())
                 .unwrap();
@@ -570,10 +571,8 @@ mod tests {
                 .tag_descriptor()
         };
         let scheduler = program(kernel::testing::fixture("FIX_SCHEDULER"));
-        let collector = program(kernel::testing::fixture("FIX_COLLECTOR"));
         let identity = program(stdlib::PRIMITIVES[0].1);
-        let mut trust = Trust::parse(&format!("{}\n", compiler.as_handle())).unwrap();
-        trust.add_tagger(&*memory, collector).unwrap();
+        let trust = Trust::parse(&format!("{}\n", compiler.as_handle())).unwrap();
         let runtime = Arc::new(FixOnArca::new(memory.clone()).with_trust(trust));
         let mode: Handle = Blob::literal(b"eval").unwrap().into();
         let zero: Handle = Blob::literal(&0u64.to_le_bytes()).unwrap().into();
@@ -594,7 +593,6 @@ mod tests {
                 Blob::literal(&(2u64 << 30).to_le_bytes()).unwrap().into(),
                 scheduler.into(),
                 mode,
-                collector.into(),
                 input.into(),
             ]);
             let saved = Arc::new(core::sync::atomic::AtomicUsize::new(0));
@@ -605,18 +603,16 @@ mod tests {
                 combination,
                 workers,
                 user_scheduler_driver::PersistenceOnly(move |value: Handle| {
-                    if !value.same_encoding(collector.as_handle()) {
-                        let coupon = Tree::try_from(value).unwrap();
-                        let claim = destination.certificate_claim(coupon).unwrap();
-                        let fields = destination.get_tree(claim).unwrap();
-                        assert_eq!(fields.len(), 3);
-                        assert!(
-                            fields[0]
-                                .same_encoding(&Blob::literal(&1u64.to_le_bytes()).unwrap().into())
-                        );
-                        assert!(fields[1].same_encoding(input.as_handle()));
-                        written.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    }
+                    let coupon = Tree::try_from(value).unwrap();
+                    let claim = destination.certificate_claim(coupon).unwrap();
+                    let fields = destination.get_tree(claim).unwrap();
+                    assert_eq!(fields.len(), 3);
+                    assert!(
+                        fields[0]
+                            .same_encoding(&Blob::literal(&1u64.to_le_bytes()).unwrap().into())
+                    );
+                    assert!(fields[1].same_encoding(input.as_handle()));
+                    written.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     destination
                         .canonicalize(value)
                         .map(Into::into)
@@ -668,7 +664,6 @@ mod tests {
             Blob::literal(&(2u64 << 30).to_le_bytes()).unwrap().into(),
             scheduler.into(),
             mode,
-            collector.into(),
             requests.into(),
         ]);
         let destination = memory.clone();
@@ -696,35 +691,18 @@ mod tests {
 
     #[kernel::test]
     fn collector_reconstructs_evaluated_tags() {
-        use fixruntime::arca::trust::Trust;
         use fixruntime::coupon::Exchange::*;
         let runtime = test_runtime();
-        let program = test_program(runtime.storage(), kernel::testing::fixture("FIX_COLLECTOR"));
-        let compiler = Blob::canonical(stdlib::PRIMITIVES[0].1)
-            .unwrap()
-            .object()
-            .into_ref();
-        let mut trust = Trust::parse(&format!("{}\n", compiler.as_handle())).unwrap();
-        trust.add_tagger(runtime.storage(), program).unwrap();
-        let runtime = runtime.with_trust(trust);
         let storage = runtime.storage();
         let number = |n: u64| Handle::from(Blob::literal(&n.to_le_bytes()).unwrap());
-        let metadata = Blob::literal(&(2u64 << 30).to_le_bytes()).unwrap().into();
         let request = |rule, lhs, rhs, witnesses: &[Handle]| {
             let witnesses = storage.add_tree(witnesses);
             runtime
-                .execute_privileged(storage.add_tree(&[
-                    metadata,
-                    program.into(),
-                    number(rule),
-                    lhs,
-                    rhs,
-                    witnesses.into(),
-                ]))
+                .collect(storage.add_tree(&[number(rule), lhs, rhs, witnesses.into()]))
                 .unwrap()
         };
         let issue = |rule: fixruntime::coupon::Exchange, lhs, rhs, witnesses: &[Handle]| {
-            let coupon = Tree::try_from(request(rule as u64, lhs, rhs, witnesses)).unwrap();
+            let coupon = request(rule as u64, lhs, rhs, witnesses);
             storage
                 .add_tree(&[
                     coupon.into(),
@@ -766,13 +744,9 @@ mod tests {
                 fields.into(),
                 &[primitive_witness.into(), payload],
             );
-            let claim = storage
-                .certificate_claim(Tree::try_from(coupon).unwrap())
-                .unwrap();
+            let claim = storage.certificate_claim(coupon).unwrap();
             let claim = storage.get_tree(claim).unwrap();
-            let mixed = storage
-                .certificate_claim(Tree::try_from(mixed_coupon).unwrap())
-                .unwrap();
+            let mixed = storage.certificate_claim(mixed_coupon).unwrap();
             let mixed = storage.get_tree(mixed).unwrap();
             assert!(claim[0].same_encoding(&number(1)));
             assert_eq!(

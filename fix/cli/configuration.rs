@@ -5,13 +5,11 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 const PROGRAMS: &[(&str, &str)] = &[
     ("scheduler", "scheduler"),
-    ("collector", "collector"),
     ("parser", "fix-parser"),
     ("compiler", "compile"),
 ];
 const KEYS: &[(&str, &str)] = &[
     ("scheduler", "scheduler"),
-    ("collector", "collector"),
     ("parser", "fix-parser"),
     ("compiler", "compile"),
     ("pull.mode", "shallow"),
@@ -49,7 +47,6 @@ fn selected<'a>(
 ) -> Result<Option<&'a String>, Box<dyn std::error::Error>> {
     Ok(match key {
         "scheduler" => config.scheduler.as_ref(),
-        "collector" => config.collector.as_ref(),
         "parser" => config.parser.as_ref(),
         "compiler" => config.compiler.as_ref(),
         "pull.mode" => config.pull_mode.as_ref(),
@@ -83,7 +80,6 @@ fn select(
     }
     *match key {
         "scheduler" => &mut config.scheduler,
-        "collector" => &mut config.collector,
         "parser" => &mut config.parser,
         "compiler" => &mut config.compiler,
         "pull.mode" => &mut config.pull_mode,
@@ -229,14 +225,7 @@ pub enum RemoteCommand {
         name: String,
         scheduler: String,
     },
-    SetCollector {
-        name: String,
-        collector: String,
-    },
     GetScheduler {
-        name: String,
-    },
-    GetCollector {
         name: String,
     },
     GetUrl {
@@ -269,7 +258,6 @@ pub fn remote(command: RemoteCommand) -> Result<(), Box<dyn std::error::Error>> 
                 name,
                 address: url,
                 scheduler: None,
-                collector: None,
             });
             action
         }
@@ -303,15 +291,6 @@ pub fn remote(command: RemoteCommand) -> Result<(), Box<dyn std::error::Error>> 
                 .scheduler = Some(scheduler);
             action
         }
-        RemoteCommand::SetCollector { name, collector } => {
-            let action = format!("set {name} collector to {collector}");
-            remotes
-                .iter_mut()
-                .find(|remote| remote.name == name)
-                .ok_or_else(|| format!("unknown remote {name:?}"))?
-                .collector = Some(collector);
-            action
-        }
         RemoteCommand::GetUrl { name } => {
             println!(
                 "{}",
@@ -339,14 +318,6 @@ pub fn remote(command: RemoteCommand) -> Result<(), Box<dyn std::error::Error>> 
                 .find(|remote| remote.name == name)
                 .ok_or_else(|| format!("unknown remote {name:?}"))?;
             println!("{}", remote.scheduler.as_deref().unwrap_or("scheduler"));
-            return Ok(());
-        }
-        RemoteCommand::GetCollector { name } => {
-            let remote = remotes
-                .iter()
-                .find(|remote| remote.name == name)
-                .ok_or_else(|| format!("unknown remote {name:?}"))?;
-            println!("{}", remote.collector.as_deref().unwrap_or("collector"));
             return Ok(());
         }
         RemoteCommand::Remove { name } => {
@@ -463,7 +434,6 @@ pub fn remote_argument(value: &str) -> Result<Remote, String> {
         name: name.into(),
         address: address.into(),
         scheduler: None,
-        collector: None,
     })
 }
 

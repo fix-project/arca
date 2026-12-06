@@ -65,9 +65,6 @@ struct Global {
     /// Scheduler Runnable.
     #[arg(long, value_name = "NAME", env = "FIX_SCHEDULER", global = true)]
     scheduler: Option<String>,
-    /// Coupon collector.
-    #[arg(long, value_name = "NAME", env = "FIX_COLLECTOR", global = true)]
-    collector: Option<String>,
     /// Parser Runnable.
     #[arg(long, value_name = "NAME", global = true)]
     parser: Option<String>,
@@ -80,9 +77,6 @@ struct Global {
     /// Select a Fix scheduler name for one remote during this command.
     #[arg(long = "remote-scheduler", value_name = "REMOTE=FIX_NAME", value_parser = configuration::remote_name_argument, global = true)]
     remote_schedulers: Vec<(String, String)>,
-    /// Select a Fix collector name for one remote during this command.
-    #[arg(long = "remote-collector", value_name = "REMOTE=FIX_NAME", value_parser = configuration::remote_name_argument, global = true)]
-    remote_collectors: Vec<(String, String)>,
     /// Override signing identities with public keys or public-key files (repeatable).
     #[arg(long = "identity", value_name = "KEY", global = true)]
     identities: Vec<String>,
@@ -290,11 +284,6 @@ impl Global {
                 .clone()
                 .or_else(|| settings.get("scheduler").cloned())
                 .unwrap_or_else(|| "scheduler".into()),
-            collector: self
-                .collector
-                .clone()
-                .or_else(|| settings.get("collector").cloned())
-                .unwrap_or_else(|| "collector".into()),
             parser: self
                 .parser
                 .clone()
@@ -307,7 +296,6 @@ impl Global {
                 .unwrap_or_else(|| "compile".into()),
             remotes: self.remotes.clone(),
             remote_schedulers: self.remote_schedulers.clone(),
-            remote_collectors: self.remote_collectors.clone(),
             identities: self
                 .identities
                 .iter()
@@ -634,12 +622,7 @@ fn run_command(global: Global, command: Option<Command>, expression: Option<Stri
                 .iter()
                 .find(|(remote, _)| remote == "origin")
                 .map(|(_, name)| name.as_str());
-            let collector = options
-                .remote_collectors
-                .iter()
-                .find(|(remote, _)| remote == "origin")
-                .map(|(_, name)| name.as_str());
-            fixcli::remotes::clone(&address, &directory, scheduler, collector)?;
+            fixcli::remotes::clone(&address, &directory, scheduler)?;
             Ok(0)
         }
         Command::Pull {
@@ -722,9 +705,6 @@ fn run_command(global: Global, command: Option<Command>, expression: Option<Stri
             )?;
             let compiler = std::fs::read_to_string(".fix/trust")?;
             fixcertificates::linux::update("compiler", compiler.trim(), true)?;
-            configuration::trust(configuration::TrustCommand::AddTagger {
-                tagger: "collector".into(),
-            })?;
             configuration::autoconfigure(&fixrepository::Repository::open(".fix")?)?;
             Ok(0)
         }

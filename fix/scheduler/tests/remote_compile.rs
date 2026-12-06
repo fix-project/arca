@@ -44,7 +44,6 @@ impl Machine {
             .env_remove("FIX_UNSIGNED")
             .env_remove("FIX_TRUST")
             .env_remove("FIX_SCHEDULER")
-            .env_remove("FIX_COLLECTOR")
             .env_remove("FIX_PARSER")
             .env_remove("FIX_COMPILER")
             .env_remove("BUILD_WORKSPACE_DIRECTORY");

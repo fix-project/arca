@@ -382,7 +382,6 @@ impl Control {
                 host,
                 repository,
                 scheduler,
-                collector,
             } => {
                 if host.is_empty() || host.starts_with('-') || repository.is_empty() {
                     return Response::Err(IoErrorKind::InvalidInput);
@@ -407,11 +406,6 @@ impl Control {
                     command
                         .arg("--scheduler")
                         .arg(quote_remote_path(&scheduler));
-                }
-                if let Some(collector) = collector {
-                    command
-                        .arg("--collector")
-                        .arg(quote_remote_path(&collector));
                 }
                 match command
                     .args(["serve", "--stdio"])

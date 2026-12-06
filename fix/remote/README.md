@@ -54,11 +54,9 @@ The clone stores `origin`'s label names and canonical values, then `pull`
 creates a shallow local label by default; its backing remains remote.
 `distributed` delegates the Eval request to the first reachable remote, here `origin`; a failed delegation is
 an error. The remote starts `fix serve --stdio` under its own bootstrapped
-programs to accept a proposed transfer of the selected scheduler and
-collector. It then re-executes `serve` with those programs on the same SSH connection,
-subject to the remote machine's trust settings.
-A requested collector must be trusted as a tagger on the worker; use
-`fix trust add-tagger HANDLE` there if needed. With no execution remotes
+programs to accept a proposed transfer of the selected scheduler. The remote
+selects that scheduler for the same SSH connection, subject to the remote
+machine's compiler trust settings. With no execution remotes
 of its own, Distributed runs the delegated request locally. The local parser
 runs before delegation. To use this policy by default in the cloned repository,
 run `"$fix" config scheduler distributed`.
@@ -81,7 +79,6 @@ coupon certificates against its trust settings.
 ```sh
 fix remote add worker user@worker.example:/srv/fix/repository
 fix remote set-scheduler worker scheduler-label
-fix remote set-collector worker collector-label
 fix remote add other tcp://worker.example:9000
 fix remote set-url worker tcp://other.example:9000
 fix remote get-url worker
@@ -92,13 +89,10 @@ fix remote list
 
 Repeat `--remote NAME=URL` to add remotes for one command. A command-line remote overrides the repository remote with the same name, without saving the override.
 
-For SSH remotes, the active scheduler and collector are transferred and selected
-on demand. `set-scheduler` and `set-collector` instead select programs already
-available in the remote repository; a command can override either with
-`--remote-scheduler REMOTE=FIX_NAME` or `--remote-collector REMOTE=FIX_NAME`.
-TCP connections use the scheduler and collector already running on their
-server. Compiler and tagger trust always comes from the machine accepting the
-work.
+For SSH remotes, the active scheduler is transferred and selected on demand.
+Use `set-scheduler` or `--remote-scheduler REMOTE=FIX_NAME` to select a scheduler
+in the remote repository. TCP connections use the scheduler running on their
+server. Each machine's Fix kernel performs its own coupon collection.
 
 ## Remote refs
 
@@ -124,8 +118,7 @@ servers reject label updates.
 
 `pull` batches the selected labels into one scheduler evaluation. Label snapshots
 also use proposal/accept; repeating a pull reuses unchanged snapshots and memoized
-results. `-j0` with Hint, OnePass, or Distributed runs applications and collector
-calls remotely while keeping the scheduler local. Add `--summarize` for the
+results. `-j0` with Hint, OnePass, or Distributed delegates applications while retaining local scheduling and coupon collection. Add `--summarize` for the
 per-machine resource table. Coupon transfers about labeled inputs or results
 include their claim, for example `Load Eval(origin:program, result-name)`.
 Storage supplies friendly names using labels, Fix notation (such as `*'name`),
@@ -173,7 +166,7 @@ fix trust add-key ~/.ssh/id_ed25519.pub
 fix trust add-identity ~/.ssh/id_ed25519.pub
 fix trust add-key /path/to/worker.pub
 fix trust add-compiler COMPILER_HANDLE
-fix trust add-tagger COLLECTOR_HANDLE
+fix trust add-tagger TAGGER_HANDLE
 fix trust list
 ```
 
@@ -181,7 +174,7 @@ fix trust list
 
 Signing uses the Linux host's `SSH_AUTH_SOCK`. Load the chosen keys with `ssh-add`; private keys stay in ssh-agent and are never passed to the guest. Newly persisted Tags and explicit `fix sign` operations use every selected identity. Network transfers select a certificate after the receiver advertises its trusted keys. `fix export` adds the selected identities to archived Tag certificates without changing the source Tags. Existing signatures are preserved. Exports containing no Tags, or reusing an existing certificate, need no signing agent. Using a stored Tag requires a valid signature by at least one authorized key. Reading signed data requires no agent.
 
-Each authorized key is trusted as a complete remote runtime. It can attest to Tags by any author, including kernel coupons. Tags retain their original Fix authors and canonical names. Compiler trust separately controls which Runnable authors may execute. Callable-tagger trust controls privileged tag construction inside the local runtime, including the coupon collector. This list is stored alongside SSH-key trust but is not advertised as network certificate authority.
+Each authorized key is trusted as a complete remote runtime. It can attest to Tags by any author, including kernel coupons. Tags retain their original Fix authors and canonical names. Compiler trust separately controls which Runnable authors may execute. Callable-tagger trust controls privileged tag construction inside the local runtime. This list is stored alongside SSH-key trust but is not advertised as network certificate authority.
 
 ## Stored certificates and transfer
 
@@ -208,7 +201,7 @@ programs must also use the matching protocol version.
 The `fixprotocol` crate follows the original Fix protocol's message structure. Serde/Postcard messages carry a protocol version, with an eight-byte big-endian frame length supplied by `fixtransport`. The codecs work over `embedded_io`, independently of TCP or a particular scheduler. The receiver checks the version before decoding the message body. Decode failures retain the codec error and frame size; server diagnostics identify the serving protocol version.
 
 - `RequestTransfer` requests data by Fix name; the sender replies through the normal proposal/accept exchange. Plain transfers carry no evaluation task. Backing is read only after the receiver selects its missing objects.
-- `Run` identifies a task by coupon operation, collector, and input. `Result` identifies that task and its returned coupon.
+- `Run` identifies a task by coupon operation and input. `Result` identifies that task and its returned coupon.
 - `RequestProgress` obtains current runtime measurements independently of evaluation requests, so connected unused nodes remain visible.
 - `EvaluationProgress` reports availability, live task operations and locations, completed steps, measured counts, CPU, memory, and transport counters. Each evaluation connection tracks its completion events until delivered; nested remotes retain their routes. Runtime and completion-event identities prevent aliases and returning progress reports from duplicating measurements. The receiving CLI chooses the presentation.
 - `RequestInfo` and `Info` exchange parallelism, available memory, link speed, and inventory hints.
@@ -233,7 +226,7 @@ fix init
 
 `fix sign TAG` accepts a Tag name or repository label. `fix sign --all` signs every stored Tag. Both add signatures from all selected identities while preserving existing signatures and rejecting backing data that does not match its name. Signing vouches for the Tag's contents; select only Tags you intend to endorse.
 
-`fix import --sign ARCHIVE` imports and signs only the Tags in that archive. `fix bootstrap SEED` also trusts the seed compiler and compiled collector in user configuration.
+`fix import --sign ARCHIVE` imports and signs only the Tags in that archive. `fix bootstrap SEED` also trusts the seed compiler in user configuration.
 
 Build tools use `--unsigned` or `FIX_UNSIGNED=true` for staging repositories. Their unsigned output still requires explicit trust and signing when imported into a normal repository. Staging mode does not authorize unsigned Tags received from the network.
 

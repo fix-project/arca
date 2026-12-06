@@ -56,7 +56,7 @@ struct State {
     outgoing_tasks: BTreeMap<TaskKey, usize>,
     waiters: Vec<Waker>,
 }
-type TaskKey = (u64, protocol::Name, protocol::Name);
+type TaskKey = (u64, protocol::Name);
 
 #[derive(Default)]
 struct Transfers {
@@ -202,10 +202,7 @@ impl Network {
 
     async fn load_inventory(&self) -> Result<(), Error> {
         let (status, value) = Io
-            .request(fixwasm::tree![
-                fixwasm::Blob::create(b"remote_inventory"),
-                crate::collector::callable()?,
-            ])
+            .request(fixwasm::tree![fixwasm::Blob::create(b"remote_inventory")])
             .await?;
         if status != 0 {
             return Err(Error::WrongType);
@@ -360,7 +357,7 @@ impl Network {
         }
     }
 
-    pub(super) fn routes(&self, collector: Option<protocol::Name>) -> Vec<Route> {
+    pub(super) fn routes(&self) -> Vec<Route> {
         let state = self.state.borrow();
         state
             .paths
@@ -378,29 +375,18 @@ impl Network {
                 };
                 if let Some(transfers) = state.transfers.get(&path.node) {
                     information.data.extend(transfers.data.iter().copied());
-                    information.results.extend(transfers.results.iter().map(
-                        |&(operation, input, collector)| protocol::Task {
-                            operation,
-                            input,
-                            collector,
-                        },
-                    ));
-                    if let Some(collector) = collector {
-                        let kernel = *fixhandle::Tree::empty().as_handle().as_bytes();
-                        information
+                    information.results.extend(
+                        transfers
                             .results
-                            .extend(transfers.coupons.keys().filter_map(
-                                |&(operation, input, author)| {
-                                    (author == collector || author == kernel).then_some(
-                                        protocol::Task {
-                                            operation,
-                                            input,
-                                            collector,
-                                        },
-                                    )
-                                },
-                            ));
-                    }
+                            .iter()
+                            .map(|&(operation, input)| protocol::Task { operation, input }),
+                    );
+                    information.results.extend(
+                        transfers
+                            .coupons
+                            .keys()
+                            .map(|&(operation, input)| protocol::Task { operation, input }),
+                    );
                 }
                 Some(Route {
                     path: path.clone(),
@@ -477,7 +463,7 @@ impl Network {
         })
         .await?;
         if let Some(route) = self
-            .routes(None)
+            .routes()
             .into_iter()
             .find(|route| route.path.node == node)
         {
@@ -843,16 +829,7 @@ impl Network {
     pub(super) fn coupon(&self, node: NodeId, task: &protocol::Task) -> Option<protocol::Name> {
         let state = self.state.borrow();
         let coupons = &state.transfers.get(&node)?.coupons;
-        coupons
-            .get(&task_key(task))
-            .or_else(|| {
-                coupons.get(&(
-                    task.operation,
-                    task.input,
-                    *fixhandle::Tree::empty().as_handle().as_bytes(),
-                ))
-            })
-            .copied()
+        coupons.get(&task_key(task)).copied()
     }
 
     pub(super) fn offers_coupons(&self, node: NodeId) -> bool {
@@ -888,18 +865,17 @@ impl Network {
             let mut state = self.state.borrow_mut();
             let transfers = state.transfers.entry(node).or_default();
             transfers.data.extend(names);
+            let kernel = fixhandle::Tree::empty();
             for coupon in coupons {
-                if protocol::CouponOffer::supports(coupon.operation)
-                    && [&coupon.input, &coupon.result, &coupon.author]
-                        .into_iter()
-                        .all(|name| {
-                            fixhandle::Handle::parse_ref(name).is_ok_and(|name| name.is_canonical())
-                        })
+                if coupon.author == *kernel.as_handle().as_bytes()
+                    && protocol::CouponOffer::supports(coupon.operation)
+                    && [&coupon.input, &coupon.result].into_iter().all(|name| {
+                        fixhandle::Handle::parse_ref(name).is_ok_and(|name| name.is_canonical())
+                    })
                 {
-                    transfers.coupons.insert(
-                        (coupon.operation, coupon.input, coupon.author),
-                        coupon.result,
-                    );
+                    transfers
+                        .coupons
+                        .insert((coupon.operation, coupon.input), coupon.result);
                 }
             }
         }
@@ -907,7 +883,7 @@ impl Network {
 }
 
 fn task_key(task: &protocol::Task) -> TaskKey {
-    (task.operation, task.input, task.collector)
+    (task.operation, task.input)
 }
 
 fn proposed_task(message: &Message) -> Option<TaskKey> {

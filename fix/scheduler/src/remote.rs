@@ -17,7 +17,6 @@ pub struct Remote {
     pub name: String,
     pub address: String,
     pub scheduler: Option<String>,
-    pub collector: Option<String>,
 }
 
 impl Remote {
@@ -37,13 +36,10 @@ pub fn configured() -> Result<Vec<Remote>, Error> {
                 String::from_utf8(bytes(&child(remote, 1)?)?).map_err(|_| Error::WrongType)?;
             let scheduler =
                 String::from_utf8(bytes(&child(remote, 2)?)?).map_err(|_| Error::WrongType)?;
-            let collector =
-                String::from_utf8(bytes(&child(remote, 3)?)?).map_err(|_| Error::WrongType)?;
             Ok(Remote {
                 name,
                 address,
                 scheduler: (!scheduler.is_empty()).then_some(scheduler),
-                collector: (!collector.is_empty()).then_some(collector),
             })
         })
         .collect()
@@ -177,7 +173,6 @@ pub fn propose(values: &[Value]) -> Result<protocol::Proposal, String> {
 }
 
 pub(crate) async fn propose_task(
-    collector: &Value,
     input: &Value,
     backing: bool,
     full: bool,
@@ -185,24 +180,23 @@ pub(crate) async fn propose_task(
 ) -> Result<protocol::Proposal, String> {
     let empty = crate::shell::capture(Blob::create(b"")).map_err(|error| format!("{error:?}"))?;
     let inventory = inventory.unwrap_or(&empty);
-    let mut proposals = Vec::new();
-    for (value, backing, full) in [(collector, true, false), (input, backing, full)] {
-        let name = value
-            .raw_handle_bytes()
-            .map_err(|error| format!("{error:?}"))?;
-        let (status, value) = crate::io::Io
-            .request(tree![
-                Blob::create(b"remote_export"),
-                Blob::create(name),
-                backing as u64,
-                full as u64,
-                inventory,
-            ])
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        proposals.push((name, decode_proposal(status, value)?));
-    }
-    Ok(merge_proposals(proposals))
+    let name = input
+        .raw_handle_bytes()
+        .map_err(|error| format!("{error:?}"))?;
+    let (status, value) = crate::io::Io
+        .request(tree![
+            Blob::create(b"remote_export"),
+            Blob::create(name),
+            backing as u64,
+            full as u64,
+            inventory,
+        ])
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(merge_proposals(alloc::vec![(
+        name,
+        decode_proposal(status, value)?
+    )]))
 }
 
 fn merge_proposals(proposals: Vec<(protocol::Name, protocol::Proposal)>) -> protocol::Proposal {
@@ -303,10 +297,7 @@ pub fn import(transfer_bytes: &[u8]) -> Result<Vec<Value>, String> {
 pub fn information(memory_bytes: u64) -> Result<protocol::Information, Error> {
     let value = effect(
         b"remote_information",
-        &[
-            crate::collector::callable()?,
-            crate::shell::capture(memory_bytes)?,
-        ],
+        &[crate::shell::capture(memory_bytes)?],
     )?;
     postcard::from_bytes(&bytes(&value)?).map_err(|_| Error::WrongType)
 }
@@ -315,7 +306,6 @@ pub fn file_information(address: &str) -> Result<protocol::Information, String> 
     let (status, value) = request(tree![
         Blob::create(b"remote_file_information"),
         Blob::create(address),
-        crate::collector::callable().map_err(|error| format!("{error:?}"))?,
     ])
     .map_err(|error| format!("{error:?}"))?;
     if status != 0 {
@@ -328,16 +318,6 @@ pub fn file_information(address: &str) -> Result<protocol::Information, String> 
 pub fn trusted_keys() -> Result<Vec<String>, Error> {
     let value = effect(b"remote_trusted_keys", &[])?;
     postcard::from_bytes(&bytes(&value)?).map_err(|_| Error::WrongType)
-}
-
-pub fn trust_collector(collector: &Value) -> Result<(), String> {
-    let (status, value) = request(tree![Blob::create(b"remote_trust_collector"), collector])
-        .map_err(|error| format!("{error:?}"))?;
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(request_failure(status, &value))
-    }
 }
 
 pub fn certify(
@@ -506,7 +486,6 @@ impl Connection {
                     Blob::create(host),
                     Blob::create(repository),
                     Blob::create(remote.scheduler.as_deref().unwrap_or("")),
-                    Blob::create(remote.collector.as_deref().unwrap_or(""))
                 ])
                 .await?;
             return if status == 0 {

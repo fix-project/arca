@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 pub mod topology;
 
 pub type Name = [u8; 32];
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 21;
 pub const MAX_MESSAGE_SIZE: usize = 512 << 20;
 
 pub fn encode_labels(labels: &[(String, Name)]) -> Result<Vec<u8>, postcard::Error> {
@@ -30,7 +30,6 @@ pub fn decode_labels(bytes: &[u8]) -> Result<Vec<(String, Name)>, postcard::Erro
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
     pub operation: u64,
-    pub collector: Name,
     pub input: Name,
 }
 
@@ -48,15 +47,14 @@ impl CouponOffer {
     }
 }
 impl Task {
-    pub fn stage_programs(collector: Name, scheduler: Name) -> Self {
+    pub fn stage_scheduler(scheduler: Name) -> Self {
         Self {
             operation: 0,
-            collector,
             input: scheduler,
         }
     }
 
-    pub fn is_stage_programs(&self) -> bool {
+    pub fn is_stage_scheduler(&self) -> bool {
         self.operation == 0
     }
 }
@@ -554,7 +552,7 @@ pub mod asynchronous {
     fn roots(task: Option<&Task>, result: Option<Name>) -> Vec<Name> {
         match result {
             Some(coupon) => alloc::vec![coupon],
-            None => task.map_or_else(Vec::new, |task| alloc::vec![task.collector, task.input]),
+            None => task.map_or_else(Vec::new, |task| alloc::vec![task.input]),
         }
     }
 

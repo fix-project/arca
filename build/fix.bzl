@@ -26,7 +26,7 @@ def _run(ctx, commands, inputs, outputs, mnemonic, jobs, memory):
             "trap 'rm -rf \"$work\"' EXIT",
             'export FIX_CONFIG_DIR="$work/config"',
             'export XDG_DATA_HOME="$work/data"',
-            'export FIX_SCHEDULER=scheduler FIX_COLLECTOR=collector FIX_PARSER=fix-parser',
+            'export FIX_SCHEDULER=scheduler FIX_PARSER=fix-parser',
             'cd "$work"',
         ] + commands),
         inputs = inputs + [ctx.file.fix],
@@ -60,7 +60,6 @@ def _fix_run_impl(ctx):
     bindings = " ".join(["-b " + shell.quote(name + "=" + expression) for name, expression in ctx.attr.bindings.items()])
     commands += [
         'export FIX_TRUST="$work/.fix/trust"',
-        '"$fix" trust add-tagger collector',
         '"$fix" -j %d --memory %d %s eval %s > "$execroot"/%s' % (jobs, memory, bindings, shell.quote(ctx.attr.expression), shell.quote(handle.path)),
         _archive(archive.path, "--exclude=.fix/labels "),
     ]

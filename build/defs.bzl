@@ -117,7 +117,7 @@ def wat_library(name, src, **kwargs):
     wat_module(name = name + "_object", src = src, relocatable = True)
     wasm_library(name = name, srcs = [":" + name + "_object"], **kwargs)
 
-def native_archive(name, srcs, hdrs = [], includes = [], compiler = "@local_tools//:gcc", copts = [], **kwargs):
+def native_archive(name, srcs, hdrs = [], includes = [], include_roots = [], compiler = "@local_tools//:gcc", copts = [], **kwargs):
     """Freestanding x86-64 objects; no Linux CRT or host ABI libraries."""
     objects = []
     for i, src in enumerate(srcs):
@@ -126,6 +126,7 @@ def native_archive(name, srcs, hdrs = [], includes = [], compiler = "@local_tool
             name = obj,
             src = src,
             hdrs = hdrs,
+            include_roots = include_roots,
             compiler = compiler,
             copts = ["-ffreestanding", "-fno-stack-protector", "-mno-red-zone", "-mcmodel=large", "-fno-pic", "-g"] + ["-I" + path for path in includes] + copts,
             visibility = ["//visibility:private"],

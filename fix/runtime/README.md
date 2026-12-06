@@ -79,14 +79,11 @@ Evaluation defaults to the host's available parallelism. Input objects are read
 from the repository on demand; newly produced objects are persisted before the
 result handle is printed.
 
-`eval` and `think` are wrapper commands. Both accept `--scheduler CALLABLE` and
-`--collector CALLABLE`, defaulting to `FIX_SCHEDULER`/`FIX_COLLECTOR` or repository
-labels `scheduler`/`collector`. These callables need ordinary Runnable admission.
-The wrappers construct `[memory_limit, scheduler, mode, collector, input]`, run `schedule`
-with the configured local taggers and a tagging grant for the selected collector,
-and print the certified result.
-They check the returned coupon’s claim and reject assumptions other than the
-configured collector.
+`eval` and `think` accept `--scheduler CALLABLE`, which defaults to
+`FIX_SCHEDULER` or the repository's `scheduler` label. The scheduler callable
+needs ordinary Runnable admission. The wrappers construct
+`[memory_limit, scheduler, mode, input]` and run `schedule`. They check the
+claim and kernel author of the returned coupon before printing the result.
 The request mode chooses an Eval or Think coupon. Combination metadata is an
 little-endian u64 byte limit; an omitted or malformed limit rejects the application;
 the prototype uses it for placement and does not enforce it. `--memoize=auto` (the default) keeps

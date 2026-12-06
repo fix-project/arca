@@ -13,17 +13,15 @@ fn backend_executes_with_the_configured_authorities() {
     ));
     let identity = test_program(&*storage, fixruntime::stdlib::PRIMITIVES[0].1);
     let scheduler = test_program(&*storage, kernel::testing::fixture("FIX_SCHEDULER"));
-    let collector = test_program(&*storage, kernel::testing::fixture("FIX_COLLECTOR"));
     let author = storage
         .add_blob(fixruntime::stdlib::PRIMITIVES[0].1)
         .object()
         .into_ref();
     let author: Handle = storage.canonicalize(author.into()).unwrap().into();
-    let mut trust = Trust::parse(&format!("{author}\n")).unwrap();
-    trust.add_tagger(&*storage, collector).unwrap();
+    let trust = Trust::parse(&format!("{author}\n")).unwrap();
     let backend = Arc::new(Backend::new(storage, trust, Memoization::Auto));
     {
-        fixruntime::api::Shell::initialize(backend.clone(), scheduler, collector);
+        fixruntime::api::Shell::initialize(backend.clone(), scheduler);
         let child = {
             let blob = fix::Blob::<fixruntime::api::Shell>::from(42u64);
             assert_eq!(blob, blob.clone());
@@ -51,10 +49,7 @@ fn backend_executes_with_the_configured_authorities() {
             .unwrap()
     );
     let request: Handle = combination.into_ref().application().strict().into();
-    let result = backend
-        .eval(request, scheduler, collector)
-        .unwrap()
-        .unwrap();
+    let result = backend.eval(request, scheduler).unwrap().unwrap();
     assert!(
         backend
             .storage()

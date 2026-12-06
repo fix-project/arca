@@ -273,10 +273,10 @@ async fn handle(
             return Err(Error::WrongType.into());
         }
         let task = incoming.task.as_ref().ok_or(protocol::Error::Invalid)?;
-        if task.is_stage_programs() && !allow_updates {
+        if task.is_stage_scheduler() && !allow_updates {
             protocol::asynchronous::send(
                 stream,
-                protocol::Message::Failure(String::from("program staging requires SSH")),
+                protocol::Message::Failure(String::from("scheduler staging requires SSH")),
             )
             .await?;
             continue;
@@ -289,31 +289,11 @@ async fn handle(
                 continue;
             }
         };
-        let [requested_collector, input] = roots.as_slice() else {
+        let [input] = roots.as_slice() else {
             return Err(Error::WrongType.into());
         };
-        if task.is_stage_programs() {
-            if !AsValue::equals(requested_collector, Blob::create(b""))?
-                && let Err(error) = super::trust_collector(requested_collector)
-            {
-                protocol::asynchronous::send(stream, protocol::Message::Failure(error)).await?;
-                continue;
-            }
-            return Ok(Some(crate::shell::capture(tree![
-                input,
-                requested_collector
-            ])?));
-        }
-        let collector = collector::callable()?;
-        if !requested_collector.equals(&collector)? {
-            protocol::asynchronous::send(
-                stream,
-                protocol::Message::Failure(String::from(
-                    "requested coupon collector is not the server's trusted collector",
-                )),
-            )
-            .await?;
-            continue;
+        if task.is_stage_scheduler() {
+            return Ok(Some(input.clone()));
         }
         let node = match task.operation {
             1 => Node::eval(input)?,

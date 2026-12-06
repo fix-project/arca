@@ -318,7 +318,6 @@ pub(crate) fn init_repository(path: &str) -> Result<Repository, CliError> {
             name: "bootstrap".into(),
             address: format!("file://{}", bootstrap.display()),
             scheduler: None,
-            collector: None,
         });
         repository.set_remotes(remotes)?;
     }

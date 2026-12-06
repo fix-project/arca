@@ -45,16 +45,14 @@ struct State {
 }
 pub struct Scheduler {
     pub scheduler: String,
-    pub collector: String,
     pub memoize: fix::Memoization,
     state: KMutex<State>,
     ready: KCondvar,
 }
 impl Scheduler {
-    pub fn new(scheduler: String, collector: String, memoize: fix::Memoization) -> Arc<Self> {
+    pub fn new(scheduler: String, memoize: fix::Memoization) -> Arc<Self> {
         Arc::new(Self {
             scheduler,
-            collector,
             memoize,
             state: KMutex::new(State {
                 started: false,
@@ -103,13 +101,10 @@ impl Scheduler {
                 .map(|report| report.result);
             }
         };
-        let collector = crate::api::resolve(storage.repository(), &self.collector)
-            .map_err(|error| alloc::format!("{error}"))?;
-        if fields.len() != 5 {
-            return Err("scheduler combination must have five fields".into());
+        if fields.len() != 4 {
+            return Err("scheduler combination must have four fields".into());
         }
         fields[1] = scheduler;
-        fields[3] = collector;
         let combination = storage.add_tree(&fields);
         let reply = Arc::new(Reply {
             value: KMutex::new(None),
@@ -139,7 +134,6 @@ impl Scheduler {
                 fields[0],
                 scheduler,
                 storage.add_blob(b"serve").into(),
-                collector,
                 storage.add_tree(&[]).into(),
             ]);
             let session = self.clone();

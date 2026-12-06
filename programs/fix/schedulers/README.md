@@ -42,7 +42,7 @@ Each scheduling round uses a map from request to `(worker, locality score)`. Wor
 
 Hint starts with OnePass's assignments. It pulls back work when the estimated output outweighs the remote locality advantage, then reconsiders parents after their children. It retains twice the local parallelism and sends lower-score excess work round-robin to a prefix of remotes with sufficient capacity. Assignments are rebuilt as evaluation reveals more dependencies. Dispatch stops at a remotely assigned root, leaving its descendants to that worker.
 
-These follow the original OnePass and Hint design without its pass-class hierarchy. Eval, Think, Force, and Select requests can be assigned remotely. Force and Encode wrappers follow a single dependency’s placement. Known descriptor sizes and Tree dependencies supply output estimates; unknown application output defaults to one byte. Inventories and cached-result advertisements are hints; imported coupons still require valid certificates and a matching collector, operation, and input.
+These follow the original OnePass and Hint design without its pass-class hierarchy. Eval, Think, Force, and Select requests can be assigned remotely. Force and Encode wrappers follow a single dependency’s placement. Known descriptor sizes and Tree dependencies supply output estimates; unknown application output defaults to one byte. Inventories and cached-result advertisements are hints; imported coupons still require valid certificates and the kernel author and a matching operation and input.
 
 ## Advice and memory limits
 
@@ -62,7 +62,7 @@ With equal input locality, a parallelism estimate favors a machine that can use 
 ## Remote workers
 
 Bootstrap the coordinator and workers from the same seed and trust each other's
-signing keys. The bootstrap store supplies the collector and local scheduler;
+signing keys. The bootstrap store supplies the local scheduler;
 these do not need labels in each repository. The [SSH setup](../../../fix/remote/README.md#ssh-clone-and-distributed-evaluation)
 shows how to build and label `distributed` in the coordinator and clone a worker
 repository. An on-demand SSH worker first uses its bootstrapped scheduler to

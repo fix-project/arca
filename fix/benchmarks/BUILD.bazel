@@ -72,7 +72,7 @@ guest_benchmark(
     cases = "scheduler_cases.rs",
     fixtures = {
         "SCHEDULER": "//programs/fix:scheduler_elf",
-        "COLLECTOR": "//fix/proof/collector:collector_elf",
+        "ADD": "//programs/fix:addblob_elf",
     },
     deps = [":support", "//fix/runtime"],
 )

@@ -131,7 +131,7 @@ fn thin_references_transfer_todo_metadata_without_fetching_backing() {
     assert!(imported[0].same_encoding(&data.into_ref().into()));
     assert!(!destination.has_backing(data.object()).unwrap());
     assert!(
-        !information(&destination, Tree::empty().into(), 1, None)
+        !information(&destination, 1, None)
             .unwrap()
             .data
             .contains(data.as_handle().as_bytes())
@@ -147,7 +147,7 @@ fn thin_references_transfer_todo_metadata_without_fetching_backing() {
     import(&destination, &bytes, &config()).unwrap();
     assert_eq!(destination.read_blob(data).unwrap().as_ref(), &[23; 4096]);
     assert!(
-        information(&destination, Tree::empty().into(), 1, None)
+        information(&destination, 1, None)
             .unwrap()
             .data
             .contains(data.as_handle().as_bytes())
@@ -536,10 +536,9 @@ fn negotiated_transfers_include_certificate_blobs_and_reuse_existing_objects() {
         .unwrap();
     let task = Task {
         operation: 1,
-        collector: *Tree::empty().as_handle().as_bytes(),
         input: *tag.as_handle().as_bytes(),
     };
-    let encoded = export(&source, &[Tree::empty().into(), tag.into()], &[]).unwrap();
+    let encoded = export(&source, &[tag.into()], &[]).unwrap();
     let transfer = Transfer::decode(&encoded).unwrap();
     let certificate_name = transfer
         .records
@@ -668,7 +667,6 @@ fn negotiated_transfers_reject_unsolicited_data_and_mismatched_tasks() {
     let name = *Blob::canonical(&[97; 64]).unwrap().as_handle().as_bytes();
     let task = Task {
         operation: 1,
-        collector: *Tree::empty().as_handle().as_bytes(),
         input: name,
     };
     for unsolicited in [true, false] {
@@ -735,42 +733,25 @@ fn scheduler_staging_negotiates_missing_program_data() {
     };
     let source = Directory::new();
     let source = source.repository();
-    let collector = source.create_blob(&[9; 64]).unwrap();
     let scheduler = source.create_blob(&[42; 4096]).unwrap();
-    let task = Task::stage_programs(
-        *collector.as_handle().as_bytes(),
-        *scheduler.as_handle().as_bytes(),
-    );
-    let transfer =
-        Transfer::decode(&export(&source, &[collector.into(), scheduler.into()], &[]).unwrap())
-            .unwrap();
+    let task = Task::stage_scheduler(*scheduler.as_handle().as_bytes());
+    let transfer = Transfer::decode(&export(&source, &[scheduler.into()], &[]).unwrap()).unwrap();
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let expected = task.clone();
     let server = std::thread::spawn(move || {
         let mut connection = Connection(listener.accept().unwrap().0);
         let incoming = protocol::receive_transfer(&mut connection, 1 << 20, 1, &[], |offers| {
-            assert!(offers.iter().any(|offer| offer.name == expected.collector));
             assert!(offers.iter().any(|offer| offer.name == expected.input));
             Some(vec![expected.input])
         })
         .unwrap()
         .unwrap();
         assert_eq!(incoming.task, Some(expected.clone()));
-        assert_eq!(
-            incoming.transfer.roots,
-            vec![expected.collector, expected.input]
-        );
+        assert_eq!(incoming.transfer.roots, vec![expected.input]);
         assert!(incoming.transfer.records.iter().any(|record| {
             record.name == expected.input && record.data.as_deref() == Some(&[42; 4096][..])
         }));
-        assert!(
-            incoming
-                .transfer
-                .records
-                .iter()
-                .any(|record| { record.name == expected.collector && record.data.is_none() })
-        );
         protocol::send(&mut connection, Message::ObjectReceived(expected.input)).unwrap();
     });
     let mut connection = Connection::connect(address).unwrap();
@@ -856,9 +837,7 @@ fn a_missing_unsigned_tag_is_signed_on_demand_with_a_key_the_receiver_trusts() {
             ..Policy::default()
         });
     assert!(source.lookup(tag.as_handle().as_bytes()).is_err());
-    let transfer =
-        Transfer::decode(&export(&source, &[Tree::empty().into(), tag.into()], &[]).unwrap())
-            .unwrap();
+    let transfer = Transfer::decode(&export(&source, &[tag.into()], &[]).unwrap()).unwrap();
     assert!(transfer.certificates.is_empty());
     let destination_directory = Directory::new();
     let destination_config = Config {
@@ -874,7 +853,6 @@ fn a_missing_unsigned_tag_is_signed_on_demand_with_a_key_the_receiver_trusts() {
     let trusted = trusted_keys(&destination_config).unwrap();
     let task = Task {
         operation: 1,
-        collector: *Tree::empty().as_handle().as_bytes(),
         input: *tag.as_handle().as_bytes(),
     };
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();

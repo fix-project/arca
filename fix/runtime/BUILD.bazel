@@ -1,9 +1,27 @@
 load("@rules_rust//rust:defs.bzl", "rust_library")
-load("//build:defs.bzl", "GUEST_ONLY", "kernel_program", "kernel_test")
+load("//build:defs.bzl", "GUEST_ONLY", "kernel_program", "kernel_test", "native_archive")
 
 package(default_visibility = ["//visibility:private"])
 
 exports_files(["etc/memmap.ld"], visibility = ["//flatware:__subpackages__"])
+
+genrule(
+    name = "collector_translate",
+    srcs = ["//fix/proof/collector:wasm"],
+    tools = ["//third_party:wasm2c"],
+    outs = ["collector/module.c", "collector/module.h"],
+    cmd = "$(execpath //third_party:wasm2c) -n collector $< -o $(location collector/module.c)",
+)
+
+native_archive(
+    name = "collector",
+    srcs = ["collector/module.c", "etc/collector.c"],
+    hdrs = ["//fix/shell:headers"],
+    include_roots = ["collector/module.h"],
+    includes = ["fix/shell/inc"],
+    compiler = "@local_tools//:clang",
+    copts = ["-O2", "-DNDEBUG"],
+)
 
 DEPS = [
     ":trust",
@@ -52,6 +70,7 @@ rust_library(
     ),
     compile_data = ["//programs/fix:identity_elf"],
     crate_name = "fixruntime",
+    link_deps = [":collector"],
     proc_macro_deps = ["//tools/macros"],
     rustc_env = {"FIX_IDENTITY": "$(execpath //programs/fix:identity_elf)"},
     target_compatible_with = GUEST_ONLY,
@@ -93,7 +112,6 @@ kernel_test(
         "FIX_TCP_LISTENER": "//tests/fix:tcp_listener_native",
         "FIX_SERIAL_SCHEDULER": "//programs/fix/schedulers:serial_elf",
         "FIX_SCHEDULER": "//programs/fix:scheduler_elf",
-        "FIX_COLLECTOR": "//fix/proof/collector:collector_elf",
         "FIX_PRIVILEGED": "//tests/fix:privileged_native",
         "FIX_EVAL": "//tests/fix:eval_native",
         "FIX_READ_BLOB": "//tests/fix:read_blob_native",
@@ -137,6 +155,5 @@ kernel_test(
         "PARSER": "//programs/fix/parser:parser_elf",
         "FIX_SERIAL_SCHEDULER": "//programs/fix/schedulers:serial_elf",
         "FIX_SCHEDULER": "//programs/fix:scheduler_elf",
-        "FIX_COLLECTOR": "//fix/proof/collector:collector_elf",
     },
 )

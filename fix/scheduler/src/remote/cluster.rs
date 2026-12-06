@@ -5,7 +5,7 @@ use super::{
 use crate::{
     io::{Io, log},
     kernel::worker,
-    shell::{Value, capture, child},
+    shell::Value,
     storage,
 };
 use alloc::{collections::BTreeMap, rc::Rc, string::String, vec::Vec};
@@ -41,7 +41,6 @@ pub struct Cluster {
     routes: RefCell<Vec<super::network::Route>>,
     failures: Vec<Option<String>>,
     inventories: Vec<Information>,
-    collector_name: protocol::Name,
 }
 
 pub struct PendingTransfer {
@@ -91,8 +90,6 @@ impl Cluster {
             routes: RefCell::new(Vec::new()),
             failures,
             inventories,
-            collector_name: storage::canonical_value(&crate::collector::callable()?)?
-                .raw_handle_bytes()?,
         })
     }
 
@@ -101,7 +98,7 @@ impl Cluster {
     }
 
     pub fn information(&self) -> Vec<Information> {
-        let discovered = self.network.routes(Some(self.collector_name));
+        let discovered = self.network.routes();
         let mut routes = self.routes.borrow_mut();
         for previous in routes.iter_mut() {
             previous.information = Information::default();
@@ -111,7 +108,7 @@ impl Cluster {
             route
                 .information
                 .results
-                .sort_unstable_by_key(|task| (task.operation, task.input, task.collector));
+                .sort_unstable_by_key(|task| (task.operation, task.input));
             super::report_node_status(
                 &route.path.name,
                 "available",
@@ -242,8 +239,6 @@ impl Cluster {
         if !matches!(operation, 1 | 4 | 2 | 3 | 6) || location == 0 {
             return Ok(None);
         }
-        let collector = crate::collector::callable()?;
-        let collector = persist(&collector).await?;
         let input = persist(input).await?;
         let mut name = input.raw_handle_bytes()?;
         name[31] &= 0xe0;
@@ -260,16 +255,11 @@ impl Cluster {
             || (matches!(input.value_type(), ValueType::Thunk | ValueType::Encode)
                 && input.unsound_thunk_type()? == ThunkType::Identification
                 && (operation != 1 || input.is_shallow()?));
-        let proposal = super::propose_task(
-            &collector,
-            &input,
-            !resident,
-            !resident && !descriptor_only,
-            inventory,
-        )
-        .await
-        .map_err(Failure::Export)?;
-        self.submit_transfer(location, operation, collector, input, proposal)
+        let proposal =
+            super::propose_task(&input, !resident, !resident && !descriptor_only, inventory)
+                .await
+                .map_err(Failure::Export)?;
+        self.submit_transfer(location, operation, input, proposal)
             .await
     }
 
@@ -278,7 +268,6 @@ impl Cluster {
         &self,
         location: usize,
         operation: u64,
-        collector: Value,
         input: Value,
         proposal: protocol::Proposal,
     ) -> Result<Option<PendingTransfer>, Failure> {
@@ -295,7 +284,6 @@ impl Cluster {
             .collect();
         let task = Task {
             operation,
-            collector: collector.raw_handle_bytes()?,
             input: input.raw_handle_bytes()?,
         };
         let Some(peer) = self.peer(location) else {
@@ -308,13 +296,6 @@ impl Cluster {
             request.mark_used();
         }
         let mut peer = peer;
-        let mut input_name = task.input;
-        input_name[31] &= 0xe0;
-        let source = if proposal.backing.binary_search(&input_name).is_ok() {
-            &input
-        } else {
-            &collector
-        };
         let mut load = None;
         let sent = protocol::asynchronous::send_proposal(
             &mut peer.connection,
@@ -324,7 +305,7 @@ impl Cluster {
             proposal,
             |name| {
                 load.get_or_insert_with(|| {
-                    crate::progress::load(source, "", &peer.name, Some(peer.node))
+                    crate::progress::load(&input, "", &peer.name, Some(peer.node))
                 });
                 super::read_object(name)
             },
@@ -388,7 +369,6 @@ impl Cluster {
         }
         let task = Task {
             operation,
-            collector: self.collector_name,
             input: name,
         };
         let result = self.network.coupon(node, &task)?;
@@ -457,29 +437,28 @@ pub(super) async fn discover_peers(
         super::report_status(&remote.name, "connecting", None, "");
         let mut failure = None;
         let connected = (async {
-            let connection =
-                if remote.is_ssh() && (remote.scheduler.is_none() || remote.collector.is_none()) {
-                    match stage_programs(&Io, &remote).await {
-                        Ok(connection) => connection,
-                        Err(error) => {
-                            let _ = log(&alloc::format!("remote {}: {error}", remote.name));
-                            failure = Some(error);
-                            return None;
-                        }
+            let connection = if remote.is_ssh() && remote.scheduler.is_none() {
+                match stage_scheduler(&Io, &remote).await {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        let _ = log(&alloc::format!("remote {}: {error}", remote.name));
+                        failure = Some(error);
+                        return None;
                     }
-                } else {
-                    match Connection::connect(&Io, &remote).await {
-                        Ok(Some(connection)) => connection,
-                        Ok(None) => {
-                            failure = Some(String::from("connection closed before handshake"));
-                            return None;
-                        }
-                        Err(error) => {
-                            failure = Some(alloc::format!("connection failed: {error:?}"));
-                            return None;
-                        }
+                }
+            } else {
+                match Connection::connect(&Io, &remote).await {
+                    Ok(Some(connection)) => connection,
+                    Ok(None) => {
+                        failure = Some(String::from("connection closed before handshake"));
+                        return None;
                     }
-                };
+                    Err(error) => {
+                        failure = Some(alloc::format!("connection failed: {error:?}"));
+                        return None;
+                    }
+                }
+            };
             match network.connect(connection, remote.name.clone()).await {
                 Ok(()) => Some(()),
                 Err(error) => {
@@ -514,27 +493,12 @@ async fn persist(value: &Value) -> Result<Value, Failure> {
     Ok(saved)
 }
 
-async fn stage_programs(io: &Io, remote: &super::Remote) -> Result<Connection, String> {
-    let programs =
-        super::effect(b"remote_programs", &[]).map_err(|error| alloc::format!("{error:?}"))?;
-    let empty = capture(fixwasm::Blob::create(b"")).map_err(|error| alloc::format!("{error:?}"))?;
-    let scheduler = if remote.scheduler.is_some() {
-        empty.clone()
-    } else {
-        child(&programs, 0).map_err(|error| alloc::format!("{error:?}"))?
-    };
-    let collector = if remote.collector.is_some() {
-        empty
-    } else {
-        child(&programs, 1).map_err(|error| alloc::format!("{error:?}"))?
-    };
-    let scheduler = storage::put(&scheduler).map_err(|error| alloc::format!("{error:?}"))?;
-    let collector = storage::put(&collector).map_err(|error| alloc::format!("{error:?}"))?;
-    let proposal = super::propose(&[collector.clone(), scheduler.clone()])?;
-    let task = Task::stage_programs(
-        collector
-            .raw_handle_bytes()
-            .map_err(|error| alloc::format!("{error:?}"))?,
+async fn stage_scheduler(io: &Io, remote: &super::Remote) -> Result<Connection, String> {
+    let scheduler = super::effect(b"remote_scheduler", &[])
+        .and_then(|scheduler| storage::put(&scheduler))
+        .map_err(|error| alloc::format!("{error:?}"))?;
+    let proposal = super::propose(core::slice::from_ref(&scheduler))?;
+    let task = Task::stage_scheduler(
         scheduler
             .raw_handle_bytes()
             .map_err(|error| alloc::format!("{error:?}"))?,
@@ -543,15 +507,6 @@ async fn stage_programs(io: &Io, remote: &super::Remote) -> Result<Connection, S
         .await
         .map_err(|error| alloc::format!("{error:?}"))?
         .ok_or_else(|| String::from("could not start bootstrap server"))?;
-    let mut scheduler_name = scheduler
-        .raw_handle_bytes()
-        .map_err(|error| alloc::format!("{error:?}"))?;
-    scheduler_name[31] &= 0xe0;
-    let source = if proposal.backing.contains(&scheduler_name) {
-        &scheduler
-    } else {
-        &collector
-    };
     let mut load = None;
     let mut bytes = None;
     let result = async {
@@ -564,7 +519,7 @@ async fn stage_programs(io: &Io, remote: &super::Remote) -> Result<Connection, S
                 proposal,
                 |name| {
                     load.get_or_insert_with(|| {
-                        crate::progress::load(source, "", &remote.name, None)
+                        crate::progress::load(&scheduler, "", &remote.name, None)
                     });
                     super::read_object(name)
                 },

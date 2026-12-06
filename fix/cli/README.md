@@ -23,8 +23,7 @@ without removing its value or backing data. A missing label is an error.
 
 `fix bootstrap SEED` creates a store at `$XDG_DATA_HOME/fix/bootstrap/.fix`
 (default `~/.local/share/fix/bootstrap/.fix`), imports and signs
-the seed's compiler, scheduler, collector, and parser, and trusts the compiler
-and collector. `fix init` creates an empty `.fix` repository with a `bootstrap`
+the seed's compiler, scheduler, and parser, and trusts the compiler. `fix init` creates an empty `.fix` repository with a `bootstrap`
 file remote pointing to that store. Run `fix pull bootstrap` to fetch its label
 refs, then `fix remote labels bootstrap` to list them or
 `fix pull bootstrap compile compile` to create a local label. It needs no seed
@@ -34,7 +33,7 @@ Wasm module into one C translation unit per 128 KiB by default.
 A home repository is optional and works like any other repository.
 
 `fix config KEY`, `fix config KEY NAME`, `fix config --unset KEY`, and
-`fix config --list` manage scheduler, collector, parser, and compiler selections.
+`fix config --list` manage scheduler, parser, and compiler selections.
 Reads combine user and repository settings; writes default to the current
 repository. Use `--global` for user settings or `--local` to read only this
 repository's settings. `fix bootstrap SEED` records the
@@ -56,7 +55,7 @@ identities.
 Each input uses the same syntax and imports as a command-line expression.
 Use `:{` and `:}` on separate lines for multiline input, and `:quit` or EOF to exit.
 Bindings are local to each input; `-b NAME=EXPRESSION` supplies bindings to all inputs.
-The REPL uses one repository session, scheduler, and collector across requests.
+The REPL uses one repository session and scheduler across requests.
 
 Parsing constructs a Fix value. An outer encode requests evaluation; thunks and
 Trees are otherwise retained as constructed. For example, `#(...)` constructs an
@@ -117,7 +116,7 @@ fix -b answer='42u64' '$answer'
 ```
 
 Bindings and the other global options (`-C`, `-l`, `-j`, `--memory`,
-`--memoize`, `--scheduler`, `--collector`, `--profile`) may appear before or
+`--memoize`, `--scheduler`, `--profile`) may appear before or
 after the command. Label names, archive paths, and URIs remain host operands.
 
 Set CPU and memory defaults for your account on this machine with
@@ -154,8 +153,8 @@ start another runtime in the same repository. `fix --join serve --stdio` explici
 joins the existing session without comparing creation IDs. TCP connections always
 join the server at their endpoint; SSH creation IDs do not constrain TCP joins.
 
-A session owns one runtime, scheduler, and collector. Its creator selects CPU,
-memory, scheduler, collector, and memoization settings; joins use those settings. A private
+A session owns one runtime and scheduler. Its creator selects CPU,
+memory, scheduler, and memoization settings; joins use those settings. A private
 account socket and repository lock prevent duplicate runtimes. The session stops
 when its last client and network connection close.
 
@@ -163,7 +162,7 @@ The remote URL supplies the repository path. See the
 [two-machine setup](../remote/README.md#ssh-clone-and-distributed-evaluation)
 for cloning, trust, and the distributed scheduler.
 
-The server uses the usual scheduler, collector, memory, remote, and signing
+The server uses the usual scheduler, memory, remote, and signing
 options, together with the repository's remotes and the user's trust settings.
 It prints its bound address on stderr; port zero selects an available port.
 All connections share one VM. The scheduler handles connections and evaluations;
@@ -184,7 +183,7 @@ parser name. The envelope lets expressions contain literal error-shaped values
 without treating those values as parser failures. Runtime failures include the
 operation, input name, and runtime diagnostic alongside their exit status.
 
-`-j0` disables local application and collector workers while retaining a local
+`-j0` disables local application workers while retaining a local
 scheduler thread. Hint, OnePass, and Distributed can delegate evaluation to a
 configured execution remote. Parsing also uses the selected scheduler in this
 mode. A local-only policy reports an error if it needs to run an application.

@@ -62,11 +62,6 @@ impl RemoteConnection {
                 .arg("--scheduler")
                 .arg(format!("'{}'", scheduler.replace('\'', "'\\''")));
         }
-        if let Some(collector) = &remote.collector {
-            command
-                .arg("--collector")
-                .arg(format!("'{}'", collector.replace('\'', "'\\''")));
-        }
         let mut child = command
             .args(["serve", "--stdio"])
             .stdin(Stdio::piped())

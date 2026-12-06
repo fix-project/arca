@@ -589,20 +589,17 @@ pub fn certify(
 
 pub fn information(
     repository: &Repository,
-    collector: Handle,
     parallelism: u32,
     memory_bytes: Option<u64>,
 ) -> Result<protocol::Information, Error> {
     let inventory = repository.inventory()?;
-    let mut claims = repository.claim_results(collector)?;
-    claims.extend(repository.claim_results(fixhandle::Tree::empty().into())?);
+    let mut claims = repository.claim_results(fixhandle::Tree::empty().into())?;
     claims.sort_by_key(|(operation, input)| (*operation, *input.as_bytes()));
     claims.dedup_by(|left, right| left.0 == right.0 && left.1.same_encoding(&right.1));
     let results = claims
         .into_iter()
         .map(|(operation, input)| protocol::Task {
             operation,
-            collector: *collector.as_bytes(),
             input: *input.as_bytes(),
         })
         .collect();

@@ -112,18 +112,12 @@ fn fetch_refs(remote: &Remote, repository: Option<&Repository>) -> Result<Vec<(S
     })
 }
 
-pub fn clone(
-    address: &str,
-    directory: &Path,
-    scheduler: Option<&str>,
-    collector: Option<&str>,
-) -> Result<()> {
+pub fn clone(address: &str, directory: &Path, scheduler: Option<&str>) -> Result<()> {
     common::progress::println(format!("contacting {address} for remote refs"));
     let remote = Remote {
         name: "origin".into(),
         address: address.into(),
         scheduler: scheduler.map(str::to_owned),
-        collector: collector.map(str::to_owned),
     };
     let refs = fetch_refs(&remote, None)?;
     match std::fs::create_dir(directory) {
@@ -138,7 +132,6 @@ pub fn clone(
     let mut remotes = repository.remotes()?;
     remotes.push(Remote {
         scheduler: None,
-        collector: None,
         ..remote
     });
     repository.set_remotes(remotes)?;

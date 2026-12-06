@@ -18,3 +18,8 @@
   of all allocation paths is still incomplete. Admission errors
   are retryable and do not produce Apply coupons. Existing repositories must be
   cleared; the kernel certificate identity is unchanged.
+- `docs/fix.md`: the Fix kernel links the coupon collector from the verified
+  WebAssembly module. Scheduler combinations are
+  `[memory_limit, scheduler, mode, input]`. A scheduler submits
+  `[rule, lhs, rhs, witnesses]` to the kernel, which issues the coupon under
+  the kernel author. Cached coupons from the standalone collector are ignored.

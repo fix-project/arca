@@ -24,10 +24,6 @@ fn seed(directory: &Path, scheduler: &str) -> Repository {
         .arg(fixture(env!("ADD")))
         .arg("toolchain")
         .arg(format!("scheduler={}", fixture(scheduler).display()))
-        .arg(format!(
-            "collector={}",
-            fixture(env!("COLLECTOR")).display()
-        ))
         .arg(format!("add={}", fixture(env!("ADD")).display()))
         .arg(format!("fanout={}", fixture(env!("FANOUT")).display()))
         .arg(format!("work={}", fixture(env!("WORK")).display()))
@@ -81,11 +77,6 @@ fn configuration(path: &Path, agent: &Agent, compiler: &str, peers: &[String]) {
     )
     .unwrap();
     std::fs::write(path.join("trusted_compilers"), compiler).unwrap();
-    if let Ok(collector) =
-        std::fs::read_to_string(path.parent().unwrap().join(".fix/labels/collector"))
-    {
-        std::fs::write(path.join("trusted_taggers"), collector).unwrap();
-    }
 }
 
 fn sign_seed(directory: &Path, agent: &Agent, sign_on_import: bool) {
@@ -130,7 +121,6 @@ fn sign_seed(directory: &Path, agent: &Agent, sign_on_import: bool) {
             String::from_utf8_lossy(&signed.stderr)
         );
         assert!(command(&["read-tree", "add"]).status.success());
-        assert!(!command(&["read-tree", "collector"]).status.success());
         let signed = command(&["sign", "--all"]);
         assert!(
             signed.status.success(),
@@ -171,8 +161,6 @@ fn run_with_jobs(
             "-j",
             &jobs.to_string(),
             "schedule",
-            "--trusted-tagger",
-            "collector",
         ])
         .arg(request.to_string())
         .args(remote.into_iter().flat_map(|remote| ["--remote", remote]))
@@ -298,7 +286,6 @@ fn remote_evaluation_requires_trust_and_returns_a_coupon_for_the_original_input(
             name: "worker".into(),
             address: format!("tcp://{address}"),
             scheduler: None,
-            collector: None,
         }])
         .unwrap();
 
@@ -312,10 +299,9 @@ fn remote_evaluation_requires_trust_and_returns_a_coupon_for_the_original_input(
     let combination = source.create_tree(&[empty, add, first, second]).unwrap();
     let input: Handle = combination.into_ref().application().strict().into();
     let scheduler = source.read_label("scheduler").unwrap();
-    let collector = source.read_label("collector").unwrap();
     let mode: Handle = source.create_blob(b"eval").unwrap().into();
     let request: Handle = source
-        .create_tree(&[empty, scheduler, mode, collector, input])
+        .create_tree(&[empty, scheduler, mode, input])
         .unwrap()
         .into();
     assert!(
@@ -340,7 +326,6 @@ fn remote_evaluation_requires_trust_and_returns_a_coupon_for_the_original_input(
             name: "worker".into(),
             address: "tcp://127.0.0.1:0".into(),
             scheduler: None,
-            collector: None,
         }])
         .unwrap();
     let result = run(
@@ -363,7 +348,7 @@ fn remote_evaluation_requires_trust_and_returns_a_coupon_for_the_original_input(
     );
     assert_eq!(source.remotes().unwrap()[0].address, "tcp://127.0.0.1:0");
     let fields = source.read_tree(coupon).unwrap();
-    assert!(fields[0].same_encoding(&collector));
+    assert!(fields[0].same_encoding(&Tree::empty().into()));
     let claim = fixhandle::Ref::try_from(fields[1])
         .unwrap()
         .object_descriptor();
@@ -423,7 +408,6 @@ fn remote_evaluation_requires_trust_and_returns_a_coupon_for_the_original_input(
     let task = Task {
         operation: 2,
         input,
-        collector: *collector.as_bytes(),
     };
     protocol::send(
         &mut stream,
@@ -442,7 +426,6 @@ fn remote_evaluation_requires_trust_and_returns_a_coupon_for_the_original_input(
         Task {
             operation: 1,
             input: *prefix[1].as_bytes(),
-            collector: *collector.as_bytes(),
         },
     ] {
         protocol::send(
@@ -555,19 +538,16 @@ fn schedulers_evaluate_with_only_one_resource_eligible_node() {
                     name: "storage".into(),
                     address: format!("file://{}", worker_dir.join(".fix").display()),
                     scheduler: None,
-                    collector: None,
                 },
                 Remote {
                     name: "worker".into(),
                     address: format!("tcp://{address}"),
                     scheduler: None,
-                    collector: None,
                 },
             ])
             .unwrap();
         let empty: Handle = Blob::literal(&(256u64 << 20).to_le_bytes()).unwrap().into();
         let mode: Handle = Blob::literal(b"eval").unwrap().into();
-        let collector = source.read_label("collector").unwrap();
         let function = source.read_label("add").unwrap();
         for (case, budget, jobs) in [
             (0u64, 3u64 << 30, 1),
@@ -585,7 +565,7 @@ fn schedulers_evaluate_with_only_one_resource_eligible_node() {
             let input: Handle = call.into_ref().application().strict().into();
             let scheduler = source.read_label("scheduler").unwrap();
             let request = source
-                .create_tree(&[empty, scheduler, mode, collector, input])
+                .create_tree(&[empty, scheduler, mode, input])
                 .unwrap();
             let output = run_with_jobs(&source_dir, &source_agent, request.into(), None, jobs);
             if budget > 4u64 << 30 {
@@ -750,13 +730,11 @@ fn work_returns_through_the_coordinator_and_executes_concurrently() {
             ])
             .unwrap();
         let input: Handle = parent.into_ref().application().strict().into();
-        let collector = coordinator.read_label("collector").unwrap();
         let request: Handle = coordinator
             .create_tree(&[
                 limit,
                 coordinator.read_label("scheduler").unwrap(),
                 Blob::literal(b"eval").unwrap().into(),
-                collector,
                 input,
             ])
             .unwrap()
@@ -769,19 +747,16 @@ fn work_returns_through_the_coordinator_and_executes_concurrently() {
                     name: "small".into(),
                     address: format!("tcp://{small_address}"),
                     scheduler: None,
-                    collector: None,
                 },
                 Remote {
                     name: "large".into(),
                     address: format!("tcp://{large_address}"),
                     scheduler: None,
-                    collector: None,
                 },
                 Remote {
                     name: "large-alias".into(),
                     address: format!("tcp://{large_address}"),
                     scheduler: None,
-                    collector: None,
                 },
             ])
             .unwrap();
@@ -866,7 +841,6 @@ fn locally_placed_applications_use_remote_memory_when_admission_is_blocked() {
                 blob(256 << 20),
                 local.read_label("scheduler").unwrap(),
                 Blob::literal(b"eval").unwrap().into(),
-                local.read_label("collector").unwrap(),
                 local.create_tree(&calls).unwrap().into(),
             ])
             .unwrap()
@@ -921,7 +895,6 @@ fn an_idle_worker_opens_configured_links_when_it_joins() {
         name: "peer".into(),
         address: format!("tcp://{peer_address}"),
         scheduler: None,
-        collector: None,
     }])
     .unwrap();
     let (_idle, idle_address) = start_worker(&idle_dir, &agent, 2, 2048);

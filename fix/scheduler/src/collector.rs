@@ -7,14 +7,13 @@ pub use fixwasm::coupon::Exchange;
 use fixwasm::{DataType, Error, ThunkType, Value as AsValue, ValueType, backend::Tree, tree};
 
 /// Exchange explicitly supplied coupons for a requested conclusion.
-pub async fn exchange(
+pub fn exchange(
     rule: Exchange,
     lhs: &Value,
     rhs: &Value,
     coupons: &[Tree],
-    on_advice: &mut dyn FnMut(&kernel::Advice) -> Result<(), Error>,
 ) -> Result<Value, Error> {
-    kernel::invoke(&request(rule, lhs, rhs, coupons)?, on_advice).await
+    kernel::collect(&request(rule, lhs, rhs, coupons)?)
 }
 
 /// Build an exchange request without invoking the collector.
@@ -31,8 +30,6 @@ pub fn request(rule: Exchange, lhs: &Value, rhs: &Value, coupons: &[Tree]) -> Re
     }
     let mut canonicalize = false;
     let mut witnesses = Vec::with_capacity(coupons.len());
-    let collector = callable()?;
-    let collector_handle = collector.capture()?;
     for (index, coupon) in coupons.iter().enumerate() {
         let reference = child(coupon, 1)?;
         let claim = storage::identify(&reference)?.ok_or(Error::OutOfBounds)?;
@@ -43,11 +40,10 @@ pub fn request(rule: Exchange, lhs: &Value, rhs: &Value, coupons: &[Tree]) -> Re
                 return Err(Error::WrongType);
             }
             canonicalize = !reference.capture()?.same_handle_bytes(&claim.reference())
-                || !(author.same_handle_bytes(&collector_handle)
-                    || author.value_type()? == ValueType::Object
-                        && author.data_type()? == DataType::Tree
-                        && author.len()? == 0
-                        && !author.is_tag()?);
+                || !(author.value_type()? == ValueType::Object
+                    && author.data_type()? == DataType::Tree
+                    && author.len()? == 0
+                    && !author.is_tag()?);
             if let Some((lhs, rhs)) = &operands
                 && !canonicalize
             {
@@ -61,8 +57,6 @@ pub fn request(rule: Exchange, lhs: &Value, rhs: &Value, coupons: &[Tree]) -> Re
         canonicalize = !same_exchange_operands(rule, lhs, rhs, &witnesses)?;
     }
     let request = capture(tree![
-        512u64 << 20,
-        &collector,
         rule as u64,
         lhs,
         rhs,
@@ -155,13 +149,7 @@ fn same_exchange_operands(
         _ => true,
     })
 }
-/// Return the collector configured for the current scheduler invocation.
-pub fn callable() -> Result<Value, Error> {
-    fixwasm::backend::combination()
-        .get(3)?
-        .ok_or(Error::OutOfBounds)
-}
-/// Find available coupons authored by this collector or the kernel.
+/// Find available coupons authored by the kernel.
 pub fn claims(code: u64, input: &Value) -> Result<Vec<Value>, Error> {
     let mut results = Vec::new();
     for coupon in fields(&storage::claims(code, input)?)? {
@@ -169,13 +157,8 @@ pub fn claims(code: u64, input: &Value) -> Result<Vec<Value>, Error> {
             continue;
         }
         let author = child(&coupon, 0)?;
-        if !(author.is_comparable() && author.equals(&callable()?)?) {
-            let Ok(kernel) = as_tree(&author) else {
-                continue;
-            };
-            if kernel.is_tag()? || kernel.len()? != 0 {
-                continue;
-            }
+        if !kernel_author(&author)? {
+            continue;
         }
         let Some(claim) = storage::identify(&child(&coupon, 1)?)? else {
             continue;
@@ -195,19 +178,21 @@ fn produced(
     retain(&coupon)?;
     Ok(coupon.into_value())
 }
-/// Validate a coupon against this collector, the operation, and its input.
+fn kernel_author(author: &Value) -> Result<bool, Error> {
+    let Ok(author) = as_tree(author) else {
+        return Ok(false);
+    };
+    Ok(!author.is_tag()? && author.len()? == 0)
+}
+
+/// Validate a kernel coupon against the operation and its input.
 pub fn validate(coupon: Value, operation: u64, input: &Value) -> Result<Option<Value>, Error> {
     if !coupon.is_tag()? || as_tree(&coupon)?.len()? != 2 {
         return Ok(None);
     }
     let author = child(&coupon, 0)?;
-    if !(author.is_comparable() && author.equals(&callable()?)?) {
-        let Ok(author) = as_tree(&author) else {
-            return Ok(None);
-        };
-        if author.is_tag()? || author.len()? != 0 {
-            return Ok(None);
-        }
+    if !kernel_author(&author)? {
+        return Ok(None);
     }
     let reference = child(&coupon, 1)?;
     if reference.value_type() != ValueType::Ref {
@@ -244,8 +229,7 @@ async fn collect(
         .map(coupon)
         .collect::<Result<Vec<_>, _>>()?;
     let combination = request(rule, lhs, rhs, &premises)?;
-    let mut on_advice = |advice: &kernel::Advice| policy.on_advice(advice);
-    let coupon = self::coupon(kernel::invoke(&combination, &mut on_advice).await?)?;
+    let coupon = self::coupon(kernel::collect(&combination)?)?;
     retain(&coupon)?;
     Ok(coupon.into_value())
 }

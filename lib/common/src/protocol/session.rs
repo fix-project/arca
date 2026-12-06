@@ -11,7 +11,6 @@ pub struct Settings {
     pub workers: usize,
     pub memory: usize,
     pub scheduler: String,
-    pub collector: String,
     pub memoize: String,
     pub arguments: Vec<String>,
     pub profile: Option<String>,

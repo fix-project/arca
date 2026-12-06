@@ -89,13 +89,11 @@ pub struct Options {
     /// Fix executable used to start a session worker.
     pub executable: PathBuf,
     pub scheduler: String,
-    pub collector: String,
     pub parser: String,
     pub compiler: String,
     pub trust: Option<PathBuf>,
     pub remotes: Vec<fixremote::Remote>,
     pub remote_schedulers: Vec<(String, String)>,
-    pub remote_collectors: Vec<(String, String)>,
     pub identities: Vec<String>,
     pub unsigned: bool,
     pub jobs: usize,
@@ -109,13 +107,11 @@ impl Default for Options {
         Self {
             executable: "fix".into(),
             scheduler: "scheduler".into(),
-            collector: "collector".into(),
             parser: "fix-parser".into(),
             compiler: "compile".into(),
             trust: None,
             remotes: Vec::new(),
             remote_schedulers: Vec::new(),
-            remote_collectors: Vec::new(),
             identities: Vec::new(),
             unsigned: false,
             jobs: 1,
@@ -238,7 +234,6 @@ impl Client {
                 workers: self.options.jobs,
                 memory,
                 scheduler: self.options.scheduler.clone(),
-                collector: self.options.collector.clone(),
                 memoize: self.options.memoize.to_string(),
                 arguments,
                 profile: vmm::profiling::output_directory()
@@ -255,7 +250,6 @@ impl Client {
             self.options.jobs = session.settings.workers;
             self.options.memory_mib = session.settings.memory >> 20;
             self.options.scheduler = session.settings.scheduler.clone();
-            self.options.collector = session.settings.collector.clone();
             self.options.memoize = session.settings.memoize.parse().map_err(message)?;
             self.session = Some(session);
         }
@@ -298,13 +292,6 @@ impl Client {
                 .find(|remote| &remote.name == name)
                 .ok_or_else(|| message("unknown remote for scheduler override"))?
                 .scheduler = Some(scheduler.clone());
-        }
-        for (name, collector) in &self.options.remote_collectors {
-            remotes
-                .iter_mut()
-                .find(|remote| &remote.name == name)
-                .ok_or_else(|| message("unknown remote for collector override"))?
-                .collector = Some(collector.clone());
         }
         Ok(fixremote::Config { policy, remotes })
     }
@@ -358,14 +345,9 @@ impl Client {
         .map_err(error)
     }
 
-    pub fn information(
-        &self,
-        collector: &Value,
-    ) -> Result<fixremote::protocol::Information, Error> {
-        let collector = self.storage.save(self.handle(collector)?).map_err(error)?;
+    pub fn information(&self) -> Result<fixremote::protocol::Information, Error> {
         fixremote::information(
             self.storage.repository(),
-            collector,
             self.options.jobs.try_into().map_err(error)?,
             Some((self.options.memory_mib as u64).saturating_mul(1 << 20)),
         )
@@ -594,43 +576,35 @@ impl Client {
         self.strict(&application)
     }
 
-    fn scheduler_request(
-        &mut self,
-        mode: &str,
-        collector: &Value,
-        input: &Value,
-    ) -> Result<Value, Error> {
+    fn scheduler_request(&mut self, mode: &str, input: &Value) -> Result<Value, Error> {
         let mode = self.blob(mode.as_bytes())?;
         let scheduler = self.lookup(&self.options.scheduler.clone())?;
         let limits = self.blob(&(1u64 << 30).to_le_bytes())?;
-        self.tree(&[limits, scheduler, mode, collector.clone(), input.clone()])
+        self.tree(&[limits, scheduler, mode, input.clone()])
     }
 
     /// Load backing through the scheduler, preserving the input value.
     pub fn load(&mut self, value: &Value) -> Result<Value, Error> {
         self.ensure_session()?;
-        let collector = self.lookup(&self.options.collector.clone())?;
-        let combination = self.scheduler_request("load", &collector, value)?;
+        let combination = self.scheduler_request("load", value)?;
         self.schedule(&combination)
     }
 
     /// Performs one Think step on `value` and returns its result.
     pub fn think(&mut self, value: &Value) -> Result<Value, Error> {
         self.ensure_session()?;
-        let collector = self.lookup(&self.options.collector.clone())?;
-        let combination = self.scheduler_request("think", &collector, value)?;
+        let combination = self.scheduler_request("think", value)?;
         let coupon = self.schedule(&combination)?;
         if self.options.memoize == Memoization::Never {
             return Ok(coupon);
         }
-        self.claimed(&coupon, &collector, 4, value)
+        self.claimed(&coupon, 4, value)
     }
 
     /// Returns the result claimed by `coupon` after checking its author and request.
     pub fn claimed(
         &mut self,
         coupon: &Value,
-        collector: &Value,
         operation: u64,
         input: &Value,
     ) -> Result<Value, Error> {
@@ -644,9 +618,7 @@ impl Client {
             return Err(invalid());
         }
         let fields = self.storage.repository().read_tree(coupon).map_err(error)?;
-        let author = fields[0];
-        let kernel = Tree::try_from(author).is_ok_and(|tree| tree.is_empty() && !tree.is_tag());
-        if !kernel && !author.same_encoding(&saved(self, collector)?) {
+        if !fixtrust::is_kernel_author(fields[0]) {
             return Err(message(
                 "scheduler returned a coupon with untrusted assumptions",
             ));
@@ -673,8 +645,7 @@ impl Client {
     }
 
     fn todo(&mut self, request: &Value) -> Result<Value, Error> {
-        let empty = self.tree(&[])?;
-        let combination = self.scheduler_request("todo", &empty, request)?;
+        let combination = self.scheduler_request("todo", request)?;
         let name = self.save(&combination)?;
         self.execute(&["schedule".into(), name])
     }
@@ -929,8 +900,6 @@ impl Client {
         let name = self.save(value)?;
         let scheduler = self.lookup(&self.options.scheduler.clone())?;
         let scheduler = self.save(&scheduler)?;
-        let collector = self.lookup(&self.options.collector.clone())?;
-        let collector = self.save(&collector)?;
         if self.profile {
             common::progress::println(format!("profile evaluate input: {:?}", start.elapsed()));
         }
@@ -939,7 +908,6 @@ impl Client {
             "--memoize".into(),
             self.options.memoize.to_string(),
             scheduler,
-            collector,
             name,
         ])
     }

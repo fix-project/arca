@@ -40,7 +40,7 @@ cd fix-repo
 
 `trust add-agent` requires an active `ssh-agent` with an Ed25519 key; load one
 with `ssh-add ~/.ssh/id_ed25519` if needed. The
-`bootstrap` imports the seed's compiler, scheduler, collector, and parser into
+`bootstrap` imports the seed's compiler, scheduler, and parser into
 `$XDG_DATA_HOME/fix/bootstrap/.fix` (default `~/.local/share/fix/bootstrap/.fix`)
 and signs its Tags using the identities configured by `trust add-agent`.
 Trust and global program settings live in `$XDG_CONFIG_HOME/fix` (default

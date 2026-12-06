@@ -37,7 +37,6 @@ fn command(directory: &Path, arguments: &[&str]) -> Command {
         .env("FIX_JOBS", "1")
         .env("FIX_TRUST", directory.join(".fix/trust"))
         .env("FIX_SCHEDULER", "scheduler")
-        .env("FIX_COLLECTOR", "collector")
         .env_remove("BUILD_WORKSPACE_DIRECTORY")
         .current_dir(directory);
     command
@@ -75,7 +74,6 @@ fn bootstrap(directory: &Path, programs: &[(&str, &str)]) {
     let seed = runfiles().join(env!("FIX_BOOTSTRAP"));
     frontend(directory, &["init"], true);
     frontend(directory, &["import", seed.to_str().unwrap()], true);
-    frontend(directory, &["trust", "add-tagger", "collector"], true);
     let mut arguments: Vec<String> = ["add", "."].map(String::from).into();
     arguments.extend(programs.iter().map(|(name, path)| program(name, path)));
     seed_tool(directory, &arguments);

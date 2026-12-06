@@ -26,19 +26,14 @@ pub type Encode = fix::Encode<Shell>;
 struct Context {
     backend: Arc<Backend>,
     scheduler: handle::Tree,
-    collector: handle::Tree,
 }
 static CURRENT: SpinLock<Option<Context>> = SpinLock::new(None);
 
 impl Shell {
-    pub fn initialize(backend: Arc<Backend>, scheduler: handle::Tree, collector: handle::Tree) {
+    pub fn initialize(backend: Arc<Backend>, scheduler: handle::Tree) {
         let mut current = CURRENT.lock();
         assert!(current.is_none(), "Fix shell is already initialized");
-        *current = Some(Context {
-            backend,
-            scheduler,
-            collector,
-        });
+        *current = Some(Context { backend, scheduler });
     }
     fn with<R>(function: impl FnOnce(&Context) -> R) -> R {
         let context = CURRENT
@@ -142,7 +137,7 @@ impl FixShell for Shell {
         Self::with(|context| {
             context
                 .backend
-                .eval(*value, context.scheduler, context.collector)
+                .eval(*value, context.scheduler)
                 .map_err(Error::Backend)?
                 .map_err(Error::Execution)
         })

@@ -90,17 +90,13 @@ async fn admitted(
     }
 }
 
-/// Invoke a privileged callable with the same advisory notification handler.
-pub async fn invoke(
-    combination: &Value,
-    on_advice: &mut dyn FnMut(&Advice) -> Result<(), Error>,
-) -> Result<Value, Error> {
-    observed(
-        crate::io::Io
-            .application(tree![Blob::create(b"callable_invoke"), combination])
-            .await?,
-        on_advice,
-    )
+pub fn collect(request: &Value) -> Result<Value, Error> {
+    let (status, value) =
+        crate::abi::coordinate(b"coupon_collect", core::slice::from_ref(request))?;
+    if status != 0 {
+        return Err(Error::WrongType);
+    }
+    Ok(value)
 }
 
 fn observed(

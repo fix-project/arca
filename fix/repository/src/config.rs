@@ -8,8 +8,6 @@ pub struct Remote {
     pub address: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub collector: Option<String>,
 }
 
 impl Remote {
@@ -20,7 +18,6 @@ impl Remote {
                 || remote.name.contains([':', '/', '\0'])
                 || remote.address.is_empty()
                 || remote.scheduler.as_deref() == Some("")
-                || remote.collector.as_deref() == Some("")
                 || !names.insert(&remote.name)
             {
                 return Err(RepositoryError::InvalidLabel);

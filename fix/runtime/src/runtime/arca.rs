@@ -8,6 +8,7 @@ use crate::storage::{ImmutableBytes, Storage};
 use alloc::sync::Arc;
 use fix::Memoization;
 mod checkpoint;
+mod collector;
 mod continuation;
 mod handles;
 mod images;
@@ -342,10 +343,6 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         self.storage.memory().keep_memory(memory);
     }
 
-    pub fn trusts_tagger(&self, callable: Tree) -> Result<bool, trust::TrustError> {
-        self.storage.trust.is_tagger(&self.storage, callable)
-    }
-
     /// Runs an application or privileged callable, yielding each advice event to the caller.
     /// Applications complete with an Apply coupon; privileged calls return their raw result.
     /// Resuming never supplies scheduler data to the application.
@@ -421,6 +418,11 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
     }
 
     /// Runs outside deterministic Fix semantics and must not receive an application coupon.
+    /// Exchanges `[rule, lhs, rhs, witnesses]` for a kernel-authored coupon.
+    pub fn collect(&self, request: Tree) -> Option<Tree> {
+        collector::collect(&self.storage, request)
+    }
+
     pub fn execute_privileged(&self, combination: Tree) -> Result<Handle, ExecutionError> {
         self.storage.execute(combination, true)
     }

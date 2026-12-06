@@ -19,7 +19,6 @@ fn execute(directory: &Path, arguments: &[&str]) -> std::process::Output {
         .env("FIX_CONFIG_DIR", directory.join("config"))
         .env("XDG_DATA_HOME", directory.join("data"))
         .env("FIX_SCHEDULER", "scheduler")
-        .env("FIX_COLLECTOR", "collector")
         .env("FIX_PARSER", "fix-parser")
         .env_remove("BUILD_WORKSPACE_DIRECTORY")
         .output()
@@ -58,7 +57,6 @@ fn seed(directory: &Path) {
         ],
         true,
     );
-    run(directory, &["trust", "add-tagger", "collector"], true);
 }
 
 fn add(directory: &Path, name: &str, program: &str) {
@@ -426,7 +424,7 @@ fn schedulers_share_git_directory_import_and_normalization() {
     let uri = text(run(&directory, &["create-blob", "--string", &uri], true));
     let request = text(run(
         &directory,
-        &["create-tree", &metadata, "importer", &uri, "collector"],
+        &["create-tree", &metadata, "importer", &uri],
         true,
     ));
     assert_eq!(
@@ -480,7 +478,7 @@ fn directory_contents_agree_across_host_paths_and_file_uris() {
     let uri = text(run(&directory, &["create-blob", "--string", &uri], true));
     let request = text(run(
         &directory,
-        &["create-tree", &metadata, "importer", &uri, "collector"],
+        &["create-tree", &metadata, "importer", &uri],
         true,
     ));
     assert_eq!(

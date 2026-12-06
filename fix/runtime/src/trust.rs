@@ -63,7 +63,6 @@ pub enum TrustError {
     InvalidAuthority,
     InvalidRunnable,
     UntrustedAuthority(Handle),
-    UntrustedTagger,
     Storage(StorageError),
 }
 
@@ -82,9 +81,6 @@ impl core::fmt::Display for TrustError {
             Self::InvalidRunnable => f.write_str("expected a Runnable Tag containing an ELF Blob"),
             Self::UntrustedAuthority(author) => {
                 write!(f, "Runnable certificate has an untrusted author {author}")
-            }
-            Self::UntrustedTagger => {
-                f.write_str("requested coupon collector is not a trusted tagger on this machine")
             }
             Self::Storage(error) => write!(f, "Runnable certificate storage error: {error:?}"),
         }

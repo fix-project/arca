@@ -24,12 +24,10 @@ fn scheduler_tcp_listener_round_trip() {
     let runtime = Arc::new(test_runtime());
     let storage = runtime.storage();
     let program = test_program(storage, kernel::testing::fixture("FIX_TCP_LISTENER"));
-    let collector = test_program(storage, kernel::testing::fixture("FIX_COLLECTOR"));
     let combination = storage.add_tree(&[
         Blob::literal(&(512u64 << 20).to_le_bytes()).unwrap().into(),
         program.into(),
         Tree::empty().into(),
-        collector.into(),
     ]);
     let report = start(runtime.clone(), combination, 1, PersistenceOnly(Ok)).unwrap();
     let result = Blob::try_from(report.result.unwrap()).unwrap();
@@ -252,7 +250,6 @@ fn scheduler_resumes_requests_blocked_on_shared_dependencies() {
 fn collector_rejects_witness_lists_above_its_limit() {
     let runtime = test_runtime();
     let storage = runtime.storage();
-    let collector = test_program(storage, kernel::testing::fixture("FIX_COLLECTOR"));
     let value: Handle = storage.add_blob(b"leaf").into();
     let equivalent = storage.add_blob(&0u64.to_le_bytes());
     let claim = storage.add_tree(&[equivalent.into(), value, value]);
@@ -265,30 +262,10 @@ fn collector_rejects_witness_lists_above_its_limit() {
     let fields = storage.add_tree(&kernel::prelude::vec![value; count]);
     let witnesses = storage.add_tree(&kernel::prelude::vec![witness.into(); count]);
     let request = storage.add_tree(&[
-        Blob::literal(&(512u64 << 20).to_le_bytes()).unwrap().into(),
-        collector.into(),
         equivalent.into(),
         fields.into(),
         fields.into(),
         witnesses.into(),
     ]);
-    let result = runtime.execute_privileged(request).unwrap();
-    let result = Tree::try_from(result).unwrap();
-    assert!(!result.is_tag());
-    let fields = storage.get_tree(result).unwrap();
-    assert_eq!(fields.len(), 2);
-    assert_eq!(
-        storage
-            .get_blob(Blob::try_from(fields[0]).unwrap())
-            .unwrap()
-            .as_ref(),
-        b"Wasm.trap"
-    );
-    assert_eq!(
-        storage
-            .get_blob(Blob::try_from(fields[1]).unwrap())
-            .unwrap()
-            .as_ref(),
-        5u32.to_le_bytes()
-    );
+    assert!(runtime.collect(request).is_none());
 }

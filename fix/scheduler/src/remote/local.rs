@@ -23,7 +23,7 @@ async fn execute(
 ) -> Result<Value, Failure> {
     let combination = child(request, 1)?;
     let mode = child(&combination, 2)?;
-    let input = child(&combination, 4)?;
+    let input = child(&combination, 3)?;
     let raw = AsValue::equals(&mode, Blob::create(b"load"))?;
     let todo = AsValue::equals(&mode, Blob::create(b"todo"))?;
     let serve = AsValue::equals(&mode, Blob::create(b"serve"))?;

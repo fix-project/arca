@@ -2,7 +2,7 @@
 
 The bootstrap downloads the Fix LLVM SDK and WASIp1 rootfs with pinned SHA-256
 hashes. It builds wasm2c and the Wasm merger, then converts the Fix compiler
-wrapper, tools, scheduler, and coupon collector into native Fix ELFs. The first
+wrapper, tools, and scheduler into native Fix ELFs. The first
 native build uses Clang and the released LLD. CI selects Clang from the pinned
 native LLVM SDK; local builds discover Clang on the host. The SDK and WASIp1
 rootfs have separate release pins. A seeding tool writes these programs into a
@@ -16,8 +16,8 @@ repository.
 | `//bootstrap:compilations` | Rebuilds the compiler inside Fix; its archive carries the compile coupon |
 | `//bootstrap:stability` | Opt-in test: two successive self-hosted compiler generations produce identical certificates |
 
-Bootstrap unit counts are fixed in `native.bzl`: 512 for the tools, scheduler,
-and collector, and one for the compiler wrapper. Both the host-built wrapper
+Bootstrap unit counts are fixed in `native.bzl`: 512 for the tools and scheduler,
+and one for the compiler wrapper. Both the host-built wrapper
 and its self-hosted generations use `COMPILER_UNITS`.
 The reference release build measured 46,342 Wasm bytes, 654,313 generated C bytes,
 and 101,800 object-file bytes. The Wasm fits below the normal 128 KiB per-unit
@@ -42,8 +42,7 @@ cd fix-repo
 
 `fix bootstrap` creates a store at `$XDG_DATA_HOME/fix/bootstrap/.fix` (default
 `~/.local/share/fix/bootstrap/.fix`), imports and signs the
-seed's compiler, parser, scheduler, and collector, and trusts the compiler and
-collector. `--unsigned` is for isolated staging builds; it leaves newly
+seed's compiler, parser, and scheduler, and trusts the compiler. `--unsigned` is for isolated staging builds; it leaves newly
 generated Tags and coupons unsigned. Bootstrap records these seed
 program handles in XDG user configuration. Later label changes do not change
 the selections. The seed's scheduler is Hint.
@@ -67,7 +66,7 @@ them. `--sign` signs the imported Tags with the selected user identities;
 setting. Build actions use explicit unsigned staging mode.
 
 The seed has no coupons. It labels `trusted-compiler`, `compile` (the closure
-`("" fixpoint compile-resources)`), `scheduler`, `collector`, and `fix-parser`.
+`("" fixpoint compile-resources)`), `scheduler` and `fix-parser`.
 Additional tools can be compiled or imported later.
 The enabled code-generation targets remain X86 and WebAssembly.
 

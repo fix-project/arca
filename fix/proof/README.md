@@ -24,18 +24,14 @@ runs; it does not assert that every non-Value can take a step. Invalid applicati
 and selections may fail. Certification completeness says that every terminating
 evaluation can be justified through collector exchanges.
 
-`//fix/proof/collector:collector` builds `collector/collector.wat`. Its request is
-`[metadata, collector, rule, lhs, rhs, witnesses]`, with an explicit eight-byte
-little-endian rule code. The exchange codes and conclusion kinds are defined in
+`//fix/proof/collector:wasm` builds `collector/collector.wat`. The Fix kernel
+links its native translation. A scheduler submits `[rule, lhs, rhs, witnesses]`.
+The kernel supplies metadata and the kernel author to the Wasm entry point.
+The exchange codes and conclusion kinds are defined in
 [`fix/coupon/lib.rs`](../coupon/lib.rs).
-It exposes equivalence, Eval, Think, Force, Apply, and Select claims.
-Eval on a Tree also constructs the evaluated Tag when its input is a Tag and its
-proposed result is an untagged fields Tree. It accepts only kernel-authored or
-current-collector-authored evidence and returns the normal Eval coupon.
-The reconstructed Tag preserves its evaluated author exactly. Every exchange
-accepts only kernel-authored or current-collector-authored premises. Reconstruction needs
-an explicit trusted-tagger grant in scheduler mode.
-Witnesses are ordered; the collector does not search for a derivation.
+The collector accepts kernel-authored premises. Eval on a Tag can construct an
+evaluated Tag from an untagged result fields Tree and preserves the evaluated
+author. Witnesses are ordered.
 
 The abstract exchange checker is sound, including conditional authority
 propagation. The public API has 15 operations, selected by name and operand types.
@@ -138,14 +134,13 @@ execution of the collector binary.
 
 ## Exchange interface
 
-Requests are `[metadata, collector, rule, lhs, rhs, witnesses]`. Rule and statement
+The Wasm entry point receives `[metadata, author, rule, lhs, rhs, witnesses]`. Rule and statement
 codes are unsigned 64-bit little-endian Blobs. Each witness is
 `[Tag([author, Ref(assertion)]), assertion]`, where the supplied assertion Object
 is `[statement, lhs, rhs]`. The collector authenticates its Ref and checks the
 premises in the order below. It never loads Refs or performs evaluation.
 
-The result is `Tag([collector, Ref([statement, lhs, rhs])])`. Every premise must
-be authored by that collector or by the kernel. Statement codes are
+The result in Fix is `Tag([kernel, Ref([statement, lhs, rhs])])`. Statement codes are
 Equivalent `0`, Eval `1`, Apply `2`, Force `3`, Think `4`, Select `6`.
 Storage-issued canonicalization facts use ordinary equivalence certificates.
 
@@ -175,9 +170,8 @@ its Object. A lifting exchange requires that Object as an explicit endpoint.
 Congruence supports Trees, Blob/Tree Refs, application/selection/identification
 Thunks, and strict/shallow Encodes. Ref congruence requires Value Objects;
 noncomparable Values are allowed. The left operand's constructor selects the
-primitive inference before any witness is inspected. `get_thunk_type` is a
-privileged Shell operation; ordinary procedures trap. No exchange searches its
-witnesses to choose an inference. Tree rules require matching lengths and Tag
+primitive inference before any witness is inspected. The kernel collector's
+host bindings provide exact handle inspection. Tree rules require matching lengths and Tag
 markers, except that Eval may reconstruct a Tag from untagged result fields.
 Apply and Select premises are issued by the kernel and storage, respectively.
 
@@ -206,7 +200,9 @@ kernel-checks every proof module. Separate Bazel targets let unchanged modules
 reuse their cached checks; they do not define separate public proof obligations.
 
 Bazel generates `collector/wasm:binary_source` from the same Wasm artifact used
-by `//fix/proof/collector:collector`. Changes to the collector automatically
+to link the kernel collector. The proofs cover Wasm execution under the host
+operation contracts. The native translation and Rust/C host bindings are part of
+the trusted implementation. Changes to the collector automatically
 regenerate the embedded binary and rebuild the affected proofs.
 
 For interactive editing, install host Rocq 9.1.1, Stdlib 9.0.0, and the proof

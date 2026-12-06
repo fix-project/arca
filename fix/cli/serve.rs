@@ -10,7 +10,7 @@ fn prepare(client: &mut Client) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let first = protocol::receive(&mut stream, protocol::MAX_MESSAGE_SIZE)
         .map_err(|error| error.to_string())?
         .ok_or("connection closed before its first request")?;
-    let staging = matches!(&first, protocol::Message::ProposeTransfer { task: Some(task), .. } if task.is_stage_programs());
+    let staging = matches!(&first, protocol::Message::ProposeTransfer { task: Some(task), .. } if task.is_stage_scheduler());
     if !staging {
         let bytes = protocol::encode(first)?;
         let mut framed = (bytes.len() as u64).to_be_bytes().to_vec();
@@ -28,43 +28,20 @@ fn prepare(client: &mut Client) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
             Some(first),
         ))
         .map_err(|error| error.to_string())?
-        .ok_or("connection closed during program staging")?;
-    let task = incoming.task.ok_or("missing program staging task")?;
+        .ok_or("connection closed during scheduler staging")?;
+    let task = incoming.task.ok_or("missing scheduler staging task")?;
     if incoming.result.is_some() {
-        return Err("unexpected program staging result".into());
+        return Err("unexpected scheduler staging result".into());
     }
     let roots = fixremote::import(
         client.storage.repository(),
         &incoming.transfer.encode()?,
         &config,
     )?;
-    let [collector, scheduler] = roots.as_slice() else {
-        return Err("expected a scheduler and collector".into());
+    let [scheduler] = roots.as_slice() else {
+        return Err("expected a scheduler".into());
     };
-    if !collector.is_empty() {
-        let mut trust = fixtrust::Trust::parse(&config.policy.trusted_compilers.join("\n"))
-            .map_err(|error| error.to_string())?;
-        for name in &config.policy.trusted_taggers {
-            trust
-                .trust_tagger_name(name)
-                .map_err(|error| error.to_string())?;
-        }
-        if !trust
-            .is_tagger(
-                &*client.storage,
-                fixhandle::Tree::try_from(*collector).map_err(|error| format!("{error:?}"))?,
-            )
-            .map_err(|error| error.to_string())?
-        {
-            return Err(
-                "requested coupon collector is not a trusted tagger on this machine".into(),
-            );
-        }
-        client.options.collector = hex::encode(collector.as_bytes());
-    }
-    if !scheduler.is_empty() {
-        client.options.scheduler = hex::encode(scheduler.as_bytes());
-    }
+    client.options.scheduler = hex::encode(scheduler.as_bytes());
     client.ensure_session()?;
     protocol::send(&mut stream, protocol::Message::ObjectReceived(task.input))
         .map_err(|error| error.to_string())?;
@@ -86,7 +63,6 @@ pub(crate) fn run(
             SocketAddr::V6(_) => None,
         })
         .ok_or("no IPv4 listen address")?;
-    let collector = client.lookup(&client.options().collector.clone())?;
     let memory = client.blob(&((client.options().memory_mib as u64) << 20).to_le_bytes())?;
     let ip = client.blob(&address.ip().octets())?;
     let port = client.blob(&u64::from(address.port()).to_le_bytes())?;
@@ -95,7 +71,7 @@ pub(crate) fn run(
     let scheduler = client.lookup(&client.options().scheduler.clone())?;
     let mode = client.blob(b"serve")?;
     let limits = client.blob(&(1u64 << 30).to_le_bytes())?;
-    let combination = client.tree(&[limits, scheduler, mode, collector, input])?;
+    let combination = client.tree(&[limits, scheduler, mode, input])?;
     if stdio {
         client.schedule_stream_prefetched(&combination, prefix)?;
     } else {

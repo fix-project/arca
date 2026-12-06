@@ -16,7 +16,6 @@ fn command(fix: &Path, args: &[&str]) -> std::process::Output {
         .env("FIX_CONFIG_DIR", env::current_dir().unwrap().join("config"))
         .env("XDG_DATA_HOME", env::current_dir().unwrap().join("data"))
         .env("FIX_SCHEDULER", "scheduler")
-        .env("FIX_COLLECTOR", "collector")
         .env("FIX_PARSER", "fix-parser")
         .output()
         .unwrap()
@@ -44,7 +43,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &["import", locate(name)?.to_str().ok_or("non-UTF-8 path")?],
         );
     }
-    call(&fix, &["trust", "add-tagger", "collector"]);
     let mut seed = Command::new(locate(&env::var("FIX_TEST_SEED")?)?);
     seed.args(["add", "."]);
     let mut labels = Vec::new();

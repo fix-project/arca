@@ -627,7 +627,6 @@ impl<'a> OnePass<'a> {
         if let Poll::Ready(result) = result {
             result?;
         }
-        let collector = storage::canonical_value(&collector::callable()?)?.raw_handle_bytes()?;
         for (request, job) in &mut jobs {
             if job.in_flight {
                 continue;
@@ -643,8 +642,8 @@ impl<'a> OnePass<'a> {
             for (index, worker) in workers.iter().enumerate().skip(1) {
                 if worker
                     .results
-                    .binary_search_by_key(&(request.code(), input, collector), |task| {
-                        (task.operation, task.input, task.collector)
+                    .binary_search_by_key(&(request.code(), input), |task| {
+                        (task.operation, task.input)
                     })
                     .is_ok()
                 {

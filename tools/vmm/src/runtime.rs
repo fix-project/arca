@@ -596,7 +596,6 @@ impl Runtime {
             "fix".into(),
             "--daemon".into(),
             settings.scheduler,
-            settings.collector,
             settings.memoize,
         ];
         arguments.extend(settings.arguments);
