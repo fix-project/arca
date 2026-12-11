@@ -21,6 +21,11 @@ fn apply(combination: &Handle<Object<Tree>>) -> Result<impl Value, Error> {
         async {
             let blob = capture(Blob::create([7; 64]))?;
             let target = storage::reference(&blob)?;
+            let coupon = storage::canonicalize(&target)?;
+            let other = capture(Blob::create([8; 64]))?;
+            let wrong_coupon = storage::canonicalize(&storage::reference(&other)?)?;
+            assert!(!storage::evict_with_coupon(&target, &coupon)?);
+            drop(storage::put(&blob)?);
             let nested = ValueTree::new(&[blob]).into_value();
             let limit = capture(512u64 << 20)?;
             let input = ValueTree::new(&[limit, program, nested]).into_value();
@@ -39,12 +44,16 @@ fn apply(combination: &Handle<Object<Tree>>) -> Result<impl Value, Error> {
             drop(blob);
             drop(output);
 
-            assert!(!storage::evict(&target)?);
+            assert!(!storage::evict_with_coupon(&target, &coupon)?);
             drop(retained);
-            assert!(storage::evict(&target)?);
+            assert!(!storage::evict(&target)?);
+            assert!(!storage::evict_with_coupon(&target, &wrong_coupon)?);
+            assert!(storage::evict_with_coupon(&target, &coupon)?);
+            let reloaded = storage::identify(&target)?.ok_or(Error::OutOfBounds)?;
+            assert!(Value::equals(&reloaded, Blob::create([7; 64]))?);
             Ok::<_, Error>(())
         },
         &Io,
     )??;
-    Ok(Blob::create(b"evicted"))
+    Ok(Blob::create(b"reloaded"))
 }

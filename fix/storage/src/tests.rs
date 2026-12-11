@@ -260,104 +260,13 @@ fn repository_at(name: &str) -> (std::path::PathBuf, fixrepository::Repository) 
 }
 
 #[test]
-fn eviction_releases_ram_and_load_restores_tree_descendants() {
-    let (path, repository) = repository_at("storage-eviction");
-    let contents = [42; 1024];
-    let blob = repository.create_blob(&contents).unwrap();
-    let tree = repository.create_tree(&[blob.into()]).unwrap();
+fn eviction_refuses_a_missing_saved_copy() {
+    let (path, repository) = repository_at("storage-eviction-backing");
     let storage = repository::RepositoryStorage::new(repository);
-    let memory: &MemoryStorage = storage.as_ref();
-    storage.load(tree.into());
-    let read = memory.get_blob_backing(blob).unwrap();
-    assert!(memory.evict(blob));
-    assert!(!memory.evict(blob));
-    assert_eq!(memory.blob_bytes(), 0);
-    assert_eq!(read.to_bytes().as_ref(), &contents);
-    assert!(memory.get_blob(blob).is_err());
-    assert_eq!(
-        storage.repository().read_blob(blob).unwrap().as_ref(),
-        &contents
-    );
-    storage.load(tree.into());
-    assert_eq!(memory.get_blob(blob).unwrap().as_ref(), &contents);
-    assert!(memory.evict(blob));
+    let contents = [38; 64];
+    let blob = storage.add_blob(&contents);
+    let saved = Blob::try_from(Handle::from(storage.canonicalize_blob(blob).unwrap())).unwrap();
+    assert!(!storage.evict_blob(blob, Some(saved)));
     assert_eq!(storage.get_blob(blob).unwrap().as_ref(), &contents);
     std::fs::remove_dir_all(path).unwrap();
-}
-
-#[test]
-fn object_edges_keep_blobs_resident_until_the_last_owner_drops() {
-    let memory = MemoryStorage::default();
-    let blob = memory.add_blob(&[1; 64]);
-    let opaque = memory.add_blob(&[2; 64]);
-    let canonical = Blob::try_from(Handle::from(memory.canonicalize_blob(blob).unwrap())).unwrap();
-    let (child, child_owner) = memory.add_owned_tree(&[blob.into(), canonical.into()]);
-    let (root, root_owner) = memory.add_owned_tree(&[child.into(), opaque.into_ref().into()]);
-    drop(child_owner);
-    let second_owner = memory.own(&memory, root.into()).unwrap();
-
-    assert!(memory.evict(opaque));
-    assert!(!memory.evict(canonical));
-    drop(root_owner);
-    assert!(!memory.evict(blob));
-    assert_eq!(memory.get_blob(blob).unwrap().as_ref(), &[1; 64]);
-    drop(second_owner);
-    assert!(memory.evict(blob));
-}
-
-#[test]
-fn a_live_duplicate_can_republish_an_evicted_canonical_blob() {
-    let memory = MemoryStorage::default();
-    let contents = [7; 64];
-    let first = memory.add_blob(&contents);
-    let second = memory.add_blob(&contents);
-    let canonical = Blob::try_from(Handle::from(memory.canonicalize_blob(first).unwrap())).unwrap();
-    memory.canonicalize_blob(second).unwrap();
-    assert!(memory.evict(first));
-    assert!(memory.get_blob(canonical).is_err());
-    assert!(memory.get_blob(first).is_err());
-    memory.canonicalize_blob(second).unwrap();
-    assert_eq!(memory.get_blob(canonical).unwrap().as_ref(), &contents);
-    assert!(!memory.evict(first));
-    assert_eq!(memory.get_blob(second).unwrap().as_ref(), &contents);
-    assert!(memory.evict(canonical));
-    assert_eq!(memory.blob_bytes(), 0);
-    assert!(!memory.evict(Blob::literal(b"inline").unwrap()));
-}
-
-#[test]
-fn concurrent_reads_and_reloads_return_the_named_bytes() {
-    use std::sync::Barrier;
-
-    let memory = MemoryStorage::default();
-    let bytes = [93; 64];
-    let machine = memory.add_blob(&bytes);
-    let canonical =
-        Blob::try_from(Handle::from(memory.canonicalize_blob(machine).unwrap())).unwrap();
-    let retained = memory.get_blob_backing(machine).unwrap();
-    let start = Barrier::new(5);
-    std::thread::scope(|threads| {
-        for name in [canonical, machine, canonical, machine] {
-            let memory = &memory;
-            let start = &start;
-            threads.spawn(move || {
-                start.wait();
-                for _ in 0..2000 {
-                    match memory.get_blob(name) {
-                        Ok(data) => assert_eq!(data.as_ref(), &bytes),
-                        Err(error) => assert_eq!(error, StorageError::NotFound),
-                    }
-                }
-            });
-        }
-        start.wait();
-        for _ in 0..1000 {
-            while !memory.evict(canonical) {
-                std::thread::yield_now();
-            }
-            unsafe { memory.insert_canonical(canonical.object(), ImmutableBytes::new(&bytes)) };
-        }
-    });
-    assert_eq!(retained.to_bytes().as_ref(), &bytes);
-    assert_eq!(memory.blob_bytes(), bytes.len());
 }

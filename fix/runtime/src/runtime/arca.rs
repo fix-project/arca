@@ -105,15 +105,6 @@ pub enum Execution<T = Handle> {
 
 pub(crate) type OwnedExecution = Execution<OwnedValue>;
 
-impl From<OwnedExecution> for Execution {
-    fn from(execution: OwnedExecution) -> Self {
-        match execution {
-            OwnedExecution::Complete(value) => Self::Complete(value.handle()),
-            OwnedExecution::Advice { event, suspended } => Self::Advice { event, suspended },
-        }
-    }
-}
-
 pub struct Suspended {
     invocation: Invocation,
     application: Option<Tree>,
@@ -151,15 +142,6 @@ impl DescriptorOwners {
             None => self.live.remove(&address),
         };
         self.displaced.extend(previous);
-    }
-}
-
-impl OwnedExecution {
-    fn completed(self) -> Handle {
-        match self {
-            Self::Complete(value) => value.handle(),
-            Self::Advice { .. } => unreachable!(),
-        }
     }
 }
 
@@ -398,8 +380,40 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         self
     }
 
-    pub(crate) fn evict(&self, blob: Blob) -> bool {
-        self.storage.memory().evict(blob)
+    pub(crate) fn evict(&self, blob: Blob, witness: Option<Handle>) -> bool {
+        let saved = match witness {
+            Some(witness) => match self.saved_blob_witness(blob, witness) {
+                Some(saved) => Some(saved),
+                None => return false,
+            },
+            None => None,
+        };
+        self.storage.evict_blob(blob, saved)
+    }
+
+    fn saved_blob_witness(&self, blob: Blob, witness: Handle) -> Option<Blob> {
+        let witness = Tree::try_from(witness).ok()?;
+        if !witness.is_tag() || witness.len() != 2 {
+            return None;
+        }
+        let fields = self.storage.get_tree(witness).ok()?;
+        if !trust::is_kernel_author(fields[0]) {
+            return None;
+        }
+        let claim = TreeRef::try_from(fields[1]).ok()?;
+        let fields = self.storage.get_tree(claim.object_descriptor()).ok()?;
+        let [kind, input, result] = fields.as_ref() else {
+            return None;
+        };
+        let canonicalize = Blob::literal(&0u64.to_le_bytes()).unwrap();
+        if !kind.same_encoding(canonicalize.as_handle())
+            || !input.same_encoding(blob.into_ref().as_handle())
+        {
+            return None;
+        }
+        let object = Ref::try_from(*result).ok()?.object_descriptor();
+        let result = Blob::try_from(Handle::from(object)).ok()?;
+        result.as_handle().is_canonical().then_some(result)
     }
 
     pub(crate) fn keep_memory(&self, memory: kernel::memory::FreeMemory) {
@@ -419,17 +433,49 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         privileged: bool,
     ) -> Result<Execution, ExecutionError> {
         self.observe(combination, privileged, !privileged)
-            .map(Into::into)
+            .map(|execution| self.storage.publish_execution(execution))
     }
 
     /// Run an ordinary application with advice delivery and no Apply coupon.
     pub fn run_observed(&self, combination: Tree) -> Result<Execution, ExecutionError> {
-        self.observe(combination, false, false).map(Into::into)
+        self.observe(combination, false, false)
+            .map(|execution| self.storage.publish_execution(execution))
     }
 
     pub(crate) fn observe(
         &self,
         combination: Tree,
+        privileged: bool,
+        certify: bool,
+    ) -> Result<OwnedExecution, ExecutionError> {
+        let owner = self
+            .storage
+            .memory()
+            .own(&self.storage, combination.into())?;
+        self.observe_with_owner(combination, owner, privileged, certify)
+    }
+
+    pub(crate) fn with_owned_observation<T>(
+        &self,
+        application: OwnedValue,
+        privileged: bool,
+        certify: bool,
+        complete: impl FnOnce(Result<OwnedExecution, ExecutionError>) -> T,
+    ) -> T {
+        let execution = Tree::try_from(application.handle())
+            .map_err(|_| ExecutionError::InvalidApplication)
+            .and_then(|combination| {
+                self.observe_with_owner(combination, None, privileged, certify)
+            });
+        let result = complete(execution);
+        drop(application);
+        result
+    }
+
+    fn observe_with_owner(
+        &self,
+        combination: Tree,
+        owner: Option<ObjectOwner>,
         privileged: bool,
         certify: bool,
     ) -> Result<OwnedExecution, ExecutionError> {
@@ -441,6 +487,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         }
         let execution = self.storage.invoke(
             combination,
+            owner,
             privileged,
             &mut |_| EffectAction::Unhandled,
             &mut None,
@@ -451,7 +498,8 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
 
     /// Resumes an invocation belonging to this runtime with its fixed acknowledgement.
     pub fn resume_observed(&self, suspended: Suspended) -> Result<Execution, ExecutionError> {
-        self.resume_owned(suspended).map(Into::into)
+        self.resume_owned(suspended)
+            .map(|execution| self.storage.publish_execution(execution))
     }
 
     pub(crate) fn resume_owned(
@@ -469,6 +517,11 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
 
     pub(crate) fn own(&self, value: Handle) -> Result<OwnedValue, crate::storage::StorageError> {
         self.storage.own(value)
+    }
+
+    pub(crate) fn publish(&self, value: Handle) -> Result<Handle, crate::storage::StorageError> {
+        self.own(value)
+            .map(|value| self.storage.publish_value(value))
     }
 
     pub(crate) fn owned_tree(&self, values: &[Handle]) -> OwnedValue {
@@ -551,6 +604,27 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         })
     }
 
+    fn publish_value(&self, value: OwnedValue) -> Handle {
+        if let Some(owner) = value.owner {
+            self.memory().publish_owner(value.value, owner);
+        }
+        value.value
+    }
+
+    fn publish_execution(&self, execution: OwnedExecution) -> Execution {
+        match execution {
+            OwnedExecution::Complete(value) => Execution::Complete(self.publish_value(value)),
+            OwnedExecution::Advice { event, suspended } => Execution::Advice { event, suspended },
+        }
+    }
+
+    fn publish_result(&self, execution: OwnedExecution) -> Handle {
+        match self.publish_execution(execution) {
+            Execution::Complete(value) => value,
+            Execution::Advice { .. } => unreachable!(),
+        }
+    }
+
     fn memory_failure(&self, limit: usize) -> OwnedExecution {
         let fields = [
             self.add_blob(b"Fix.memory").into(),
@@ -591,8 +665,9 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         privileged: bool,
         handler: &mut dyn FnMut(Handle) -> EffectAction,
     ) -> Result<Handle, ExecutionError> {
-        self.invoke(combination, privileged, handler, &mut None, false)
-            .map(OwnedExecution::completed)
+        let owner = self.memory().own(self, combination.into())?;
+        self.invoke(combination, owner, privileged, handler, &mut None, false)
+            .map(|execution| self.publish_result(execution))
     }
 
     fn execute_with_coordination(
@@ -601,19 +676,27 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         handler: &mut dyn FnMut(Handle) -> EffectAction,
         coordinator: &mut dyn FnMut(&[u8], &[Handle]) -> CoordinationAction,
     ) -> Result<Handle, ExecutionError> {
-        self.invoke(combination, true, handler, &mut Some(coordinator), false)
-            .map(OwnedExecution::completed)
+        let owner = self.memory().own(self, combination.into())?;
+        self.invoke(
+            combination,
+            owner,
+            true,
+            handler,
+            &mut Some(coordinator),
+            false,
+        )
+        .map(|execution| self.publish_result(execution))
     }
 
     fn invoke(
         &self,
         combination: Tree,
+        owner: Option<ObjectOwner>,
         privileged: bool,
         handler: &mut dyn FnMut(Handle) -> EffectAction,
         coordinator: &mut Option<&mut Coordinator<'_>>,
         observing: bool,
     ) -> Result<OwnedExecution, ExecutionError> {
-        let owner = self.memory().own(self, combination.into())?;
         let contents = self.get_tree(combination)?;
         let limit = crate::runtime::memory_limit(self, &contents)?;
         let admission = Arc::new(if privileged {
@@ -1063,8 +1146,15 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                             .unwrap()
                             .into();
                         let combination = self.add_tree(&[metadata, value, continuation.into()]);
-                        let mut execution =
-                            self.invoke(combination, privileged, handler, coordinator, observing)?;
+                        let owner = self.memory().own(self, combination.into())?;
+                        let mut execution = self.invoke(
+                            combination,
+                            owner,
+                            privileged,
+                            handler,
+                            coordinator,
+                            observing,
+                        )?;
                         if let OwnedExecution::Advice { suspended, .. } = &mut execution {
                             suspended.invocation.profiles.extend(profiles);
                         }

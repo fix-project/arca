@@ -1088,20 +1088,20 @@ fn start_with_session<
                 }
                 let busy = shared.busy.fetch_add(1, Ordering::Relaxed) + 1;
                 shared.peak_busy.fetch_max(busy, Ordering::Relaxed);
+                let input = argument.handle();
                 let result = handle_task(
                     &runtime,
                     &shared,
                     worker,
                     operation,
-                    &[argument.handle()],
+                    &[input],
                     false,
-                    Some(id),
+                    Some((id, argument)),
                 )
                 .map(|(status, value)| {
                     let status = runtime.storage().add_blob(&status.to_le_bytes());
                     runtime.owned_tree(&[status.into(), value.handle()])
                 });
-                drop(argument);
                 shared.busy.fetch_sub(1, Ordering::Relaxed);
 
                 let mut pending = shared.pending_effects.lock();
@@ -1431,7 +1431,7 @@ fn handle_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
     name: &[u8],
     args: &[Handle],
     coordination_only: bool,
-    request: Option<usize>,
+    request: Option<(usize, OwnedValue)>,
 ) -> Result<(u64, OwnedValue), &'static str> {
     let start = shared.profile.as_ref().map(|_| kernel::tsc::read());
     let storage = runtime.storage();
@@ -1484,20 +1484,34 @@ fn handle_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
         return Err("unsupported scheduler coordination operation");
     }
     let task: Result<(u64, OwnedValue), TaskError> = (|| match (name, args) {
-        (b"callable_run", [value]) => {
-            let execution = runtime.observe(value_combination(*value)?, false, false);
-            observed_reply(runtime, shared, worker, true, *value, execution, request)
+        (operation @ (b"callable_run" | b"callable_apply" | b"callable_invoke"), [value]) => {
+            let privileged = operation == b"callable_invoke";
+            let certify = operation == b"callable_apply";
+            let combination = if privileged {
+                combination(*value)?
+            } else {
+                value_combination(*value)?
+            };
+            let report = |execution, request| {
+                observed_reply(
+                    runtime,
+                    shared,
+                    worker,
+                    !privileged,
+                    *value,
+                    execution,
+                    request,
+                )
                 .map_err(Into::into)
-        }
-        (b"callable_apply", [value]) => {
-            let execution = runtime.observe(value_combination(*value)?, false, true);
-            observed_reply(runtime, shared, worker, true, *value, execution, request)
-                .map_err(Into::into)
-        }
-        (b"callable_invoke", [value]) => {
-            let execution = runtime.observe(combination(*value)?, true, false);
-            observed_reply(runtime, shared, worker, false, *value, execution, request)
-                .map_err(Into::into)
+            };
+            match request {
+                Some((id, owner)) => {
+                    runtime.with_owned_observation(owner, privileged, certify, |execution| {
+                        report(execution, Some(id))
+                    })
+                }
+                None => report(runtime.observe(combination, privileged, certify), None),
+            }
         }
         _ => execute_task(runtime, shared, worker, name, args).map(|value| (0, value)),
     })();
@@ -2607,9 +2621,9 @@ fn execute_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
             }
             Ok(*value)
         }
-        (b"storage_evict", [value]) => {
+        (b"storage_evict", [value, witness @ ..]) if witness.len() <= 1 => {
             let blob = crate::arca::eviction_target(*value).ok_or(Error::Invalid)?;
-            let removed = runtime.evict(blob);
+            let removed = runtime.evict(blob, witness.first().copied());
             Ok(number(usize::from(removed)))
         }
         (b"storage_put", [value]) => {
@@ -2626,7 +2640,8 @@ fn execute_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
             Ok(storage.add_tree(&coupons).into())
         }
         (b"worker_finish", [value]) => {
-            shared.finish(Ok(Ok(*value)));
+            let value = runtime.publish(*value).map_err(|_| Error::Invalid)?;
+            shared.finish(Ok(Ok(value)));
             Ok(number(0))
         }
         (b"worker_yield", []) => {

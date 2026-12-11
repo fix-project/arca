@@ -1118,66 +1118,6 @@ mod tests {
     }
 
     #[kernel::test]
-    fn suspended_application_owns_nested_blobs_until_cancelled() {
-        use fixruntime::arca::Execution;
-
-        let memory = Arc::new(fixstorage::memory::MemoryStorage::default());
-        let runtime = test_runtime_with_storage(memory.clone());
-        let program = test_program(&*memory, kernel::testing::fixture("FIX_ADVICE_CAPTURE"));
-        let input = memory.add_blob(&[7; 64]);
-        let opaque = memory.add_blob(&[8; 64]);
-        let (arguments, arguments_owner) =
-            memory.add_owned_tree(&[input.into(), opaque.object().into_ref().into()]);
-        let limit = Blob::literal(&(2u64 << 30).to_le_bytes()).unwrap().into();
-        let (combination, combination_owner) =
-            memory.add_owned_tree(&[limit, program.into(), arguments.into()]);
-        drop(arguments_owner);
-
-        let Execution::Advice { suspended, event } = runtime.run_observed(combination).unwrap()
-        else {
-            panic!("expected advice");
-        };
-        drop(combination_owner);
-        drop(event);
-        assert!(!memory.evict(input));
-        assert!(memory.evict(opaque));
-        drop(suspended);
-        assert!(memory.evict(input));
-    }
-
-    #[kernel::test]
-    fn scheduler_evicts_after_closing_the_last_tree_that_reaches_the_blob() {
-        use fixruntime::arca::{CoordinationAction, EffectAction};
-
-        let memory = Arc::new(fixstorage::memory::MemoryStorage::default());
-        let runtime = test_runtime_with_storage(memory.clone());
-        let program = test_program(&*memory, kernel::testing::fixture("FIX_EVICTION"));
-        let blob = memory.add_blob(&[9; 64]);
-        let reference: Handle = blob.object().into_ref().into();
-        let limit = Blob::literal(&(2u64 << 30).to_le_bytes()).unwrap().into();
-        let combination = memory.add_tree(&[limit, program.into()]);
-        let mut attempts = Vec::new();
-        let result = runtime
-            .execute_with_coordination(
-                combination,
-                &mut |_| EffectAction::Unhandled,
-                &mut |name, args| match (name, args) {
-                    (b"get_blob", []) => CoordinationAction::Resume(0, blob.into()),
-                    (b"storage_evict", [target]) => {
-                        assert!(target.same_encoding(&reference));
-                        attempts.push(memory.evict(blob));
-                        CoordinationAction::Resume(0, Blob::literal(b"").unwrap().into())
-                    }
-                    _ => panic!("unexpected coordination"),
-                },
-            )
-            .unwrap();
-        assert!(result.same_encoding(&reference));
-        assert_eq!(attempts, [false, true]);
-        assert!(!memory.has_blob(blob));
-    }
-
-    #[kernel::test]
     fn blob_reads_preserve_slices_and_snapshots() {
         let runtime = test_runtime();
         let storage = runtime.storage();

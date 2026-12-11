@@ -140,9 +140,7 @@ struct Inner {
     id: u64,
     next_blob: AtomicU64,
     next_tree: AtomicU64,
-    blobs: Table<Weak<ImmutableBytes>>,
-    // Only the cache's strong references are mutable. Readers upgrade the table's Weak.
-    resident_blobs: ShardedMap<usize, Arc<ImmutableBytes>>,
+    blobs: Table<BlobEntry>,
     trees: Table<TreeEntry>,
     canonicals: ShardedMap<CanonicalHandle, usize>,
     locals: ShardedMap<[u8; HANDLE_SIZE], CanonicalHandle>,
@@ -150,8 +148,19 @@ struct Inner {
     tree_hasher: hashbrown::DefaultHashBuilder,
     tree_index: ShardedMap<u64, Vec<Tree>>,
     names: KMutex<crate::friendly::Names>,
+    published: ShardedMap<[u8; HANDLE_SIZE], ObjectOwner>,
     #[cfg(not(target_os = "linux"))]
     memory: Arc<crate::data::RetainedMemory>,
+}
+
+struct BlobEntry {
+    canonical: bool,
+    state: SlotLock<BlobState>,
+}
+
+struct BlobState {
+    backing: Option<Arc<ImmutableBytes>>,
+    saved: Option<Blob>,
 }
 
 #[derive(Clone, Debug)]
@@ -272,7 +281,6 @@ impl Default for MemoryStorage {
                 next_blob: AtomicU64::new(0),
                 next_tree: AtomicU64::new(0),
                 blobs: Table::default(),
-                resident_blobs: ShardedMap::default(),
                 trees: Table::default(),
                 canonicals: ShardedMap::default(),
                 locals: ShardedMap::default(),
@@ -280,6 +288,7 @@ impl Default for MemoryStorage {
                 tree_hasher: hashbrown::DefaultHashBuilder::default(),
                 tree_index: ShardedMap::default(),
                 names: KMutex::new(crate::friendly::Names::default()),
+                published: ShardedMap::default(),
                 #[cfg(not(target_os = "linux"))]
                 memory: Arc::default(),
             }),
@@ -391,11 +400,9 @@ impl MemoryStorage {
         }
         let canonical = unsafe { CanonicalHandle::new(object.into()) };
         match object.view() {
-            ObjectView::Blob(_) => self.name_blob(canonical, || {
-                let index = self.next(&self.inner.next_blob);
-                self.insert_blob(index, bytes);
-                Some(index)
-            }),
+            ObjectView::Blob(blob) => {
+                self.admit_canonical_blob(*blob, bytes);
+            }
             ObjectView::Tree(_) => {
                 let (comparable, value) = tree_properties(&bytes);
                 let entry = TreeEntry::new(TreeBacking::Ready(bytes), comparable, value);
@@ -411,56 +418,135 @@ impl MemoryStorage {
         self.register_names([*object.as_handle().as_bytes()]);
     }
 
-    fn name_blob(&self, canonical: CanonicalHandle, index: impl FnOnce() -> Option<usize>) {
-        self.inner.canonicals.with(&canonical, |names| {
-            if !names
-                .get(&canonical)
-                .is_some_and(|&current| self.blob_present(current))
-                && let Some(index) = index()
-            {
-                names.insert(canonical, index);
-            }
-        });
-    }
-
-    fn insert_blob(&self, index: usize, data: ImmutableBytes) {
+    pub(crate) fn admit_canonical_blob(
+        &self,
+        blob: Blob,
+        data: ImmutableBytes,
+    ) -> Arc<ImmutableBytes> {
         let backing = Arc::new(self.retain_backing(data));
-        let weak = Arc::downgrade(&backing);
+        let canonical = CanonicalHandle::try_from(blob).expect("canonical Blob");
+        let index = self.inner.canonicals.with(&canonical, |names| {
+            *names.entry(canonical).or_insert_with(|| {
+                let index = self.next(&self.inner.next_blob);
+                self.insert_blob(index, true, backing.clone());
+                index
+            })
+        });
         self.inner
-            .resident_blobs
-            .with(&index, |blobs| blobs.insert(index, backing));
-        self.inner.blobs.insert(index, weak);
+            .blobs
+            .get(index, |entry| {
+                entry.state.lock().backing.get_or_insert(backing).clone()
+            })
+            .expect("indexed Blob")
     }
 
-    /// Releases the store’s copy of a blob when no Object owner still needs it.
-    pub fn evict(&self, blob: Blob) -> bool {
+    fn insert_blob(&self, index: usize, canonical: bool, data: Arc<ImmutableBytes>) {
+        self.inner.blobs.insert(
+            index,
+            BlobEntry {
+                canonical,
+                state: SlotLock::new(BlobState {
+                    backing: Some(data),
+                    saved: None,
+                }),
+            },
+        );
+    }
+
+    pub(crate) fn evict_saved_blob(
+        &self,
+        blob: Blob,
+        saved: Blob,
+        verify_saved: impl FnOnce() -> bool,
+    ) -> bool {
         let Ok(index) = self.index(blob.as_handle()) else {
             return false;
         };
-        let removed = self.inner.resident_blobs.with(&index, |blobs| {
-            let backing = blobs.remove(&index)?;
-            match Arc::try_unwrap(backing) {
-                Ok(data) => Some(data),
-                Err(backing) => {
-                    blobs.insert(index, backing);
-                    None
-                }
+        let admitted = match blob.as_handle().name() {
+            Name::Canonical(_) => {
+                blob.as_handle().same_encoding(saved.as_handle())
+                    && self
+                        .inner
+                        .blobs
+                        .get(index, |entry| entry.canonical)
+                        .unwrap_or(false)
             }
-        });
+            Name::Machine { .. } => self
+                .alias(blob.as_handle())
+                .is_some_and(|name| Handle::from(name).same_encoding(saved.as_handle())),
+            _ => false,
+        };
+        if !admitted {
+            return false;
+        }
+        let Ok(backing) = self.blob_backing(index) else {
+            return false;
+        };
+        if Arc::strong_count(&backing) != 2 || !verify_saved() {
+            return false;
+        }
+        let removed = self
+            .inner
+            .blobs
+            .get(index, |entry| {
+                let mut state = entry.state.lock();
+                if Arc::strong_count(&backing) != 2 {
+                    return None;
+                }
+                state.saved = Some(saved);
+                state.backing.take()
+            })
+            .flatten();
         removed.is_some()
+    }
+
+    pub(crate) fn saved_blob(&self, blob: Blob) -> Option<Blob> {
+        let index = self.index(blob.as_handle()).ok()?;
+        let saved = self
+            .inner
+            .blobs
+            .get(index, |entry| entry.state.lock().saved)??;
+        if matches!(blob.as_handle().name(), Name::Machine { .. })
+            && !self
+                .alias(blob.as_handle())
+                .is_some_and(|name| Handle::from(name).same_encoding(saved.as_handle()))
+        {
+            return None;
+        }
+        Some(saved)
+    }
+
+    pub(crate) fn restore_saved_blob(
+        &self,
+        blob: Blob,
+        saved: Blob,
+        data: ImmutableBytes,
+    ) -> Option<Arc<ImmutableBytes>> {
+        let index = self.index(blob.as_handle()).ok()?;
+        let backing = Arc::new(self.retain_backing(data));
+        self.inner
+            .blobs
+            .get(index, |entry| {
+                let mut state = entry.state.lock();
+                state
+                    .saved
+                    .filter(|name| name.as_handle().same_encoding(saved.as_handle()))?;
+                Some(state.backing.get_or_insert(backing).clone())
+            })
+            .flatten()
     }
 
     fn blob_present(&self, index: usize) -> bool {
         self.inner
             .blobs
-            .get(index, |weak| weak.strong_count() != 0)
+            .get(index, |entry| entry.state.lock().backing.is_some())
             .unwrap_or(false)
     }
 
     fn blob_backing(&self, index: usize) -> Result<Arc<ImmutableBytes>, StorageError> {
         self.inner
             .blobs
-            .get(index, Weak::upgrade)
+            .get(index, |entry| entry.state.lock().backing.clone())
             .flatten()
             .ok_or(StorageError::NotFound)
     }
@@ -502,8 +588,13 @@ impl MemoryStorage {
     pub fn blob_bytes(&self) -> usize {
         let mut total = 0;
         let end = self.inner.next_blob.load(Ordering::Acquire) as usize;
-        self.inner.blobs.for_each(end, |weak| {
-            total += weak.upgrade().map_or(0, |bytes| bytes.len());
+        self.inner.blobs.for_each(end, |entry| {
+            total += entry
+                .state
+                .lock()
+                .backing
+                .as_ref()
+                .map_or(0, |bytes| bytes.len());
         });
         total
     }
@@ -656,6 +747,14 @@ impl MemoryStorage {
         Ok(Some(ObjectOwner { backing }))
     }
 
+    /// Keep an Object published through an API that returns an unowned Handle.
+    pub fn publish_owner(&self, handle: Handle, owner: ObjectOwner) {
+        let name = *handle.as_bytes();
+        self.inner.published.with(&name, |published| {
+            published.entry(name).or_insert(owner);
+        });
+    }
+
     /// Acquire a root, loading any missing backing before making the Object accessible.
     pub fn own(
         &self,
@@ -671,8 +770,10 @@ impl MemoryStorage {
         if let Ok(tree) = Tree::try_from(root) {
             return self.load_tree_owner(source, tree).map(Some);
         }
-        source.get_blob_backing(Blob::try_from(root).expect("Blob Object"))?;
-        self.resident_owner(root)
+        let bytes = source.pin_blob(Blob::try_from(root).expect("Blob Object"))?;
+        Ok(Some(ObjectOwner {
+            backing: OwnedBacking::Blob { _bytes: bytes },
+        }))
     }
 
     fn load_tree_owner(
@@ -1018,6 +1119,10 @@ impl Storage for MemoryStorage {
         }
         if matches!(view.name(), Name::Machine { .. }) {
             let object = unsafe { Handle::parse(*bytes) }.map_err(|_| StorageError::NotFound)?;
+            if let Ok(blob) = Blob::try_from(object) {
+                self.pin_blob(blob)?;
+                return Ok(object);
+            }
             return self
                 .contains(object)
                 .then_some(object)
@@ -1028,6 +1133,7 @@ impl Storage for MemoryStorage {
             .with(bytes, |canonicals| {
                 canonicals
                     .get_key_value(bytes)
+                    .filter(|(_, index)| view.is_tree_data() || self.blob_present(**index))
                     .map(|(name, _)| (*name).into())
             })
             .ok_or(StorageError::NotFound)
@@ -1060,7 +1166,7 @@ impl Storage for MemoryStorage {
             )
         }
         .expect("blob exceeds handle length");
-        self.insert_blob(index, data);
+        self.insert_blob(index, false, Arc::new(self.retain_backing(data)));
         handle
     }
 
@@ -1084,13 +1190,17 @@ impl Storage for MemoryStorage {
     }
 
     fn get_blob_backing(&self, name: Blob) -> Result<ImmutableBytes, StorageError> {
+        self.pin_blob(name).map(|data| data.as_ref().clone())
+    }
+
+    fn pin_blob(&self, name: Blob) -> Result<Arc<ImmutableBytes>, StorageError> {
         if let Some(bytes) = name.literal_bytes() {
-            return Ok(ImmutableBytes::new(bytes));
+            return Ok(Arc::new(ImmutableBytes::new(bytes)));
         }
         let index = self.index(name.as_handle())?;
         let data = self.blob_backing(index)?;
         validate_blob(name, &data)?;
-        Ok(data.as_ref().clone())
+        Ok(data)
     }
 
     fn get_tree_backing(&self, name: Tree) -> Result<ImmutableBytes, StorageError> {
@@ -1125,8 +1235,8 @@ impl Storage for MemoryStorage {
                 CanonicalHandle::try_from(canonical).expect("canonical blob")
             }
         };
-        self.name_blob(canonical_handle, || {
-            self.blob_present(index).then_some(index)
+        self.inner.canonicals.with(&canonical_handle, |names| {
+            names.entry(canonical_handle).or_insert(index);
         });
         if cached.is_none() {
             self.cache_alias(blob.into(), canonical_handle);

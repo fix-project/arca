@@ -28,11 +28,20 @@ pub fn recommend(value: &Value) -> Result<Value, Error> {
 pub fn put(value: &Value) -> Result<Value, Error> {
     effect(b"storage_put", core::slice::from_ref(value))
 }
-/// Evicts the blob named by a Blob Object or Ref. Returns false if it is inline,
-/// absent from RAM, or in use.
+/// Requests eviction of a Blob Object or Ref. The store may refuse if the
+/// backing is in use or if it cannot independently recover the same name.
 pub fn evict(value: &Value) -> Result<bool, Error> {
+    request_eviction(core::slice::from_ref(value))
+}
+
+/// Requests eviction using a canonicalization coupon for the target Ref.
+pub fn evict_with_coupon(target: &Value, coupon: &Value) -> Result<bool, Error> {
+    request_eviction(&[target.clone(), coupon.clone()])
+}
+
+fn request_eviction(arguments: &[Value]) -> Result<bool, Error> {
     clear_identified();
-    let (status, removed) = coordinate(b"storage_evict", core::slice::from_ref(value))?;
+    let (status, removed) = coordinate(b"storage_evict", arguments)?;
     match status {
         0 => Ok(removed.read_u64()? != 0),
         _ => Err(Error::WrongType),

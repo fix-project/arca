@@ -435,6 +435,12 @@ impl<S: Storage> Storage for Store<S> {
     fn get_tree(&self, tree: Tree) -> Result<Box<[Handle]>, StorageError> {
         self.inner.get_tree(tree)
     }
+    fn pin_blob(&self, blob: Blob) -> Result<Arc<ImmutableBytes>, StorageError> {
+        self.inner.pin_blob(blob)
+    }
+    fn evict_blob(&self, blob: Blob, saved: Option<Blob>) -> bool {
+        self.inner.evict_blob(blob, saved)
+    }
     fn get_tree_backing(&self, tree: Tree) -> Result<ImmutableBytes, StorageError> {
         self.inner.get_tree_backing(tree)
     }
