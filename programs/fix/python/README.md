@@ -263,8 +263,10 @@ memory=$(fix create-blob --u64 1073741824)
 script=$(fix create-blob scheduler.py)
 scheduler=$(fix create-tree "$memory" python "$script")
 fix label set python-policy "$scheduler"
-fix --scheduler python-policy --memoize never eval '"hello"'
+fix --scheduler python-policy eval '"hello"'
 ```
 
-Python policies return Fix values and use `--memoize never`. The Rust
-evaluator requires a trusted tagger when the scheduler reconstructs a Tag.
+Python policies return coupons from evaluation steps and backing data from
+`load`. Delegating to a base method produces the appropriate result.
+`retain_coupon(coupon, complete)` chooses which coupons to persist. The
+default persists final coupons.

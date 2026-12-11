@@ -1,4 +1,4 @@
-load("//build:defs.bzl", "fix_procedure", "wat_module")
+load("//build:defs.bzl", "wat_module")
 load("//build:rocq.bzl", "rocq_module")
 
 package(default_visibility = ["//fix/proof:__subpackages__"])
@@ -7,20 +7,9 @@ exports_files(["collector.wat"])
 
 wat_module(
     name = "wasm",
-    visibility = ["//fix/proof/collector/wasm:__pkg__"],
+    visibility = ["//fix/proof/collector/wasm:__pkg__", "//fix/runtime:__pkg__"],
     src = "collector.wat",
     out = "coupon-collector.wasm",
-    tags = ["manual"],
-)
-
-alias(name = "module", actual = ":wasm", visibility = ["//bootstrap:__pkg__", "//fix/cli:__pkg__"])
-
-fix_procedure(
-    name = "collector",
-    wasm = ":wasm",
-    runnable = True,
-    visibility = ["//visibility:public"],
-    artifact_visibility = ["//visibility:public"],
     tags = ["manual"],
 )
 

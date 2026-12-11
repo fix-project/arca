@@ -12,7 +12,7 @@ use crate::{
 };
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use bytes::Buf;
-use fix::{FailureKind, Memoization};
+use fix::FailureKind;
 
 pub type Result<T> = core::result::Result<T, String>;
 
@@ -27,9 +27,9 @@ pub struct Backend {
 }
 
 impl Backend {
-    pub fn new(storage: Arc<RepositoryStorage>, trust: Trust, memoize: Memoization) -> Self {
+    pub fn new(storage: Arc<RepositoryStorage>, trust: Trust) -> Self {
         Self {
-            runtime: Arc::new(FixOnArca::memoized(storage.clone(), memoize).with_trust(trust)),
+            runtime: Arc::new(FixOnArca::with_saved_claims(storage.clone()).with_trust(trust)),
             storage,
             profile: false,
             workers: kernel::ncores(),
@@ -229,23 +229,19 @@ impl Backend {
         )
     }
 
-    pub fn eval(&self, value: Handle, scheduler: Tree, collector: Tree) -> Result<Outcome> {
+    pub fn eval(&self, value: Handle, scheduler: Tree) -> Result<Outcome> {
         let storage = &*self.storage;
         let mode = storage.add_blob(b"eval");
         let combination = storage.add_tree(&[
             Blob::literal(&(1u64 << 30).to_le_bytes()).unwrap().into(),
             scheduler.into(),
             mode.into(),
-            collector.into(),
             value,
         ]);
         let result = match self.schedule(combination, Vec::new())? {
             Ok(result) => result,
             failure => return Ok(failure),
         };
-        if self.runtime.memoize == Memoization::Never {
-            return Ok(Ok(result));
-        }
         let invalid = |reason: &str| self.scheduler_result_error(scheduler, result, reason);
         let coupon =
             Tree::try_from(result).map_err(|_| invalid("did not return an evaluation coupon"))?;
@@ -259,19 +255,8 @@ impl Backend {
                 fields.len()
             )));
         }
-        let author: Handle = storage.canonicalize(fields[0]).map_err(debug)?.into();
-        let collector: Handle = storage
-            .canonicalize(collector.into())
-            .map_err(debug)?
-            .into();
-        let kernel: Handle = storage
-            .canonicalize(storage.add_tree(&[]).into())
-            .map_err(debug)?
-            .into();
-        if author.as_bytes() != collector.as_bytes() && author.as_bytes() != kernel.as_bytes() {
-            return Err(invalid(&format!(
-                "returned a coupon authored by {author}; expected collector {collector} or kernel {kernel}"
-            )));
+        if !crate::runtime::arca::trust::is_kernel_author(fields[0]) {
+            return Err(invalid("returned a coupon with an untrusted author"));
         }
         let reference = TreeRef::try_from(fields[1]).map_err(debug)?;
         let claim = storage

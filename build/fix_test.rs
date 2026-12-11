@@ -16,7 +16,6 @@ fn command(fix: &Path, args: &[&str]) -> std::process::Output {
         .env("FIX_CONFIG_DIR", env::current_dir().unwrap().join("config"))
         .env("XDG_DATA_HOME", env::current_dir().unwrap().join("data"))
         .env("FIX_SCHEDULER", "scheduler")
-        .env("FIX_COLLECTOR", "collector")
         .env("FIX_PARSER", "fix-parser")
         .output()
         .unwrap()
@@ -44,7 +43,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &["import", locate(name)?.to_str().ok_or("non-UTF-8 path")?],
         );
     }
-    call(&fix, &["trust", "add-tagger", "collector"]);
     let mut seed = Command::new(locate(&env::var("FIX_TEST_SEED")?)?);
     seed.args(["add", "."]);
     let mut labels = Vec::new();
@@ -65,16 +63,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     assert!(seed.status()?.success(), "test seeding failed");
-    let mut arguments = vec!["run".to_owned(), env::var("FIX_TEST_SCRIPT")?];
+    let mut arguments = Vec::new();
     for label in labels {
         arguments.extend(["-b".into(), format!("{label}=@label(\"{label}\")")]);
     }
+    let script = env::var("FIX_TEST_SCRIPT")?
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    arguments.extend(["eval".into(), format!("@script(\"{script}\")")]);
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let handle = call(&fix, &arguments);
-    let value = command(&fix, &["read-blob", &handle]);
+    let value = command(&fix, &["plumbing", "read-blob", &handle]);
     assert!(
         value.status.success(),
-        "fix read-blob {handle} failed: {}",
+        "fix plumbing read-blob {handle} failed: {}",
         String::from_utf8_lossy(&value.stderr)
     );
     assert_eq!(hex::encode(value.stdout), env::var("FIX_TEST_EXPECTED")?);

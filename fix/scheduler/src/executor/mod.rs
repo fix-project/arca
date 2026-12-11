@@ -54,9 +54,9 @@ pub fn run(
     graph: &Graph,
     io: &crate::io::Io,
 ) -> Result<Value, Error> {
-    assert_eq!(combination.len()?, 5);
+    assert_eq!(combination.len()?, 4);
     let mode = combination.get(2);
-    let input = capture(combination.get(4))?;
+    let input = capture(combination.get(3))?;
     if mode.equals(fixwasm::Blob::create(b"serve"))? {
         return crate::remote::server::run(&input, policy, Some(graph), io);
     }
@@ -76,7 +76,9 @@ pub fn run(
         let progress = work(graph, policy, &mut tasks)?
             | crate::remote::server::work(policy, Some(graph), &mut requests)?;
         if let core::task::Poll::Ready(value) = result.poll() {
-            return value;
+            let value = value?;
+            policy.complete(&value)?;
+            return Ok(value);
         }
         if !progress && !result.is_ready() {
             notification.wait()?;
@@ -90,9 +92,9 @@ pub fn run_inline(
     policy: &(impl Scheduler + ?Sized),
     io: &crate::io::Io,
 ) -> Result<Value, Error> {
-    assert_eq!(combination.len()?, 5);
+    assert_eq!(combination.len()?, 4);
     let mode = combination.get(2);
-    let input = capture(combination.get(4))?;
+    let input = capture(combination.get(3))?;
     if mode.equals(fixwasm::Blob::create(b"serve"))? {
         return crate::remote::server::run(&input, policy, None, io);
     }
@@ -103,7 +105,9 @@ pub fn run_inline(
         return serving(load(policy, &input), policy, io)?;
     }
     let node = operation(&capture(mode)?, &input)?;
-    serving(node.dispatch(policy), policy, io)?
+    let result = serving(node.dispatch(policy), policy, io)??;
+    policy.complete(&result)?;
+    Ok(result)
 }
 
 fn serving<F: core::future::Future>(

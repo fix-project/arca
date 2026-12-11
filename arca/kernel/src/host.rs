@@ -285,14 +285,12 @@ pub mod net {
             host: &str,
             repository: &str,
             scheduler: Option<&str>,
-            collector: Option<&str>,
         ) -> Result<Stream, ErrorKind> {
             Self::from_response(crate::pipe::HOST.get().unwrap().request(
                 &control::Request::SshConnect {
                     host: host.into(),
                     repository: repository.into(),
                     scheduler: scheduler.map(str::to_owned),
-                    collector: collector.map(str::to_owned),
                 },
             ))
         }

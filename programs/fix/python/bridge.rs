@@ -165,9 +165,10 @@ pub(crate) mod native {
         policy: PyObjectRef,
         invoke: PyObjectRef,
         advice: PyObjectRef,
+        retain: PyObjectRef,
         vm: &VirtualMachine,
     ) -> PyResult<PyRef<HandleValue>> {
-        crate::scheduler::run(policy, invoke, advice, vm)
+        crate::scheduler::run(policy, invoke, advice, retain, vm)
     }
 
     impl HandleValue {

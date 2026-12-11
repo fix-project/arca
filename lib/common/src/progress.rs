@@ -42,7 +42,7 @@ struct MachineDisplay {
     peak_queue: u64,
     peak_memory: u64,
     completed: u64,
-    privileged_completed: u64,
+    coupons_collected: u64,
     cpu_ns: Option<u64>,
     bytes_sent: u64,
     bytes_received: u64,
@@ -55,7 +55,7 @@ impl MachineDisplay {
         self.peak_queue = self.peak_queue.max(other.peak_queue);
         self.peak_memory = self.peak_memory.max(other.peak_memory);
         self.completed = self.completed.max(other.completed);
-        self.privileged_completed = self.privileged_completed.max(other.privileged_completed);
+        self.coupons_collected = self.coupons_collected.max(other.coupons_collected);
         self.cpu_ns = self.cpu_ns.max(other.cpu_ns);
         self.bytes_sent = self.bytes_sent.max(other.bytes_sent);
         self.bytes_received = self.bytes_received.max(other.bytes_received);
@@ -459,7 +459,7 @@ fn report_evaluation(machines: &BTreeMap<String, MachineDisplay>) {
                 "—".into()
             },
             if measured {
-                machine.privileged_completed.to_string()
+                machine.coupons_collected.to_string()
             } else {
                 "—".into()
             },
@@ -627,9 +627,9 @@ fn update_machine(machines: &mut BTreeMap<String, MachineDisplay>, mut stats: Ma
         .or(baseline);
     let delta = |now: u64, old: u64| now.checked_sub(old).unwrap_or(now);
     machine.completed += delta(runtime.completed, previous.map_or(0, |old| old.completed));
-    machine.privileged_completed += delta(
-        runtime.privileged_completed,
-        previous.map_or(0, |old| old.privileged_completed),
+    machine.coupons_collected += delta(
+        runtime.coupons_collected,
+        previous.map_or(0, |old| old.coupons_collected),
     );
     machine.bytes_sent += delta(runtime.bytes_sent, previous.map_or(0, |old| old.bytes_sent));
     machine.bytes_received += delta(

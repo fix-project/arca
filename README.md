@@ -40,7 +40,7 @@ cd fix-repo
 
 `trust add-agent` requires an active `ssh-agent` with an Ed25519 key; load one
 with `ssh-add ~/.ssh/id_ed25519` if needed. The
-`bootstrap` imports the seed's compiler, scheduler, collector, and parser into
+`bootstrap` imports the seed's compiler, scheduler, and parser into
 `$XDG_DATA_HOME/fix/bootstrap/.fix` (default `~/.local/share/fix/bootstrap/.fix`)
 and signs its Tags using the identities configured by `trust add-agent`.
 Trust and global program settings live in `$XDG_CONFIG_HOME/fix` (default
@@ -51,12 +51,10 @@ to list them or `fix pull bootstrap compile compile` to create a local label.
 configuration, so moving a label does not change the defaults. Hint is the
 seed's default scheduler. Use
 `fix config scheduler serial` to select a local label in the current repository.
-Command-line options such as `--scheduler` take precedence. Bootstrap backing
+Invocation overrides such as `--config scheduler=serial` take precedence. Bootstrap backing
 data is available to every repository when a configured program is persisted.
 A home repository is optional; create one with `fix init` in your home directory
 and add it as an ordinary `file://` remote where needed.
-Use `--unsigned` only for isolated staging builds. Their Tags and coupons need
-signatures before normal use.
 
 ## Clone and evaluate remotely
 

@@ -19,7 +19,7 @@ Leaf suites own their case definitions, guest implementation, and fixtures:
 | `//arca/benchmarks:continuations` | Arca effects, continuation cloning, snapshot writes |
 | `//fix/benchmarks:invocation` | Fix invocation, certified invocation, invocation chains |
 | `//fix/benchmarks:continuations` | Fix capture/resume, effects, canonicalization, replay |
-| `//fix/benchmarks:scheduler` | Evaluation of eight independent applications |
+| `//fix/benchmarks:scheduler` | Independent applications, a binary addition tree, and a two-premise coupon exchange |
 | `//fix/benchmarks:sdk` | Rust SDK reads, Tree construction, descriptor cloning/closing, continuation-based evaluation |
 
 `//arca:benchmarks` and `//fix:benchmarks` run their respective leaf suites;
@@ -46,6 +46,17 @@ one KVM guest per leaf suite. The guest executes the requested iteration count
 and returns its elapsed time through pipes. Fixtures are loaded from Bazel runfiles before the
 guest accepts benchmark requests. VM startup, transport, and fixture setup are
 outside the operation timer. Sampling and statistical analysis belong to Criterion.
+
+The scheduler suite evaluates the sum of the 64-bit integers 1 through 4,096
+using Hint with one and eight workers. The graph has 12 addition layers and
+4,095 applications. The timer includes scheduler startup, application execution,
+and coupon collection. Each iteration starts with fresh storage and builds its
+input before timing. A separate case times a warmed Eval exchange on a pair with
+two kernel-authored premises.
+
+```sh
+bazel run --config=release //fix/benchmarks:scheduler -- 'eval_pair|sum_4096'
+```
 
 Cases cover Arca creation/destruction, ELF loading, invocation, effects,
 continuation cloning, and writes while retaining a snapshot. Effect fixtures

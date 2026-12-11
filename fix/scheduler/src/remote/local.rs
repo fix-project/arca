@@ -22,35 +22,34 @@ async fn execute(
 ) -> Result<Value, Failure> {
     let combination = child(request, 1)?;
     let mode = child(&combination, 2)?;
-    let input = child(&combination, 4)?;
+    let input = child(&combination, 3)?;
     let raw = AsValue::equals(&mode, Blob::create(b"load"))?;
     let todo = AsValue::equals(&mode, Blob::create(b"todo"))?;
     let serve = AsValue::equals(&mode, Blob::create(b"serve"))?;
-    let result = if serve {
+    if serve {
         let stdio = child(request, 2)?;
         let stdio = if stdio.len()? == 0 {
             None
         } else {
             Some(stdio.read_u64()?)
         };
-        crate::remote::server::serve(&input, policy, graph, io, stdio).await?
-    } else if todo {
-        executor::todo(&input)?
-    } else if raw {
-        executor::load(policy, &input).await?
-    } else {
-        let node = executor::operation(&mode, &input)?;
-        if let Some(graph) = graph {
-            graph.defer_detailed(&node).await?
-        } else {
-            node.dispatch(policy).await?
-        }
-    };
-    if !raw && !todo && !serve {
-        Ok(policy.session_result(result)?)
-    } else {
-        Ok(result)
+        return Ok(crate::remote::server::serve(&input, policy, graph, io, stdio).await?);
     }
+    if todo {
+        return Ok(executor::todo(&input)?);
+    }
+    if raw {
+        return Ok(executor::load(policy, &input).await?);
+    }
+
+    let node = executor::operation(&mode, &input)?;
+    let result = if let Some(graph) = graph {
+        graph.defer_detailed(&node).await?
+    } else {
+        node.dispatch(policy).await?
+    };
+    policy.complete(&result)?;
+    Ok(result)
 }
 
 pub(crate) async fn serve(

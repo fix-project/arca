@@ -34,8 +34,6 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub collector: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parser: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compiler: Option<String>,
@@ -47,6 +45,12 @@ pub struct Config {
     pub jobs: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summarize: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abbreviate: Option<String>,
 }
 
 pub fn read_config(path: &Path) -> Result<Config, Error> {

@@ -7,7 +7,6 @@ use crate::{
 use alloc::sync::Arc;
 use alloc::{format, string::String, vec::Vec};
 use common::protocol::control::{ErrorKind, StandardStream};
-use fixstorage::Storage;
 use kernel::{host::fs::File, kthread::KMutex};
 
 #[derive(Debug)]
@@ -167,18 +166,6 @@ fn execute(
     };
     let mut arguments = arguments[1..].to_vec();
     let repository = Repository::discover(".")?.with_policy(remotes.policy.clone());
-    let mut memoize = fix::Memoization::Auto;
-    if let Some(index) = arguments.iter().position(|arg| arg == "--memoize") {
-        memoize = arguments
-            .get(index + 1)
-            .ok_or(CliError::Usage("missing memoization mode"))?
-            .parse()
-            .map_err(CliError::Usage)?;
-        arguments.drain(index..index + 2);
-    }
-    if let Some(session) = &session {
-        memoize = session.memoize;
-    }
     let storage = {
         let mut retained = retained.lock();
         if retained.is_none() {
@@ -205,14 +192,15 @@ fn execute(
     if command == "call" {
         if workers == 0 {
             return Err(CliError::Backend(
-                "local application execution is disabled (-j0); use a distributed scheduler".into(),
+                "local application execution is disabled (jobs=0); use a distributed scheduler"
+                    .into(),
             ));
         }
         let [combination] = arguments.as_slice() else {
             return Err(CliError::Usage("expected a callable combination"));
         };
         let combination = Tree::try_from(crate::api::resolve(repository, combination)?)?;
-        let backend = crate::api::Backend::new(storage, trust, memoize)
+        let backend = crate::api::Backend::new(storage, trust)
             .with_workers(workers)
             .with_profile(profile)
             .with_remotes(remotes)
@@ -254,23 +242,7 @@ fn execute(
                 .add_tagger(&*storage, tagger)
                 .map_err(CliError::Trust)?;
         }
-        let fields = storage.get_tree(combination).map_err(|error| {
-            CliError::Backend(alloc::format!(
-                "could not read scheduler combination: {error:?}"
-            ))
-        })?;
-        if let Some(collector) = fields.get(3)
-            && let Ok(collector) = Tree::try_from(*collector)
-            && !collector.is_empty()
-            && !trust
-                .is_tagger(&*storage, collector)
-                .map_err(CliError::Trust)?
-        {
-            return Err(CliError::Trust(
-                crate::runtime::arca::trust::TrustError::UntrustedTagger,
-            ));
-        }
-        let backend = crate::api::Backend::new(storage, trust, memoize)
+        let backend = crate::api::Backend::new(storage, trust)
             .with_workers(workers)
             .with_profile(profile)
             .with_remotes(remotes)
@@ -281,42 +253,27 @@ fn execute(
         return report(&backend, result);
     }
     if command == "evaluate" {
-        let [scheduler, collector, value] = arguments.as_slice() else {
-            return Err(CliError::Usage("expected scheduler, collector, and input"));
+        let [scheduler, value] = arguments.as_slice() else {
+            return Err(CliError::Usage("expected scheduler and input"));
         };
         let scheduler = Tree::try_from(crate::api::resolve(repository, scheduler)?)?;
-        let collector = Tree::try_from(crate::api::resolve(repository, collector)?)?;
         let value = crate::api::resolve(repository, value)?;
-        if !trust
-            .is_tagger(&*storage, collector)
-            .map_err(CliError::Trust)?
-        {
-            return Err(CliError::Trust(
-                crate::runtime::arca::trust::TrustError::UntrustedTagger,
-            ));
-        }
-        let backend = crate::api::Backend::new(storage, trust, memoize)
+        let backend = crate::api::Backend::new(storage, trust)
             .with_workers(workers)
             .with_profile(profile)
             .with_remotes(remotes)
             .with_session(session, stdio);
-        let result = backend
-            .eval(value, scheduler, collector)
-            .map_err(CliError::Backend)?;
+        let result = backend.eval(value, scheduler).map_err(CliError::Backend)?;
         return report(&backend, result);
     }
     Err(CliError::Usage("expected call, schedule, or evaluate"))
 }
 
 pub fn daemon(arguments: &[String]) -> Result<(), CliError> {
-    let [scheduler, collector, memoize, prefix @ ..] = arguments else {
-        return Err(CliError::Usage("expected session scheduler and collector"));
+    let [scheduler, prefix @ ..] = arguments else {
+        return Err(CliError::Usage("expected a session scheduler"));
     };
-    let scheduler = crate::session::Scheduler::new(
-        scheduler.clone(),
-        collector.clone(),
-        memoize.parse().map_err(CliError::Usage)?,
-    );
+    let scheduler = crate::session::Scheduler::new(scheduler.clone());
     let storage = Arc::new(KMutex::new(None));
     loop {
         let Some(command) = kernel::host::session::next()? else {

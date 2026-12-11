@@ -80,11 +80,6 @@ fn apply(combination: &Handle<Object<fixwasm::Tree>>) -> Result<fixscheduler::sh
     };
     let io = fixscheduler::io::Io;
     let result = executor::run(combination, &policy, &graph, &io)?;
-    let result = if !fixscheduler::kernel::worker::returns_coupon()? {
-        fixscheduler::collector::result(&result)?
-    } else {
-        result
-    };
     fixscheduler::kernel::worker::finish(&result)?;
     Ok(result)
 }
