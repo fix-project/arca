@@ -1,4 +1,4 @@
-use crate::paging::Impossible;
+use crate::paging::{HardwarePage, Impossible};
 use crate::prelude::*;
 
 use crate::types::page::Page;
@@ -21,6 +21,15 @@ pub enum Table {
 pub type Entry = arca::Entry<Runtime>;
 
 impl Table {
+    pub(crate) fn share_subtables(&mut self) {
+        match self {
+            Self::Table2MB(_) => {}
+            Self::Table1GB(CowPage::Unique(table)) => table.share_subtables(),
+            Self::Table512GB(CowPage::Unique(table)) => table.share_subtables(),
+            Self::Table1GB(CowPage::Shared(_)) | Self::Table512GB(CowPage::Shared(_)) => {}
+        }
+    }
+
     pub fn inspect(
         &self,
         base: usize,
@@ -32,6 +41,14 @@ impl Table {
             Self::Table2MB(table) => table.visit(base, include, page, node),
             Self::Table1GB(table) => table.visit(base, include, page, node),
             Self::Table512GB(table) => table.visit(base, include, page, node),
+        }
+    }
+
+    pub(crate) fn visit_allocations(&self, visit: &mut dyn FnMut(usize, usize) -> bool) {
+        match self {
+            Self::Table2MB(table) => table.visit_allocations(visit),
+            Self::Table1GB(table) => table.visit_allocations(visit),
+            Self::Table512GB(table) => table.visit_allocations(visit),
         }
     }
 
@@ -140,6 +157,7 @@ fn children<P: HardwarePage, T: HardwarePageTable>(
     node(entries);
 }
 trait Mappings {
+    fn visit_allocations(&self, visit: &mut dyn FnMut(usize, usize) -> bool);
     fn visit(
         &self,
         base: usize,
@@ -149,6 +167,8 @@ trait Mappings {
     );
 }
 impl Mappings for AugmentedPageTable<Impossible> {
+    fn visit_allocations(&self, _: &mut dyn FnMut(usize, usize) -> bool) {}
+
     fn visit(
         &self,
         _: usize,
@@ -161,6 +181,20 @@ impl Mappings for AugmentedPageTable<Impossible> {
 macro_rules! mappings {
     ($table:ty) => {
         impl Mappings for AugmentedPageTable<$table> {
+            fn visit_allocations(&self, visit: &mut dyn FnMut(usize, usize) -> bool) {
+                if !visit(self as *const Self as usize, core::mem::size_of_val(self)) {
+                    return;
+                }
+                for index in self.offset()..self.offset() + self.len() {
+                    let entry = self.entry(index).unwrap();
+                    if let Some(child) = entry.table() {
+                        child.visit_allocations(visit);
+                    } else if let Some(address) = entry.owned_page() {
+                        visit(address, <<<$table as HardwarePageTable>::Entry as HardwarePageTableEntry>::Page as HardwarePage>::SIZE);
+                    }
+                }
+            }
+
             fn visit(
                 &self,
                 base: usize,

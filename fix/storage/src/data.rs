@@ -9,6 +9,13 @@ mod native;
 pub use native::*;
 
 impl ImmutableBytes {
+    pub fn from_handles(handles: &[fixhandle::Handle]) -> Self {
+        let bytes = unsafe {
+            core::slice::from_raw_parts(handles.as_ptr().cast(), core::mem::size_of_val(handles))
+        };
+        Self::new(bytes)
+    }
+
     pub(crate) fn read_handles(
         &self,
     ) -> Result<alloc::boxed::Box<[fixhandle::Handle]>, crate::StorageError> {

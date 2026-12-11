@@ -32,6 +32,10 @@ impl SharedPage<Page4KB> {
             pointer: (&raw const ZERO_PAGE.0).cast_mut(),
         }
     }
+
+    pub(crate) fn zero_address() -> usize {
+        crate::vm::ka2pa(&raw const ZERO_PAGE.0)
+    }
 }
 
 impl<T> SharedPage<T> {

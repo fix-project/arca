@@ -16,6 +16,8 @@ use table::Table;
 
 static NEXT_STORAGE_ID: AtomicU64 = AtomicU64::new(1);
 
+const MACHINE_NAMES: bool = !cfg!(feature = "no_machine_names");
+
 #[derive(Debug)]
 pub struct MemoryStorage {
     inner: Arc<Inner>,
@@ -46,9 +48,25 @@ struct TreeEntry {
     backing: TreeBacking,
     comparable: bool,
     value: bool,
+    definition: Option<Box<KMutex<Definition>>>,
     // The first complete graph is immutable. Re-admission after its last owner drops uses roots.
     initial: Weak<TreeOwner>,
     roots: SlotLock<TreeRoots>,
+}
+
+struct Definition {
+    origin: Option<Thunk>,
+    access: DefinitionAccess,
+}
+
+enum DefinitionAccess {
+    Private,
+    Exposed,
+    Replaced {
+        replay: Thunk,
+        witness: Tree,
+        _owners: [Option<ObjectOwner>; 2],
+    },
 }
 
 #[derive(Default)]
@@ -63,19 +81,39 @@ impl TreeEntry {
             backing,
             comparable,
             value,
+            definition: None,
             initial: Weak::new(),
             roots: SlotLock::new(TreeRoots::default()),
         }
     }
 
     fn get(&self, storage: &MemoryStorage) -> Result<ImmutableBytes, StorageError> {
+        self.expose_definition()?;
         self.backing.get(storage, self.comparable, self.value)
+    }
+
+    fn expose_definition(&self) -> Result<(), StorageError> {
+        if let Some(definition) = &self.definition {
+            let mut definition = definition.lock();
+            match definition.access {
+                DefinitionAccess::Private => definition.access = DefinitionAccess::Exposed,
+                DefinitionAccess::Exposed => {}
+                DefinitionAccess::Replaced { .. } => return Err(StorageError::NotFound),
+            }
+        }
+        Ok(())
     }
 
     fn owner(&self) -> Option<Arc<TreeOwner>> {
         self.initial
             .upgrade()
             .or_else(|| self.roots.lock().live.upgrade())
+    }
+
+    fn definition_available(&self) -> bool {
+        self.definition.as_ref().is_none_or(|definition| {
+            !matches!(definition.lock().access, DefinitionAccess::Replaced { .. })
+        })
     }
 
     fn install(&self, candidate: Arc<TreeOwner>, retain: bool) -> Arc<TreeOwner> {
@@ -147,6 +185,8 @@ struct Inner {
     claims: ShardedMap<[[u8; HANDLE_SIZE]; 2], Vec<IndexedClaim>>,
     tree_hasher: hashbrown::DefaultHashBuilder,
     tree_index: ShardedMap<u64, Vec<Tree>>,
+    #[cfg(not(target_os = "linux"))]
+    pages: ShardedMap<(usize, usize), Blob>,
     names: KMutex<crate::friendly::Names>,
     published: ShardedMap<[u8; HANDLE_SIZE], ObjectOwner>,
     #[cfg(not(target_os = "linux"))]
@@ -171,6 +211,7 @@ struct IndexedClaim {
 }
 
 type TreeProducer = Box<dyn FnOnce(&MemoryStorage) -> ImmutableBytes + Send>;
+type ChildReader = fn(&MemoryStorage, Tree) -> Result<Box<[Handle]>, StorageError>;
 
 #[derive(Clone, Debug)]
 enum TreeBacking {
@@ -183,6 +224,7 @@ enum TreeBacking {
 
 enum DeferredTree {
     Pending(Option<TreeProducer>),
+    Opaque { _owner: Box<dyn Send> },
     Ready(ImmutableBytes),
     Failed(StorageError),
 }
@@ -191,6 +233,7 @@ impl core::fmt::Debug for DeferredTree {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Pending(_) => f.write_str("Pending"),
+            Self::Opaque { .. } => f.write_str("Opaque"),
             Self::Ready(data) => f.debug_tuple("Ready").field(data).finish(),
             Self::Failed(error) => f.debug_tuple("Failed").field(error).finish(),
         }
@@ -238,6 +281,7 @@ impl TreeBacking {
         match &*state {
             DeferredTree::Ready(bytes) => Ok(bytes.clone()),
             DeferredTree::Failed(error) => Err(*error),
+            DeferredTree::Opaque { .. } => Err(StorageError::OpaqueContinuation),
             DeferredTree::Pending(_) => unreachable!(),
         }
     }
@@ -250,7 +294,8 @@ fn tree_bytes(children: &[Handle]) -> ImmutableBytes {
     ImmutableBytes::new(bytes)
 }
 
-fn tree_properties(data: &ImmutableBytes) -> (bool, bool) {
+/// Return the comparability and value flags for a backing of encoded handles.
+pub fn tree_properties(data: &ImmutableBytes) -> (bool, bool) {
     assert!(data.len().is_multiple_of(HANDLE_SIZE));
     let mut comparable = true;
     let mut value = true;
@@ -272,9 +317,13 @@ impl AsRef<MemoryStorage> for MemoryStorage {
 
 impl Default for MemoryStorage {
     fn default() -> Self {
-        let id = NEXT_STORAGE_ID
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .expect("storage identifiers exhausted");
+        let id = if MACHINE_NAMES {
+            NEXT_STORAGE_ID
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("storage identifiers exhausted")
+        } else {
+            0
+        };
         Self {
             inner: Arc::new(Inner {
                 id,
@@ -287,6 +336,8 @@ impl Default for MemoryStorage {
                 claims: ShardedMap::default(),
                 tree_hasher: hashbrown::DefaultHashBuilder::default(),
                 tree_index: ShardedMap::default(),
+                #[cfg(not(target_os = "linux"))]
+                pages: ShardedMap::default(),
                 names: KMutex::new(crate::friendly::Names::default()),
                 published: ShardedMap::default(),
                 #[cfg(not(target_os = "linux"))]
@@ -297,6 +348,60 @@ impl Default for MemoryStorage {
 }
 
 impl MemoryStorage {
+    pub fn preserve_persistence_input(&self, root: Handle) -> Result<bool, StorageError> {
+        let mut seen = HashSet::new();
+        let mut pending = alloc::vec![root];
+        while let Some(handle) = pending.pop() {
+            if handle.is_canonical() || !handle.is_tree_data() {
+                continue;
+            }
+            let object = handle.object_descriptor();
+            if seen.insert(*object.as_handle().as_bytes()) {
+                let tree = Tree::try_from(object.handle()).map_err(|_| StorageError::NotFound)?;
+                let entry = self.tree_entry(tree)?;
+                if entry.expose_definition().is_err() {
+                    return Ok(false);
+                }
+                let bytes = match entry.backing.get(self, entry.comparable, entry.value) {
+                    Ok(bytes) => bytes,
+                    Err(StorageError::OpaqueContinuation) => return Ok(false),
+                    Err(error) => return Err(error),
+                };
+                pending.extend(bytes.read_handles()?.into_vec());
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn add_page(&self, page: kernel::prelude::Page) -> Blob {
+        let data = ImmutableBytes::from_page(page);
+        let (page, _) = data.page(0);
+        if !MACHINE_NAMES {
+            let blob = page.with_ref(|bytes| Blob::canonical(bytes).expect("page fits in Blob"));
+            self.admit_canonical_blob(blob, data);
+            self.register_names([*blob.as_handle().as_bytes()]);
+            return blob;
+        }
+        // The blob store keeps each indexed backing live.
+        let key = (page.inner().as_ptr() as usize, data.len());
+        self.inner.pages.with(&key, |pages| {
+            if let Some(&blob) = pages.get(&key) {
+                return blob;
+            }
+            let blob = page.with_ref(|bytes| Blob::canonical(bytes).expect("page fits in Blob"));
+            let canonical = CanonicalHandle::try_from(blob).expect("canonical page Blob");
+            self.inner.canonicals.with(&canonical, |canonicals| {
+                canonicals.entry(canonical).or_insert_with(|| {
+                    let stored = self.add_blob_backing(data);
+                    pages.insert(key, blob);
+                    self.index(stored.as_handle()).expect("new Blob index")
+                });
+            });
+            blob
+        })
+    }
+
     #[cfg(not(target_os = "linux"))]
     pub fn keep_memory(&self, memory: kernel::memory::FreeMemory) {
         self.inner.memory.keep(memory);
@@ -305,7 +410,11 @@ impl MemoryStorage {
     fn retain_backing(&self, data: ImmutableBytes) -> ImmutableBytes {
         #[cfg(not(target_os = "linux"))]
         {
-            data.with_memory(self.inner.memory.clone())
+            if kernel::memory::ACCOUNTING_ENABLED {
+                data.with_memory(self.inner.memory.clone())
+            } else {
+                data
+            }
         }
         #[cfg(target_os = "linux")]
         {
@@ -339,6 +448,20 @@ impl MemoryStorage {
         self.canonicalize_handle(handle).ok()
     }
 
+    /// Canonicalize using backing already available for naming.
+    pub fn canonicalize_present(&self, handle: Handle) -> Result<CanonicalHandle, StorageError> {
+        if let Some(tree) = Self::referenced_tree(handle) {
+            self.canonicalize_tree_inner(tree, |storage, tree| {
+                let entry = storage.tree_entry(tree)?;
+                match &entry.backing {
+                    TreeBacking::Ready(bytes) if entry.definition.is_none() => bytes.read_handles(),
+                    _ => Err(StorageError::NotFound),
+                }
+            })?;
+        }
+        self.canonicalize(handle)
+    }
+
     pub fn contains(&self, handle: Handle) -> bool {
         if handle.is_empty() && handle.same_encoding(&Tree::empty().into()) {
             return true;
@@ -347,7 +470,8 @@ impl MemoryStorage {
             return false;
         };
         if handle.is_tree_data() {
-            self.tree_at(index).is_some()
+            self.tree_at(index)
+                .is_some_and(TreeEntry::definition_available)
         } else {
             self.blob_present(index)
         }
@@ -565,6 +689,9 @@ impl MemoryStorage {
         }
         let index = self.index(tree.as_handle()).ok()?;
         let entry = self.tree_at(index)?;
+        if !entry.definition_available() {
+            return None;
+        }
         let bytes = match &entry.backing {
             TreeBacking::Ready(bytes) => bytes.clone(),
             TreeBacking::Deferred { state, .. } => match &*state.lock() {
@@ -608,6 +735,9 @@ impl MemoryStorage {
         total
     }
 
+    /// Create a Tree Ref whose backing is produced on first access.
+    /// A nonempty deferred Tree requires machine naming.
+    ///
     /// # Safety
     /// The producer must return valid handles with the declared length and flags.
     /// Its storage dependencies must be acyclic.
@@ -617,20 +747,42 @@ impl MemoryStorage {
         comparable: bool,
         value: bool,
         produce: impl FnOnce(&MemoryStorage) -> ImmutableBytes + Send + 'static,
-    ) -> Tree {
+    ) -> Result<TreeRef, StorageError> {
         if elements == 0 {
-            return Tree::empty();
+            return Ok(Tree::empty().into_ref());
         }
+        if !MACHINE_NAMES {
+            return Err(StorageError::UnsupportedName);
+        }
+        let backing = TreeBacking::Deferred {
+            len: elements
+                .checked_mul(HANDLE_SIZE)
+                .expect("tree length overflow"),
+            state: Arc::new(KMutex::new(DeferredTree::Pending(Some(Box::new(produce))))),
+        };
+        Ok(self
+            .tree(TreeEntry::new(backing, comparable, value))
+            .into_ref())
+    }
+
+    pub fn opaque_continuation(
+        &self,
+        elements: usize,
+        comparable: bool,
+        value: bool,
+        owner: impl Send + 'static,
+    ) -> TreeRef {
         self.tree(TreeEntry::new(
             TreeBacking::Deferred {
-                len: elements
-                    .checked_mul(HANDLE_SIZE)
-                    .expect("tree length overflow"),
-                state: Arc::new(KMutex::new(DeferredTree::Pending(Some(Box::new(produce))))),
+                len: elements * HANDLE_SIZE,
+                state: Arc::new(KMutex::new(DeferredTree::Opaque {
+                    _owner: Box::new(owner),
+                })),
             },
             comparable,
             value,
         ))
+        .into_ref()
     }
 
     fn tree(&self, entry: TreeEntry) -> Tree {
@@ -681,6 +833,7 @@ impl MemoryStorage {
             backing: TreeBacking::Ready(self.retain_backing(bytes)),
             comparable,
             value,
+            definition: None,
             initial: if owner.complete {
                 live.clone()
             } else {
@@ -724,8 +877,13 @@ impl MemoryStorage {
     }
 
     fn resident_owner(&self, handle: Handle) -> Result<Option<ObjectOwner>, StorageError> {
-        let HandleView::Object(object) = handle.view() else {
-            return Ok(None);
+        let object = match handle.view() {
+            HandleView::Object(object) => object,
+            HandleView::Ref(reference) => {
+                self.expose_definition(reference.object_descriptor())?;
+                return Ok(None);
+            }
+            _ => return Ok(None),
         };
         let backing = match object.view() {
             ObjectView::Blob(blob) if blob.literal_bytes().is_none() => {
@@ -736,11 +894,9 @@ impl MemoryStorage {
             ObjectView::Tree(tree)
                 if !tree.as_handle().same_encoding(Tree::empty().as_handle()) =>
             {
-                OwnedBacking::Tree(
-                    self.tree_entry(*tree)?
-                        .owner()
-                        .ok_or(StorageError::NotFound)?,
-                )
+                let entry = self.tree_entry(*tree)?;
+                entry.expose_definition()?;
+                OwnedBacking::Tree(entry.owner().ok_or(StorageError::NotFound)?)
             }
             _ => return Ok(None),
         };
@@ -761,6 +917,9 @@ impl MemoryStorage {
         source: &dyn Storage,
         root: Handle,
     ) -> Result<Option<ObjectOwner>, StorageError> {
+        if matches!(root.view(), HandleView::Ref(_)) {
+            return self.resident_owner(root);
+        }
         match self.resident_owner(root) {
             Ok(Some(owner)) if owner.is_complete() => return Ok(Some(owner)),
             Ok(None) => return Ok(None),
@@ -855,6 +1014,109 @@ impl MemoryStorage {
     }
 
     /// # Safety
+    /// The resume procedure and its state ref must be fresh and private to this definition.
+    pub unsafe fn add_application_definition(
+        &self,
+        children: &[Handle; 3],
+        origin: Option<Thunk>,
+    ) -> Thunk {
+        if !MACHINE_NAMES {
+            return self.add_tree(children).into_ref().application();
+        }
+        let (mut entry, _) = self.ready_tree(tree_bytes(children), true);
+        entry.definition = Some(Box::new(KMutex::new(Definition {
+            origin,
+            access: DefinitionAccess::Private,
+        })));
+        self.tree(entry).into_ref().application()
+    }
+
+    fn expose_definition(&self, object: Object) -> Result<(), StorageError> {
+        if !object.as_handle().is_canonical()
+            && let ObjectView::Tree(tree) = object.view()
+            && let Ok(entry) = self.tree_entry(*tree)
+        {
+            entry.expose_definition()?;
+        }
+        Ok(())
+    }
+
+    fn application_definition(&self, thunk: Thunk) -> Option<&TreeEntry> {
+        let ThunkView::Application(application) = thunk.view() else {
+            return None;
+        };
+        let entry = self.tree_entry(application.object_descriptor()).ok()?;
+        entry.definition.as_ref()?;
+        Some(entry)
+    }
+
+    pub fn private_application(&self, thunk: Thunk) -> Option<(Thunk, [Handle; 3])> {
+        let entry = self.application_definition(thunk)?;
+        let origin = {
+            let definition = entry.definition.as_ref()?.lock();
+            match definition.access {
+                DefinitionAccess::Private => definition.origin?,
+                _ => return None,
+            }
+        };
+        let TreeBacking::Ready(backing) = &entry.backing else {
+            unreachable!();
+        };
+        Some((
+            origin,
+            backing.read_handles().ok()?.as_ref().try_into().ok()?,
+        ))
+    }
+
+    /// # Safety
+    /// The caller must validate the coupon, the independence of the replay input, and that
+    /// `state` is the private payload of this application's continuation.
+    pub unsafe fn replace_application<T>(
+        &self,
+        thunk: Thunk,
+        replay: Thunk,
+        witness: Tree,
+        owners: [Option<ObjectOwner>; 2],
+        state: TreeRef,
+        consume: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        let entry = self.application_definition(thunk)?;
+        let state_entry = self.tree_entry(state.object_descriptor()).ok()?;
+        let TreeBacking::Deferred { state, .. } = &state_entry.backing else {
+            return None;
+        };
+        let mut state = state.lock();
+        if !matches!(
+            *state,
+            DeferredTree::Pending(Some(_)) | DeferredTree::Opaque { .. }
+        ) {
+            return None;
+        }
+        let mut definition = entry.definition.as_ref()?.lock();
+        if !matches!(definition.access, DefinitionAccess::Private) {
+            return None;
+        }
+        let function = consume()?;
+        definition.access = DefinitionAccess::Replaced {
+            replay,
+            witness,
+            _owners: owners,
+        };
+        *state = DeferredTree::Failed(StorageError::NotFound);
+        Some(function)
+    }
+
+    pub fn application_recovery(&self, thunk: Thunk) -> Option<(Thunk, Tree)> {
+        let entry = self.application_definition(thunk)?;
+        match entry.definition.as_ref()?.lock().access {
+            DefinitionAccess::Replaced {
+                replay, witness, ..
+            } => Some((replay, witness)),
+            _ => None,
+        }
+    }
+
+    /// # Safety
     /// Every entry must encode a handle with established naming provenance.
     pub unsafe fn add_owned_tree_backing(
         &self,
@@ -866,6 +1128,9 @@ impl MemoryStorage {
     fn intern_tree(&self, data: ImmutableBytes, retain: bool) -> (Tree, Option<ObjectOwner>) {
         if data.is_empty() {
             return (Tree::empty(), None);
+        }
+        if !MACHINE_NAMES {
+            return self.intern_canonical_tree(data, retain);
         }
         let mut hash = self.inner.tree_hasher.build_hasher();
         data.for_each_chunk(|chunk| {
@@ -914,6 +1179,35 @@ impl MemoryStorage {
         )
     }
 
+    fn intern_canonical_tree(
+        &self,
+        data: ImmutableBytes,
+        retain: bool,
+    ) -> (Tree, Option<ObjectOwner>) {
+        let children = data.read_handles().expect("stored tree entries");
+        let tree = Tree::canonical(&children).expect("canonical tree entries");
+        let name = CanonicalHandle::try_from(tree).unwrap();
+        let (entry, owner) = self.ready_tree(data, retain);
+        let index = self.inner.canonicals.with(&name, |names| {
+            *names.entry(name).or_insert_with(|| {
+                let index = self.next(&self.inner.next_tree);
+                self.inner.trees.insert(index, entry);
+                index
+            })
+        });
+        self.register_names([*tree.as_handle().as_bytes()]);
+        let owner = self
+            .tree_at(index)
+            .expect("indexed Tree")
+            .install(owner, retain);
+        (
+            tree,
+            Some(ObjectOwner {
+                backing: OwnedBacking::Tree(owner),
+            }),
+        )
+    }
+
     fn find_tree(&self, candidates: &[Tree], data: &ImmutableBytes) -> Option<Tree> {
         candidates.iter().copied().find(|tree| {
             let existing = self.get_tree_backing(*tree).expect("interned tree");
@@ -943,7 +1237,7 @@ impl MemoryStorage {
                     canonicals.get(handle.as_bytes()).copied()
                 })
                 .ok_or(StorageError::NotFound),
-            Name::Machine { index, storage_id } if storage_id == self.inner.id => {
+            Name::Machine { index, storage_id } if MACHINE_NAMES && storage_id == self.inner.id => {
                 usize::try_from(index).map_err(|_| StorageError::NotFound)
             }
             Name::Machine { .. } => Err(StorageError::WrongStorage),
@@ -954,7 +1248,7 @@ impl MemoryStorage {
     fn canonicalize_object(&self, object: Object) -> Result<CanonicalHandle, StorageError> {
         match object.view() {
             ObjectView::Blob(blob) => self.canonicalize_blob(*blob),
-            ObjectView::Tree(tree) => self.canonicalize_tree_inner(*tree),
+            ObjectView::Tree(tree) => self.canonicalize_tree_inner(*tree, Self::get_tree),
         }
     }
 
@@ -981,7 +1275,11 @@ impl MemoryStorage {
         }
     }
 
-    fn canonicalize_tree_inner(&self, tree: Tree) -> Result<CanonicalHandle, StorageError> {
+    fn canonicalize_tree_inner(
+        &self,
+        tree: Tree,
+        read_children: ChildReader,
+    ) -> Result<CanonicalHandle, StorageError> {
         if let Ok(canonical) = CanonicalHandle::try_from(tree) {
             return Ok(canonical);
         }
@@ -998,7 +1296,7 @@ impl MemoryStorage {
         active.insert(*handle.as_bytes());
         let mut stack = alloc::vec![Frame {
             tree,
-            children: self.get_tree(tree)?,
+            children: read_children(self, tree)?,
             next: 0,
         }];
         while !stack.is_empty() {
@@ -1023,7 +1321,7 @@ impl MemoryStorage {
                         }
                         stack.push(Frame {
                             tree: dependency,
-                            children: self.get_tree(dependency)?,
+                            children: read_children(self, dependency)?,
                             next: 0,
                         });
                     }
@@ -1123,10 +1421,11 @@ impl Storage for MemoryStorage {
                 self.pin_blob(blob)?;
                 return Ok(object);
             }
-            return self
-                .contains(object)
-                .then_some(object)
-                .ok_or(StorageError::NotFound);
+            if self.contains(object) {
+                self.expose_definition(Object::try_from(object).unwrap())?;
+                return Ok(object);
+            }
+            return Err(StorageError::NotFound);
         }
         self.inner
             .canonicals
@@ -1154,6 +1453,12 @@ impl Storage for MemoryStorage {
         if data.len() <= 30 {
             return Blob::literal(&data.to_bytes()).unwrap();
         }
+        if !MACHINE_NAMES {
+            let blob = Blob::canonical(&data.to_bytes()).expect("blob exceeds handle length");
+            self.admit_canonical_blob(blob, data);
+            self.register_names([*blob.as_handle().as_bytes()]);
+            return blob;
+        }
         let index = self.next(&self.inner.next_blob);
         let handle = unsafe {
             Blob::named(
@@ -1171,7 +1476,20 @@ impl Storage for MemoryStorage {
     }
 
     fn add_tree(&self, data: &[Handle]) -> Tree {
-        self.intern_tree(tree_bytes(data), true).0
+        unsafe { self.add_tree_backing(ImmutableBytes::from_handles(data)) }
+    }
+
+    fn tag_tree(&self, tree: Tree) -> Tree {
+        let tag = tree.tag_descriptor();
+        if !MACHINE_NAMES {
+            let index = self.index(tree.as_handle()).expect("stored tag fields");
+            let name = CanonicalHandle::try_from(tag).expect("canonical tag fields");
+            self.inner.canonicals.with(&name, |names| {
+                names.entry(name).or_insert(index);
+            });
+            self.register_names([*tag.as_handle().as_bytes()]);
+        }
+        tag
     }
 
     unsafe fn add_tree_backing(&self, data: ImmutableBytes) -> Tree {
@@ -1246,5 +1564,179 @@ impl Storage for MemoryStorage {
 
     fn canonicalize_tree(&self, tree: Tree) -> Result<CanonicalHandle, StorageError> {
         self.canonicalize_object(tree.object())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_names_do_not_require_a_ref_target_or_thunk_definition() {
+        let storage = MemoryStorage::default();
+        let target = Tree::canonical(&[Blob::literal(b"unavailable").unwrap().into()]).unwrap();
+        let reference = target.into_ref();
+        let children = [reference.into(), reference.application().into()];
+        let tree = storage.add_tree(&children);
+        let expected = Tree::canonical(&children).unwrap();
+
+        let name = Handle::from(storage.canonicalize(tree.into()).unwrap());
+        assert!(name.same_encoding(expected.as_handle()));
+        assert!(matches!(
+            storage.get_tree(target),
+            Err(StorageError::NotFound)
+        ));
+    }
+
+    #[cfg(not(feature = "no_machine_names"))]
+    #[test]
+    fn naming_a_tree_with_a_deferred_ref_leaves_it_deferred() {
+        use core::sync::atomic::AtomicBool;
+
+        let storage = MemoryStorage::default();
+        let produced = Arc::new(AtomicBool::new(false));
+        let flag = produced.clone();
+        let contents = Blob::literal(b"contents").unwrap();
+        let reference = unsafe {
+            storage.defer_tree(1, true, true, move |_| {
+                flag.store(true, Ordering::Relaxed);
+                ImmutableBytes::from_handles(&[contents.into()])
+            })
+        }
+        .unwrap();
+        let tree = storage.add_tree(&[reference.into()]);
+        let object = storage.identify(tree.as_handle().as_bytes()).unwrap();
+        assert!(object.same_encoding(tree.as_handle()));
+        assert!(storage.get_tree(tree).unwrap()[0].same_encoding(&reference.into()));
+        assert!(matches!(
+            storage.canonicalize_present(tree.into()),
+            Err(StorageError::NotFound)
+        ));
+        assert!(!produced.load(Ordering::Relaxed));
+
+        let children = storage.get_tree(reference.object_descriptor()).unwrap();
+        assert!(children[0].same_encoding(contents.as_handle()));
+        assert!(produced.load(Ordering::Relaxed));
+    }
+
+    #[cfg(feature = "no_machine_names")]
+    #[test]
+    fn no_machine_names_uses_canonical_handles_for_storage_values() {
+        let storage = MemoryStorage::default();
+        let payload = [7; 128];
+        let blob = storage.add_blob(&payload);
+        assert!(blob.as_handle().is_canonical());
+        assert_eq!(storage.get_blob(blob).unwrap().as_ref(), &payload);
+
+        let children = [blob.into_ref().into(), blob.into()];
+        let expected = Tree::canonical(&children).unwrap();
+        let tree = storage.add_tree(&children);
+        assert!(tree.as_handle().same_encoding(expected.as_handle()));
+
+        let unissued_tag = tree.tag_descriptor();
+        assert!(
+            storage
+                .identify(unissued_tag.as_handle().as_bytes())
+                .is_err()
+        );
+        let tag = storage.tag_tree(tree);
+        let identified = storage.identify(tag.as_handle().as_bytes()).unwrap();
+        assert!(identified.same_encoding(tag.as_handle()));
+        assert!(storage.get_tree(tag).unwrap()[1].same_encoding(blob.as_handle()));
+
+        let deferred =
+            unsafe { storage.defer_tree(2, true, true, |_| panic!("read deferred tree")) };
+        assert!(matches!(deferred, Err(StorageError::UnsupportedName)));
+    }
+
+    #[cfg(not(feature = "no_machine_names"))]
+    #[test]
+    fn application_definition_exposure_tracks_the_exact_name() {
+        let storage = MemoryStorage::default();
+        let fields = [Blob::literal(b"test").unwrap().into(); 3];
+        let thunk = unsafe { storage.add_application_definition(&fields, None) };
+        let distinct = unsafe { storage.add_application_definition(&fields, None) };
+        let nested = unsafe { storage.add_application_definition(&fields, None) };
+        let independent = unsafe { storage.add_application_definition(&fields, None) };
+        let object = |thunk: Thunk| Handle::from(thunk).object_descriptor();
+        let definition = |thunk: Thunk| {
+            storage
+                .tree_entry(Tree::try_from(object(thunk).handle()).unwrap())
+                .unwrap()
+                .definition
+                .as_ref()
+                .unwrap()
+        };
+        let encode = thunk.strict();
+        assert!(storage.own(&storage, thunk.into()).unwrap().is_none());
+        assert!(storage.own(&storage, encode.into()).unwrap().is_none());
+        assert!(!matches!(
+            definition(thunk).lock().access,
+            DefinitionAccess::Exposed
+        ));
+
+        std::thread::scope(|threads| {
+            threads.spawn(|| storage.expose_definition(object(thunk)).unwrap());
+            threads.spawn(|| {
+                let name = Handle::from(encode).object_descriptor();
+                let handle = storage.identify(name.as_handle().as_bytes()).unwrap();
+                assert!(storage.own(&storage, handle).unwrap().is_some());
+                let tree = Tree::try_from(handle).unwrap();
+                let actual = storage.get_tree(tree).unwrap();
+                assert_eq!(actual.len(), fields.len());
+                assert!(actual.iter().zip(fields).all(|(a, b)| a.same_encoding(&b)));
+            });
+        });
+
+        assert!(matches!(
+            definition(thunk).lock().access,
+            DefinitionAccess::Exposed
+        ));
+        assert!(!matches!(
+            definition(distinct).lock().access,
+            DefinitionAccess::Exposed
+        ));
+
+        let reference: Handle = object(independent).into_ref().into();
+        assert!(storage.own(&storage, reference).unwrap().is_none());
+        assert!(matches!(
+            definition(independent).lock().access,
+            DefinitionAccess::Exposed
+        ));
+
+        let reference: Handle = object(nested).into_ref().into();
+        let container = storage.add_tree(&[reference]);
+        assert!(matches!(
+            definition(nested).lock().access,
+            DefinitionAccess::Exposed
+        ));
+        assert!(storage.get_tree(container).unwrap()[0].same_encoding(&reference));
+        assert!(!matches!(
+            definition(distinct).lock().access,
+            DefinitionAccess::Exposed
+        ));
+    }
+
+    #[test]
+    fn apply_claim_retains_the_combination_object() {
+        let storage = MemoryStorage::default();
+        let literal = Blob::literal(b"test").unwrap().into();
+        let thunk = unsafe { storage.add_application_definition(&[literal; 3], None) };
+        let combination = Handle::from(thunk).object_descriptor().handle();
+        let entry = storage
+            .tree_entry(Tree::try_from(combination).unwrap())
+            .unwrap();
+        let owner = entry.owner().unwrap();
+        let before = Arc::strong_count(&owner);
+
+        let coupon = storage.certificate(2, combination, literal);
+        let coupon_owner = storage.tree_entry(coupon).unwrap().owner().unwrap();
+        assert!(coupon_owner.children.is_empty());
+        assert_eq!(Arc::strong_count(&owner), before + 1);
+
+        let claim = storage.certificate_claim(coupon).unwrap();
+        let claim_owner = storage.tree_entry(claim).unwrap().owner().unwrap();
+        assert!(matches!(&claim_owner.children[0].backing,
+            OwnedBacking::Tree(subject) if Arc::ptr_eq(subject, &owner)));
     }
 }

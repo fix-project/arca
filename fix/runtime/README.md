@@ -92,6 +92,7 @@ or persist them. The supplied schedulers persist final evaluation coupons and
 index intermediate coupons in memory. Hint also persists Apply and Eval
 coupons for targets marked with `fix::canonicalize` advice.
 Saved coupons retain their inputs and results, increasing repository size.
+Conditional coupons need collector derivations to propagate their assumptions.
 
 Stored Tags are indexed at
 `.fix/tags/<field-1>/…/<field-8>/entries/<tag-handle>` using up to eight fields

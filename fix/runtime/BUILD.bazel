@@ -1,5 +1,6 @@
 load("@rules_rust//rust:defs.bzl", "rust_library")
-load("//build:defs.bzl", "GUEST_ONLY", "kernel_program", "kernel_test", "native_archive")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//build:defs.bzl", "GUEST_ONLY", "guest_binary", "kernel_program", "kernel_test", "native_archive")
 
 package(default_visibility = ["//visibility:private"])
 
@@ -22,6 +23,23 @@ native_archive(
     compiler = "@local_tools//:clang",
     copts = ["-O2", "-DNDEBUG"],
 )
+
+ABLATION_FEATURES = select({
+    "//build:no_coupon_collection": ["no_coupon_collection"],
+    "//conditions:default": [],
+}) + select({
+    "//build:no_continuation_serialization": ["no_continuation_serialization"],
+    "//conditions:default": [],
+}) + select({
+    "//build:no_lazy_serialization": ["no_lazy_serialization"],
+    "//conditions:default": [],
+}) + select({
+    "//build:no_machine_names": ["no_machine_names"],
+    "//conditions:default": [],
+}) + select({
+    "//build:no_user_scheduler": ["no_user_scheduler"],
+    "//conditions:default": [],
+})
 
 DEPS = [
     ":trust",
@@ -70,7 +88,11 @@ rust_library(
     ),
     compile_data = ["//programs/fix:identity_elf"],
     crate_name = "fixruntime",
-    link_deps = [":collector"],
+    crate_features = ABLATION_FEATURES,
+    link_deps = select({
+        "//build:no_coupon_collection": [],
+        "//conditions:default": [":collector"],
+    }),
     proc_macro_deps = ["//tools/macros"],
     rustc_env = {"FIX_IDENTITY": "$(execpath //programs/fix:identity_elf)"},
     target_compatible_with = GUEST_ONLY,
@@ -105,6 +127,7 @@ kernel_test(
     srcs = ["src/tests.rs", "tests/api.rs", "tests/advice.rs", "tests/evaluation.rs", "tests/scheduler.rs"],
     crate_name = "fixruntime",
     crate_root = "src/tests.rs",
+    crate_features = ABLATION_FEATURES,
     linker_script = "etc/memmap.ld",
     proc_macro_deps = ["//tools/macros"],
     deps = [":runtime", "//fix/testing:reference"] + DEPS,
@@ -114,10 +137,12 @@ kernel_test(
         "FIX_SCHEDULER": "//programs/fix:scheduler_elf",
         "FIX_PRIVILEGED": "//tests/fix:privileged_native",
         "FIX_EVAL": "//tests/fix:eval_native",
+        "FIX_EVAL_LATE_HINT": "//tests/fix:eval_late_hint_native",
         "FIX_READ_BLOB": "//tests/fix:read_blob_native",
         "FIX_EVICT_RUN": "//fix/scheduler:evict_run_elf",
         "FIX_ADVICE": "//tests/fix:advice_native",
         "FIX_ADVICE_CAPTURE": "//tests/fix:advice_capture_native",
+        "FIX_DISCARD_ADVICE": "//tests/fix:discard_advice_native",
         "FIX_EXCEPTION_PARAMETERS": "//tests/fix:exception_parameters_native",
         "FIX_LINEAR_EFFECTS": "//tests/fix:linear_effects_native",
         "FIX_SELECTIVE_LIFTING": "//tests/fix:selective_lifting_native",
@@ -158,3 +183,4 @@ kernel_test(
         "FIX_SCHEDULER": "//programs/fix:scheduler_elf",
     },
 )
+

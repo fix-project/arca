@@ -1,11 +1,18 @@
 use fixhandle::accounting;
 
+pub const ACCOUNTING_ENABLED: bool = !cfg!(feature = "no_memory_accounting");
+
 static mut FRAME: usize = 0;
 static mut ENCODED: usize = 0;
 static mut MAPPED: [usize; 127] = [0; 127];
-static mut DESCRIPTORS: usize = 0;
 
 pub fn initialize() {
+    unsafe {
+        MAPPED[crate::rt::HANDLE_BASE / crate::rt::SLOT_SIZE] = accounting::PAGE;
+    }
+    if !ACCOUNTING_ENABLED {
+        return;
+    }
     unsafe extern "C" {
         static _stext: u8;
         static __image_text_end: u8;
@@ -18,13 +25,17 @@ pub fn initialize() {
         FRAME = accounting::INVOCATION;
         ENCODED = accounting::encoded_metadata(accounting::INVOCATION)
             .saturating_add(accounting::table_encoding());
-        MAPPED[crate::rt::HANDLE_BASE / crate::rt::SLOT_SIZE] = accounting::PAGE;
     }
+    let text_start = (&raw const _stext) as usize / accounting::PAGE * accounting::PAGE;
+    let text_bytes = ((&raw const __image_text_end) as usize)
+        .next_multiple_of(accounting::PAGE)
+        .saturating_sub(text_start);
+    record_frame(text_bytes, accounting::encoded_leaves(text_bytes));
+    add_frame(
+        accounting::mapping_bookkeeping(text_start, text_bytes),
+        accounting::encoded_nodes(text_start, text_bytes),
+    );
     for (start, end) in [
-        (
-            (&raw const _stext) as usize,
-            (&raw const __image_text_end) as usize,
-        ),
         (
             (&raw const __image_data_start) as usize,
             (&raw const __image_data_end) as usize,
@@ -45,22 +56,31 @@ pub fn initialize() {
     }
 }
 
+#[inline]
 pub fn charge(bytes: usize) {
-    if bytes != 0 {
+    if ACCOUNTING_ENABLED && bytes != 0 {
         let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
         assert_eq!(unsafe { arcane::arca_memory_adjust(bytes) }, 0);
     }
 }
 
+#[inline]
 pub fn release(bytes: usize) {
-    if bytes != 0 {
+    if ACCOUNTING_ENABLED && bytes != 0 {
         let bytes = i64::try_from(bytes).expect("invalid memory release");
         assert_eq!(unsafe { arcane::arca_memory_adjust(-bytes) }, 0);
     }
 }
 
+#[inline]
 pub fn add_frame(bytes: usize, encoded: usize) {
-    charge(bytes);
+    if ACCOUNTING_ENABLED {
+        charge(bytes);
+        record_frame(bytes, encoded);
+    }
+}
+
+fn record_frame(bytes: usize, encoded: usize) {
     unsafe {
         FRAME = FRAME
             .checked_add(bytes)
@@ -71,7 +91,11 @@ pub fn add_frame(bytes: usize, encoded: usize) {
     }
 }
 
+#[inline]
 pub fn remove_frame(bytes: usize, encoded: usize) {
+    if !ACCOUNTING_ENABLED {
+        return;
+    }
     unsafe {
         FRAME = FRAME.checked_sub(bytes).expect("unbalanced frame release");
         ENCODED = ENCODED
@@ -81,22 +105,36 @@ pub fn remove_frame(bytes: usize, encoded: usize) {
     release(bytes);
 }
 
-pub fn descriptors(count: usize) {
-    let bytes = count * accounting::DESCRIPTOR;
-    let previous = unsafe { DESCRIPTORS };
-    let next = previous
-        .checked_add(bytes)
-        .expect("descriptor accounting overflow");
-    add_frame(
-        bytes,
-        accounting::encoded_metadata(next).saturating_sub(accounting::encoded_metadata(previous)),
-    );
-    unsafe {
-        DESCRIPTORS = next;
+#[inline]
+pub fn descriptor_capacity(previous: usize, next: usize) {
+    if !ACCOUNTING_ENABLED {
+        return;
+    }
+    let cost = |bytes| bytes / fixhandle::HANDLE_SIZE * accounting::DESCRIPTOR;
+    let previous = cost(previous);
+    let next = cost(next);
+    if next >= previous {
+        add_frame(
+            next - previous,
+            accounting::encoded_metadata(next) - accounting::encoded_metadata(previous),
+        );
+    } else {
+        remove_frame(
+            previous - next,
+            accounting::encoded_metadata(previous) - accounting::encoded_metadata(next),
+        );
     }
 }
 
+pub fn mapped(address: usize) -> usize {
+    unsafe { MAPPED[address / crate::rt::SLOT_SIZE] }
+}
+
+#[inline]
 pub fn snapshot() -> usize {
+    if !ACCOUNTING_ENABLED {
+        return 0;
+    }
     unsafe {
         FRAME
             .saturating_add(ENCODED)
@@ -104,11 +142,15 @@ pub fn snapshot() -> usize {
     }
 }
 
-pub fn become_scratch(_address: usize, bytes: usize) {
-    unsafe {
-        FRAME = FRAME.saturating_add(bytes.next_multiple_of(accounting::PAGE));
-        ENCODED = ENCODED.saturating_add(accounting::encoded_leaves(bytes));
+#[inline]
+pub fn become_scratch(bytes: usize) {
+    if !ACCOUNTING_ENABLED {
+        return;
     }
+    add_frame(
+        bytes.next_multiple_of(accounting::PAGE),
+        accounting::encoded_leaves(bytes),
+    );
 }
 
 pub fn mapping(address: usize, bytes: usize, writable: bool) {
@@ -119,31 +161,44 @@ pub fn mapping(address: usize, bytes: usize, writable: bool) {
         .next_multiple_of(accounting::PAGE);
     let previous = unsafe { MAPPED[index] };
     let high = previous.max(end);
-    add_frame(
-        accounting::mapping_bookkeeping(base, high)
-            .saturating_sub(accounting::mapping_bookkeeping(base, previous)),
-        accounting::encoded_nodes(base, high)
-            .saturating_sub(accounting::encoded_nodes(base, previous)),
-    );
+    if ACCOUNTING_ENABLED {
+        add_frame(
+            accounting::mapping_bookkeeping(base, high)
+                .saturating_sub(accounting::mapping_bookkeeping(base, previous)),
+            accounting::encoded_nodes(base, high)
+                .saturating_sub(accounting::encoded_nodes(base, previous)),
+        );
+    }
     unsafe {
         MAPPED[index] = high;
     }
-    let backing = bytes.next_multiple_of(accounting::PAGE);
-    if writable {
+    if ACCOUNTING_ENABLED && writable {
+        let backing = bytes.next_multiple_of(accounting::PAGE);
         add_frame(backing, accounting::encoded_leaves(bytes));
-    } else {
-        charge(backing);
     }
 }
 
 pub fn unmap(address: usize, bytes: usize) {
     let index = address / crate::rt::SLOT_SIZE;
+    let extent = bytes.next_multiple_of(accounting::PAGE);
+    unsafe {
+        assert_eq!(MAPPED[index], address % crate::rt::SLOT_SIZE + extent);
+        MAPPED[index] -= extent;
+    }
+    if !ACCOUNTING_ENABLED {
+        return;
+    }
     let attached = index < crate::rt::NUM_MEMORIES && unsafe { crate::rt::MEMORY_ATTACHED[index] };
-    let backing = bytes.next_multiple_of(accounting::PAGE);
-    if attached {
-        release(backing);
-    } else {
-        remove_frame(backing, accounting::encoded_leaves(bytes));
+    let base = index * crate::rt::SLOT_SIZE;
+    let next = address - base;
+    let previous = next + extent;
+    remove_frame(
+        accounting::mapping_bookkeeping(base, previous)
+            - accounting::mapping_bookkeeping(base, next),
+        accounting::encoded_nodes(base, previous) - accounting::encoded_nodes(base, next),
+    );
+    if !attached {
+        remove_frame(extent, accounting::encoded_leaves(extent));
     }
 }
 
@@ -153,6 +208,7 @@ pub struct Working {
 }
 
 impl Working {
+    #[inline]
     pub fn new(bytes: usize) -> Self {
         let encoded = accounting::encoded_metadata(bytes);
         add_frame(bytes, encoded);
@@ -161,6 +217,7 @@ impl Working {
 }
 
 impl Drop for Working {
+    #[inline]
     fn drop(&mut self) {
         remove_frame(self.bytes, self.encoded);
     }

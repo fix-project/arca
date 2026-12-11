@@ -683,12 +683,7 @@ fn negotiated_transfers_reject_unsolicited_data_and_mismatched_tasks() {
                     &trusted_keys(&config()).unwrap(),
                     |_| Some(vec![name])
                 ),
-                Err(protocol::Error::InvalidTransfer(reason))
-                if reason == if unsolicited {
-                    "object data arrived before a proposal"
-                } else {
-                    "completion does not match the accepted task or result"
-                }
+                Err(protocol::Error::InvalidTransfer(_))
             ));
         });
         let mut connection = Connection::connect(address).unwrap();

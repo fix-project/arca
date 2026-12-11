@@ -270,10 +270,32 @@ fn memory_range(offset: u32, length: usize, writable: bool) -> usize {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_fix_create_blob_from_range(
+    _: *mut w2c_fix,
+    pointer: u32,
+    length: u32,
+) -> u32 {
+    let length = length as usize;
+    let source = memory_range(pointer, length, false);
+    let result = descriptors::allocate();
+    unsafe {
+        shell::create_blob_from_memory(
+            descriptors::address(result),
+            source as *const u8,
+            length,
+            true,
+        )
+    };
+    result
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_fix_create_tree(_: *mut w2c_fix, pointer: u32, length: u32) -> u32 {
-    crate::memory::charge(fixhandle::accounting::object(
-        length as usize * fixhandle::HANDLE_SIZE,
-    ));
+    if crate::memory::ACCOUNTING_ENABLED {
+        crate::memory::charge(fixhandle::accounting::object(
+            length as usize * fixhandle::HANDLE_SIZE,
+        ));
+    }
     let source = memory_range(pointer, length as usize * 4, false);
     let bytes = length as usize * fixhandle::HANDLE_SIZE;
     assert!(bytes <= rt::PAYLOAD_SIZE);
@@ -317,9 +339,23 @@ pub unsafe extern "C" fn w2c_fix_access_tree(
         assert!(offset as usize <= size);
         let count = (length as usize).min(size - offset as usize);
         let target = memory_range(pointer, count * 4, true);
-        for index in 0..count {
-            let result = w2c_fix_get_tree_element(fix, handle, offset + index as u32);
-            core::ptr::write_unaligned((target + index * 4) as *mut u32, result);
+        if count <= 1 || crate::locals::local_address(handles::address(value)).is_some() {
+            for index in 0..count {
+                let result = w2c_fix_get_tree_element(fix, handle, offset + index as u32);
+                core::ptr::write_unaligned((target + index * 4) as *mut u32, result);
+            }
+        } else {
+            let mut destinations = alloc::vec::Vec::with_capacity(count * 8);
+            for index in 0..count {
+                let result = descriptors::allocate();
+                core::ptr::write_unaligned((target + index * 4) as *mut u32, result);
+                destinations.extend_from_slice(&handles::bytes(descriptors::address(result)));
+            }
+            crate::continuation::operation("get_tree_elements")
+                .blob(&handles::bytes(value))
+                .word(offset as u64)
+                .blob(&destinations)
+                .call_with_current_continuation();
         }
         count as u32
     }

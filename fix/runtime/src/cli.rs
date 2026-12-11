@@ -273,6 +273,8 @@ pub fn daemon(arguments: &[String]) -> Result<(), CliError> {
     let [scheduler, prefix @ ..] = arguments else {
         return Err(CliError::Usage("expected a session scheduler"));
     };
+    kernel::host::os::initialize_evaluation_counters();
+    kernel::memory::publish_counters();
     let scheduler = crate::session::Scheduler::new(scheduler.clone());
     let storage = Arc::new(KMutex::new(None));
     loop {

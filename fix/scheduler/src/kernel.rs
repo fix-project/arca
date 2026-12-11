@@ -21,19 +21,28 @@ pub async fn apply(
     combination: &Value,
     on_advice: &mut dyn FnMut(&Advice) -> Result<(), Error>,
 ) -> Result<Value, Error> {
-    apply_with_fallback(combination, on_advice, async |_| Ok(None)).await
+    apply_with_fallback(combination, on_advice, |_| Ok(false), async |_| Ok(None)).await
 }
 
 /// Try another executor after local admission refuses an application.
+/// If local execution is preferred, wait for admission before trying the fallback.
 pub async fn apply_with_fallback(
     combination: &Value,
     on_advice: &mut dyn FnMut(&Advice) -> Result<(), Error>,
+    prefer_local: impl FnMut(u64) -> Result<bool, Error>,
     fallback: impl AsyncFnMut(u64) -> Result<Option<Value>, Error>,
 ) -> Result<Value, Error> {
     let evaluation = crate::progress::operation(2, combination);
     let result = async {
         observed(
-            admitted(b"callable_apply", combination.clone(), fallback).await?,
+            admitted(
+                b"callable_apply",
+                combination.clone(),
+                on_advice,
+                prefer_local,
+                fallback,
+            )
+            .await?,
             on_advice,
         )
     }
@@ -49,7 +58,14 @@ pub async fn run(
     let evaluation = crate::progress::operation(2, &combination);
     let result = async {
         observed(
-            admitted(b"callable_run", combination, async |_| Ok(None)).await?,
+            admitted(
+                b"callable_run",
+                combination,
+                on_advice,
+                |_| Ok(false),
+                async |_| Ok(None),
+            )
+            .await?,
             on_advice,
         )
     }
@@ -57,34 +73,94 @@ pub async fn run(
     evaluation.finish(result)
 }
 
+pub async fn resume_private(
+    thunk: Value,
+    recovery: &Value,
+    evaluated_reply: &Value,
+    on_advice: &mut dyn FnMut(&Advice) -> Result<(), Error>,
+) -> Result<Option<Value>, Error> {
+    private_step(
+        b"callable_resume_private",
+        thunk,
+        recovery,
+        evaluated_reply,
+        on_advice,
+    )
+    .await
+}
+
+pub(crate) async fn think_private(
+    thunk: Value,
+    recovery: &Value,
+    evaluated_reply: &Value,
+    on_advice: &mut dyn FnMut(&Advice) -> Result<(), Error>,
+) -> Result<Option<Value>, Error> {
+    private_step(
+        b"callable_think_private",
+        thunk,
+        recovery,
+        evaluated_reply,
+        on_advice,
+    )
+    .await
+}
+
+async fn private_step(
+    operation: &[u8],
+    thunk: Value,
+    recovery: &Value,
+    evaluated_reply: &Value,
+    on_advice: &mut dyn FnMut(&Advice) -> Result<(), Error>,
+) -> Result<Option<Value>, Error> {
+    let arguments = capture(tree![&thunk, recovery, evaluated_reply])?;
+    drop(thunk);
+    let reply = admitted(
+        operation,
+        arguments,
+        on_advice,
+        |_| Ok(false),
+        async |_| Ok(None),
+    )
+    .await?;
+    if reply.0 == 1 {
+        return Ok(None);
+    }
+    observed(reply, on_advice).map(Some)
+}
+
 async fn admitted(
     operation: &[u8],
     mut combination: Value,
+    on_advice: &mut dyn FnMut(&Advice) -> Result<(), Error>,
+    mut prefer_local: impl FnMut(u64) -> Result<bool, Error>,
     mut fallback: impl AsyncFnMut(u64) -> Result<Option<Value>, Error>,
 ) -> Result<(u64, Value), Error> {
     loop {
         let request = tree![Blob::create(operation), &combination];
         drop(combination);
-        let reply = crate::io::Io.application(request).await?;
+        let reply = crate::io::Io.application(request, on_advice).await?;
         if reply.0 != 6 {
             return Ok(reply);
         }
         let required = child(&reply.1, 0)?;
+        let required_bytes = required.read_u64()?;
+        let available = child(&reply.1, 1)?.read_u64()?;
         combination = child(&reply.1, 2)?;
         drop(reply);
-        if let Some(coupon) = fallback(required.read_u64()?).await? {
+        let wait_first = prefer_local(required_bytes)?;
+        if !wait_first && let Some(coupon) = fallback(required_bytes).await? {
             return Ok((0, coupon));
         }
         let (status, ready) = crate::io::Io
             .request(tree![Blob::create(b"memory_wait"), required])
             .await?;
         if status != 0 || ready.read_u64()? == 0 {
-            if let (Ok(application), Ok(available)) = (
-                crate::executor::describe_application(&combination),
-                worker::available_memory(),
-            ) {
+            if wait_first && let Some(coupon) = fallback(required_bytes).await? {
+                return Ok((0, coupon));
+            }
+            if let Ok(application) = crate::executor::describe_application(&combination) {
                 let _ = crate::io::log(&alloc::format!(
-                    "memory admission rejected for {application}: {available} bytes available"
+                    "memory admission rejected for {application}: requested {required_bytes} bytes, {available} bytes were available when the application requested admission"
                 ));
             }
             return Err(Error::MemoryUnavailable);
@@ -176,6 +252,10 @@ pub mod worker {
 
     pub fn memory_capacity() -> Result<u64, Error> {
         config(4)
+    }
+
+    pub fn monotonic_nanos() -> Result<u64, Error> {
+        coordinated(b"worker_monotonic_nanos", &[])?.read_u64()
     }
 
     pub fn stopped() -> Result<bool, Error> {

@@ -12,9 +12,12 @@ pub struct Serial {
 }
 
 impl Scheduler for Serial {
+    fn linear_continuations(&self) -> bool {
+        true
+    }
+
     fn complete(&self, result: &Value) -> Result<(), Error> {
-        fixscheduler::storage::persist(result)?;
-        Ok(())
+        fixscheduler::storage::persist_completion(result)
     }
 
     /// For eval, reuse a coupon or execute inline.
@@ -89,7 +92,7 @@ impl Serial {
             return Ok(cluster);
         }
         let cluster = alloc::rc::Rc::new(
-            fixscheduler::remote::Cluster::connect(&fixscheduler::io::Io, true).await?,
+            fixscheduler::remote::Cluster::connect(&fixscheduler::io::Io).await?,
         );
         Ok(self.cluster.borrow_mut().get_or_insert(cluster).clone())
     }

@@ -19,8 +19,8 @@ use fixscheduler::{
         Scheduler,
         graph::{Claim, Node},
     },
-    kernel::Advice,
-    remote::{Cluster, Failure, protocol::Information},
+    kernel::{Advice, worker},
+    remote::{Cluster, Failure, Worker},
     shell::{AsValue, DataType, Value, ValueType, child},
     storage,
 };
@@ -33,6 +33,29 @@ pub(crate) trait CouponPolicy {
 
     fn retain(&self, coupon: &Value) -> Result<(), Error> {
         storage::cache(coupon).map(drop)
+    }
+
+    fn linear_continuations(&self) -> bool {
+        false
+    }
+
+    fn next_durable_apply(&self, _context: &mut Context<'_>) -> Poll<Option<([u8; 32], Value)>> {
+        Poll::Ready(None)
+    }
+
+    fn finish_durable_apply(&self, _key: [u8; 32], _retry: Option<Value>) {}
+}
+
+struct DurableApply<'a> {
+    policy: &'a dyn CouponPolicy,
+    key: [u8; 32],
+    retry: Option<Value>,
+}
+
+impl Drop for DurableApply<'_> {
+    fn drop(&mut self) {
+        self.policy
+            .finish_durable_apply(self.key, self.retry.take());
     }
 }
 
@@ -56,8 +79,7 @@ pub struct OnePass<'a> {
 
 impl Scheduler for OnePass<'_> {
     fn complete(&self, result: &Value) -> Result<(), Error> {
-        fixscheduler::storage::persist(result)?;
-        Ok(())
+        fixscheduler::storage::persist_completion(result)
     }
 
     /// Resolve eval using this scheduler's evaluation and placement choices.
@@ -121,25 +143,18 @@ impl Scheduler for OnePass<'_> {
         }
     }
     async fn apply_coupon(&self, input: &Value) -> Result<Value, Error> {
-        let mut attempted = BTreeSet::new();
-        fixscheduler::kernel::apply_with_fallback(
-            input,
-            &mut |advice| self.on_advice(advice),
-            async |required| {
-                let cluster = self.cluster().await?;
-                for worker in cluster.workers_with_memory(required) {
-                    if attempted.insert(worker)
-                        && let Ok(Some(coupon)) = cluster.execute(worker, 2, input, None).await
-                    {
-                        return Ok(Some(coupon));
-                    }
-                }
-                Ok(None)
-            },
-        )
-        .await
+        let coupon = self.execute_apply(input).await?;
+        self.drain_durable_applies().await?;
+        Ok(coupon)
     }
 
+    fn linear_continuations(&self) -> bool {
+        self.coupons.linear_continuations()
+    }
+
+    async fn finish_private_step(&self) -> Result<(), Error> {
+        self.drain_durable_applies().await
+    }
     /// Resolve select using this scheduler's evaluation and placement choices.
     async fn select(&self, input: &Value) -> Result<Value, Error> {
         let node = Node::select(input)?;
@@ -159,6 +174,9 @@ impl Scheduler for OnePass<'_> {
     /// Inspect local data during discovery; use Parallel's acquisition when executing.
     async fn load(&self, value: &Value) -> Result<Value, Error> {
         if self.sketch.borrow().is_some() {
+            if self.has_private_definition(value)? {
+                return core::future::pending().await;
+            }
             match storage::identify(value)? {
                 Some(value) => Ok(value),
                 None => core::future::pending().await,
@@ -192,6 +210,64 @@ impl Scheduler for OnePass<'_> {
     }
 }
 
+impl OnePass<'_> {
+    fn has_private_definition(&self, value: &Value) -> Result<bool, Error> {
+        Ok(self.coupons.linear_continuations()
+            && matches!(value.value_type(), ValueType::Thunk | ValueType::Encode)
+            && storage::private_reply(value)?.is_some())
+    }
+
+    async fn execute_apply(&self, input: &Value) -> Result<Value, Error> {
+        let mut attempted = BTreeSet::new();
+        fixscheduler::kernel::apply_with_fallback(
+            input,
+            &mut |advice| self.on_advice(advice),
+            |required| {
+                Ok(required <= worker::memory_capacity()?
+                    && storage::resident_continuation_budget(input)?.is_some())
+            },
+            async |required| {
+                let cluster = self.cluster().await?;
+                for worker in cluster.workers_with_memory(required) {
+                    if attempted.insert(worker)
+                        && let Ok(Some(coupon)) = cluster.execute(worker, 2, input, None).await
+                    {
+                        return Ok(Some(coupon));
+                    }
+                }
+                Ok(None)
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn drain_durable_applies(&self) -> Result<(), Error> {
+        while let Some((key, input)) =
+            core::future::poll_fn(|context| self.coupons.next_durable_apply(context)).await
+        {
+            let mut obligation = DurableApply {
+                policy: self.coupons,
+                key,
+                retry: Some(input),
+            };
+            match self.execute_apply(obligation.retry.as_ref().unwrap()).await {
+                Ok(coupon) => match storage::persist_hint(&coupon) {
+                    Ok(_) | Err(Error::OutOfBounds) => {}
+                    Err(error) => return Err(error),
+                },
+                Err(Error::MemoryUnavailable) => {
+                    let _ = fixscheduler::io::log(
+                        "canonicalization advice could not reserve memory for replay and retained the local result",
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+            obligation.retry = None;
+        }
+        Ok(())
+    }
+}
+
 /// Locality and output estimates for one request in the current scheduling round.
 #[derive(Default)]
 pub struct Job {
@@ -202,6 +278,7 @@ pub struct Job {
     pub memory_bytes: Option<u64>,
     pub parallel: u64,
     require_resident_operand: bool,
+    require_local: bool,
     in_flight: bool,
 }
 
@@ -216,8 +293,22 @@ fn unsigned(value: &Value) -> Result<Option<u64>, Error> {
     }
 }
 
-fn eligible(job: &Job, index: usize, worker: &Information) -> bool {
+fn resident_budget(request: &Node, local: &Worker) -> Result<Option<u64>, Error> {
+    if local.parallelism == 0 || !request.is_application()? {
+        return Ok(None);
+    }
+    Ok(
+        storage::resident_continuation_budget(request.input())?.filter(|&budget| {
+            local
+                .memory_capacity_bytes
+                .is_none_or(|capacity| budget <= capacity)
+        }),
+    )
+}
+
+fn eligible(job: &Job, index: usize, worker: &Worker) -> bool {
     worker.parallelism > 0
+        && (!job.require_local || index == 0)
         && (!job.require_resident_operand || job.present.contains_key(&index))
         && match (job.memory_bytes, worker.memory_capacity_bytes) {
             (Some(required), Some(available)) => required <= available,
@@ -225,7 +316,7 @@ fn eligible(job: &Job, index: usize, worker: &Information) -> bool {
         }
 }
 
-fn available(job: &Job, index: usize, worker: &Information) -> bool {
+fn available(job: &Job, index: usize, worker: &Worker) -> bool {
     eligible(job, index, worker)
         && match (job.memory_bytes, worker.memory_bytes) {
             (Some(required), Some(available)) => required <= available,
@@ -233,7 +324,7 @@ fn available(job: &Job, index: usize, worker: &Information) -> bool {
         }
 }
 
-pub fn candidate(job: &Job, index: usize, workers: &[Information]) -> bool {
+pub fn candidate(job: &Job, index: usize, workers: &[Worker]) -> bool {
     let worker = &workers[index];
     eligible(job, index, worker)
         && (available(job, index, worker)
@@ -251,7 +342,7 @@ pub fn candidate(job: &Job, index: usize, workers: &[Information]) -> bool {
 pub fn assign(
     root: &Node,
     jobs: &BTreeMap<Node, Job>,
-    workers: &[Information],
+    workers: &[Worker],
     assignments: &mut BTreeMap<Node, (usize, u64)>,
 ) -> Result<(), Node> {
     let mut pending = vec![(root.clone(), false)];
@@ -430,18 +521,17 @@ impl<'a> OnePass<'a> {
     }
 
     /// Connect to configured remotes and report local and remote worker information.
-    pub async fn information(&self) -> Result<Vec<Information>, Error> {
+    pub async fn information(&self) -> Result<Vec<Worker>, Error> {
         let cluster = self.cluster().await?;
         Self::worker_information(&cluster)
     }
 
-    fn worker_information(cluster: &Cluster) -> Result<Vec<Information>, Error> {
-        let mut workers = vec![Information {
-            parallelism: fixscheduler::kernel::worker::count()?.try_into()?,
-            memory_bytes: Some(fixscheduler::kernel::worker::available_memory()?),
-            memory_capacity_bytes: Some(fixscheduler::kernel::worker::memory_capacity()?),
-            ..Information::default()
-        }];
+    fn worker_information(cluster: &Cluster) -> Result<Vec<Worker>, Error> {
+        let mut workers = vec![Worker::local(
+            fixscheduler::kernel::worker::count()?.try_into()?,
+            fixscheduler::kernel::worker::available_memory()?,
+            fixscheduler::kernel::worker::memory_capacity()?,
+        )];
         workers.extend(cluster.information());
         Ok(workers)
     }
@@ -452,8 +542,9 @@ impl<'a> OnePass<'a> {
         &self,
         request: &Node,
         jobs: &BTreeMap<Node, Job>,
-        workers: &[Information],
+        workers: &[Worker],
         assignments: &BTreeMap<Node, (usize, u64)>,
+        receive: &impl Fn(&Node, &Value) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let root = request;
         let mut pending = vec![root.clone()];
@@ -498,14 +589,11 @@ impl<'a> OnePass<'a> {
             );
             let pending = Rc::new(RefCell::new(requests.into_iter()));
             let active = Rc::new(Cell::new(slots));
-            let inventory = fixscheduler::shell::capture(fixwasm::Blob::create(
-                workers[worker].data.as_flattened(),
-            ))?;
             let cluster = self.cluster().await?;
+            let destination = &workers[worker];
             for _ in 0..slots {
                 let pending = pending.clone();
                 let active = active.clone();
-                let inventory = inventory.clone();
                 let cluster = cluster.clone();
                 transfers.push(Box::pin(async move {
                     loop {
@@ -525,8 +613,22 @@ impl<'a> OnePass<'a> {
                             };
                             Some(owner)
                         };
+                        let mut names = Vec::new();
+                        if let Ok(inventory) = storage::inventory(request.input()) {
+                            names.extend(inventory.required.into_iter().filter_map(|(name, _)| {
+                                destination.has_backing(&name).then_some(name)
+                            }));
+                            names.sort_unstable();
+                        }
+                        let inventory = if names.is_empty() {
+                            None
+                        } else {
+                            Some(fixscheduler::shell::capture(fixwasm::Blob::create(
+                                names.as_flattened(),
+                            ))?)
+                        };
                         let result = cluster
-                            .execute(worker, request.code(), request.input(), Some(&inventory))
+                            .execute(worker, request.code(), request.input(), inventory.as_ref())
                             .await;
                         let coupon = match result {
                             Ok(Some(coupon)) => Some(coupon),
@@ -542,7 +644,7 @@ impl<'a> OnePass<'a> {
                             }
                         };
                         if let Some(coupon) = coupon {
-                            self.retain(&coupon)?;
+                            receive(&request, &coupon)?;
                             self.graph.complete(&request, &coupon)?;
                         } else if reservation.is_some() {
                             self.placed_locally.borrow_mut().insert(request);
@@ -622,7 +724,7 @@ impl<'a> OnePass<'a> {
     pub fn discover<F: Future<Output = Result<Value, Error>>>(
         &self,
         request: &Node,
-        workers: &[Information],
+        workers: &[Worker],
         evaluate: impl Fn() -> F,
     ) -> Result<BTreeMap<Node, Job>, Error> {
         *self.sketch.borrow_mut() = Some(BTreeMap::new());
@@ -636,8 +738,54 @@ impl<'a> OnePass<'a> {
         if let Poll::Ready(result) = result {
             result?;
         }
+        let mut resident = Vec::new();
+        for (request, job) in &mut jobs {
+            if self.has_private_definition(request.input())? {
+                job.require_local = true;
+                resident.push(request.clone());
+            } else if let Some(budget) = resident_budget(request, &workers[0])? {
+                job.require_local = true;
+                job.memory_bytes = Some(budget);
+                resident.push(request.clone());
+            }
+        }
+        if !resident.is_empty() {
+            let mut parents = BTreeMap::<_, Vec<_>>::new();
+            for (node, job) in &jobs {
+                for dependency in &job.dependencies {
+                    parents
+                        .entry(dependency.clone())
+                        .or_default()
+                        .push(node.clone());
+                }
+            }
+            while let Some(node) = resident.pop() {
+                for parent in parents.remove(&node).into_iter().flatten() {
+                    let job = jobs.get_mut(&parent).unwrap();
+                    if job.require_local {
+                        continue;
+                    }
+                    if parent.is_application()?
+                        && let Some(target) = storage::identify(parent.input())?
+                        && target.value_type() == ValueType::Object
+                        && target.data_type()? == DataType::Tree
+                        && target.len()? > 0
+                    {
+                        job.memory_bytes = unsigned(&child(&target, 0)?)?;
+                    }
+                    if eligible(job, 0, &workers[0]) {
+                        job.require_local = true;
+                        resident.push(parent);
+                    }
+                }
+            }
+        }
         for (request, job) in &mut jobs {
             if job.in_flight {
+                continue;
+            }
+            job.output_bytes = 1;
+            if job.require_local {
                 continue;
             }
             let coupon = match self.graph.completed(request)? {
@@ -646,16 +794,20 @@ impl<'a> OnePass<'a> {
                     .into_iter()
                     .next(),
             };
-            job.output_bytes = 1;
-            let input = storage::canonical_value(request.input())?.raw_handle_bytes()?;
+            let input = match storage::canonical_value(request.input()) {
+                Ok(portable) => portable.raw_handle_bytes()?,
+                Err(Error::OutOfBounds) => {
+                    job.require_local = true;
+                    job.present.insert(0, 0);
+                    if coupon.is_some() {
+                        job.cached.insert(0);
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             for (index, worker) in workers.iter().enumerate().skip(1) {
-                if worker
-                    .results
-                    .binary_search_by_key(&(request.code(), input), |task| {
-                        (task.operation, task.input)
-                    })
-                    .is_ok()
-                {
+                if worker.has_result(request.code(), input) {
                     job.cached.insert(index);
                 }
             }
@@ -682,7 +834,7 @@ impl<'a> OnePass<'a> {
                         (if index == 0 {
                             target.is_some()
                         } else {
-                            worker.data.binary_search(&root).is_ok()
+                            worker.has_backing(&root)
                         })
                         .then_some(index)
                     })
@@ -708,7 +860,7 @@ impl<'a> OnePass<'a> {
                                 if index == 0 {
                                     inventory.local.contains(name)
                                 } else {
-                                    worker.data.binary_search(name).is_ok()
+                                    worker.has_backing(name)
                                 }
                             })
                             .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
@@ -751,7 +903,8 @@ impl<'a> OnePass<'a> {
         request: &Node,
         evaluate: impl Fn() -> F,
     ) -> Result<Value, Error> {
-        self.schedule_with(request, evaluate, assign).await
+        self.schedule_with(request, evaluate, assign, |_, coupon| self.retain(coupon))
+            .await
     }
 
     pub async fn schedule_with<F: Future<Output = Result<Value, Error>>>(
@@ -761,9 +914,10 @@ impl<'a> OnePass<'a> {
         assign: impl FnOnce(
             &Node,
             &BTreeMap<Node, Job>,
-            &[Information],
+            &[Worker],
             &mut BTreeMap<Node, (usize, u64)>,
         ) -> Result<(), Node>,
+        receive: impl Fn(&Node, &Value) -> Result<(), Error>,
     ) -> Result<Value, Error> {
         let placed = self.placed_locally.borrow_mut().remove(request);
         if let Some(coupon) = self.graph.completed(request)? {
@@ -775,6 +929,9 @@ impl<'a> OnePass<'a> {
         }
         let workers = self.information().await?;
         if workers.iter().skip(1).all(|worker| worker.parallelism == 0) {
+            return execution.await;
+        }
+        if resident_budget(request, &workers[0])?.is_some() {
             return execution.await;
         }
         let jobs = self.discover(request, &workers, &evaluate)?;
@@ -795,7 +952,7 @@ impl<'a> OnePass<'a> {
                 "memory admission rejected{application}: no eligible worker (largest advertised capacity {capacity} bytes)"
             )));
         }
-        let dispatch = self.dispatch(request, &jobs, &workers, &assignments);
+        let dispatch = self.dispatch(request, &jobs, &workers, &assignments, &receive);
         if assignments
             .get(request)
             .is_some_and(|(worker, _)| *worker != 0)

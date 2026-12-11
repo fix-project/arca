@@ -53,12 +53,28 @@ pub unsafe fn map_region(data: *mut u8, size: usize, mode: u32) -> Option<usize>
     if accounted && mode == __MODE_read_write {
         crate::memory::mapping(address, size, true);
     }
-    let mapped = unsafe { arca_compat_mmap(data.cast(), size, mode) };
+    let unmapping = accounted && mode == __MODE_none;
+    let span = if unmapping {
+        let start = address % SLOT_SIZE;
+        if start == 0 {
+            SLOT_SIZE
+        } else {
+            let end = start + size;
+            let alignment = [1 << 30, 1 << 21]
+                .into_iter()
+                .find(|&span| start.div_ceil(span) < end.div_ceil(span))
+                .unwrap_or(4096);
+            end.next_multiple_of(alignment) - start
+        }
+    } else {
+        size
+    };
+    let mapped = unsafe { arca_compat_mmap(data.cast(), span, mode) };
     if mapped < 0 {
         return None;
     }
-    assert_eq!(mapped as usize, size);
-    if accounted && mode == __MODE_none {
+    assert_eq!(mapped as usize, span);
+    if unmapping {
         crate::memory::unmap(address, size);
     }
     Some(size)

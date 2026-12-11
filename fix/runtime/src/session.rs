@@ -5,14 +5,153 @@ use crate::{
     user_scheduler_driver::{self, Outcome, RepositoryServices},
 };
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     string::String,
     sync::Arc,
     vec::Vec,
 };
+use common::protocol::control::{
+    ActiveEvaluation, EvaluationIdentity, EvaluationOperation, EvaluationOutcome, EvaluationPhase,
+    EvaluationState, EvaluationStep, EvaluationTask,
+};
+use core::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 use kernel::kthread::{KCondvar, KMutex};
 
 type Result = core::result::Result<Outcome, String>;
+
+pub(crate) struct Scheduling {
+    scheduler: [u8; 32],
+    sequence: u64,
+    started: Duration,
+}
+
+type Root = ([u8; 32], EvaluationOperation);
+
+struct Activity {
+    started: Duration,
+    requests: BTreeMap<u64, Option<Root>>,
+}
+
+static SCHEDULING: KMutex<BTreeMap<[u8; 32], Activity>> = KMutex::new(BTreeMap::new());
+
+impl Scheduling {
+    fn start(storage: &dyn Storage, fields: &[Handle]) -> Option<Self> {
+        let [_, scheduler, mode, input] = fields else {
+            return None;
+        };
+        let mode = Blob::try_from(*mode)
+            .ok()
+            .and_then(|mode| storage.get_blob(mode).ok());
+        let operation = match mode.as_deref() {
+            Some(b"serve") => return None,
+            Some(b"eval") => Some(EvaluationOperation::Evaluate),
+            Some(b"think") => Some(EvaluationOperation::Think),
+            Some(b"force") => Some(EvaluationOperation::Force),
+            Some(b"apply") => Some(EvaluationOperation::Apply),
+            Some(b"select") => Some(EvaluationOperation::Select),
+            _ => None,
+        };
+        Some(Self::start_scope(
+            *scheduler.as_bytes(),
+            operation.map(|operation| (*input.as_bytes(), operation)),
+        ))
+    }
+
+    pub(crate) fn start_scope(scheduler: [u8; 32], root: Option<Root>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let activity = Self {
+            scheduler,
+            sequence: NEXT.fetch_add(1, Ordering::Relaxed),
+            started: kernel::tsc::read(),
+        };
+        SCHEDULING
+            .lock()
+            .entry(scheduler)
+            .or_insert_with(|| Activity {
+                started: activity.started,
+                requests: BTreeMap::new(),
+            })
+            .requests
+            .insert(activity.sequence, root);
+        activity.event(EvaluationPhase::ScheduleStarted { root });
+        activity
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.sequence
+    }
+
+    fn task(id: [u8; 32]) -> EvaluationTask {
+        EvaluationTask {
+            id,
+            name: "scheduler".into(),
+            operation: Some(EvaluationOperation::Schedule),
+            ..EvaluationTask::default()
+        }
+    }
+
+    pub(crate) fn report(node: [u8; 16], now: Duration, tasks: &mut Vec<ActiveEvaluation>) {
+        for (&id, activity) in SCHEDULING.lock().iter() {
+            let parent = EvaluationIdentity {
+                node,
+                id,
+                operation: EvaluationOperation::Schedule,
+            };
+            let roots: BTreeSet<_> = activity.requests.values().flatten().copied().collect();
+            for row in tasks.iter_mut() {
+                if let Some(operation) = row.task.operation
+                    && roots.contains(&(row.task.id, operation))
+                {
+                    row.parents.push(parent);
+                }
+            }
+            tasks.push(ActiveEvaluation {
+                node,
+                location: Vec::new(),
+                task: Self::task(id),
+                elapsed_ns: now.saturating_sub(activity.started).as_nanos() as u64,
+                state: EvaluationState::Running,
+                parents: Vec::new(),
+                progress: None,
+                anonymous: false,
+                memory: None,
+            });
+        }
+    }
+
+    fn event(&self, phase: EvaluationPhase) {
+        kernel::host::os::evaluation_step(EvaluationStep {
+            node: None,
+            sequence: self.sequence,
+            location: Vec::new(),
+            task: Self::task(self.scheduler),
+            phase,
+        });
+    }
+}
+
+impl Drop for Scheduling {
+    fn drop(&mut self) {
+        {
+            let mut activities = SCHEDULING.lock();
+            if let Some(activity) = activities.get_mut(&self.scheduler) {
+                activity.requests.remove(&self.sequence);
+                if activity.requests.is_empty() {
+                    activities.remove(&self.scheduler);
+                }
+            }
+        }
+        self.event(EvaluationPhase::Finished {
+            elapsed_ns: kernel::tsc::read().saturating_sub(self.started).as_nanos() as u64,
+            outcome: EvaluationOutcome::Stopped,
+            bytes: None,
+        });
+    }
+}
+
 struct Reply {
     value: KMutex<Option<Result>>,
     ready: KCondvar,
@@ -80,7 +219,16 @@ impl Scheduler {
         let callable = *fields
             .get(1)
             .ok_or("privileged combination needs a callable")?;
-        let scheduler = match crate::api::resolve(storage.repository(), &self.scheduler).ok() {
+        let _activity = Scheduling::start(storage, &fields);
+        let resolve = |name: &str| {
+            let bytes = storage
+                .resolve_name(name)
+                .map_err(|error| alloc::format!("{error}"))?;
+            storage.identify(&bytes).map_err(|error| {
+                alloc::format!("could not resolve session program {name}: {error:?}")
+            })
+        };
+        let scheduler = match resolve(&self.scheduler).ok() {
             Some(scheduler)
                 if storage
                     .equals(callable, scheduler)

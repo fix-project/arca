@@ -1,6 +1,6 @@
 use crate::protocol::control::{
-    EvaluationPhase, EvaluationSnapshot, EvaluationStep, EvaluationTask, MachineProgress,
-    RemoteAvailability, location_path,
+    EvaluationOperation, EvaluationPhase, EvaluationSnapshot, EvaluationStep, EvaluationTask,
+    MachineProgress, RemoteAvailability, location_path,
 };
 use std::{
     cell::Cell,
@@ -13,6 +13,7 @@ use std::{
 };
 
 static DISPLAY: OnceLock<Mutex<Option<Weak<Mutex<Evaluation>>>>> = OnceLock::new();
+static TRACE: AtomicBool = AtomicBool::new(false);
 static SUMMARIZE: AtomicBool = AtomicBool::new(false);
 static ABBREVIATE: AtomicBool = AtomicBool::new(true);
 
@@ -22,6 +23,10 @@ pub fn abbreviate(enabled: bool) {
 
 pub fn abbreviating() -> bool {
     ABBREVIATE.load(Ordering::Relaxed)
+}
+
+pub fn trace(enabled: bool) {
+    TRACE.store(enabled, Ordering::Relaxed);
 }
 
 pub fn summarize(enabled: bool) {
@@ -203,7 +208,9 @@ impl Progress {
             return Self(None);
         }
         let label = clean(&label.into());
-        line(format!("START {label}"));
+        if TRACE.load(Ordering::Relaxed) {
+            line(format!("START {label}"));
+        }
         Self(Some(Activity {
             label,
             started: Instant::now(),
@@ -230,10 +237,12 @@ impl Progress {
             .evaluation
             .as_ref()
             .map(|state| state.lock().unwrap());
-        line(format!(
-            "{outcome} {} ({elapsed:.2}s{detail})",
-            activity.label
-        ));
+        if TRACE.load(Ordering::Relaxed) {
+            line(format!(
+                "{outcome} {} ({elapsed:.2}s{detail})",
+                activity.label
+            ));
+        }
         if let Some(mut evaluation) = evaluation {
             evaluation.closed = true;
             if SUMMARIZE.load(Ordering::Relaxed) {
@@ -263,13 +272,17 @@ pub fn observing_evaluation() -> bool {
     advised().is_some()
 }
 
+pub fn display_task_name(task: &EvaluationTask) -> String {
+    if abbreviating() && !task.name.is_empty() {
+        clean(&task.name)
+    } else {
+        task_name(&task.id)
+    }
+}
+
 fn task_title(task: &EvaluationTask) -> String {
     let title = if task.title.is_empty() {
-        if abbreviating() && !task.name.is_empty() {
-            task.name.clone()
-        } else {
-            task_name(&task.id)
-        }
+        display_task_name(task)
     } else {
         task.title.clone()
     };
@@ -588,7 +601,8 @@ fn update_machine(machines: &mut BTreeMap<String, MachineDisplay>, mut stats: Ma
         }
         _ => None,
     };
-    if !stats.location.is_empty()
+    if TRACE.load(Ordering::Relaxed)
+        && !stats.location.is_empty()
         && let Some((success, result)) = connection
     {
         if !matches!(
@@ -602,7 +616,8 @@ fn update_machine(machines: &mut BTreeMap<String, MachineDisplay>, mut stats: Ma
             if success { "END" } else { "FAILED" }
         ));
     }
-    if matches!(stats.availability, Some(RemoteAvailability::Connecting))
+    if TRACE.load(Ordering::Relaxed)
+        && matches!(stats.availability, Some(RemoteAvailability::Connecting))
         && !matches!(
             machine.stats.availability,
             Some(RemoteAvailability::Connecting)
@@ -653,11 +668,16 @@ fn update_machine(machines: &mut BTreeMap<String, MachineDisplay>, mut stats: Ma
 }
 
 pub fn evaluation_step(step: EvaluationStep) {
+    if step.task.operation == Some(EvaluationOperation::Schedule) {
+        return;
+    }
     if let EvaluationPhase::Log(message) = &step.phase {
         let _ = write_stderr(message.as_bytes());
         return;
     }
-    if let Some(state) = advised() {
+    if TRACE.load(Ordering::Relaxed)
+        && let Some(state) = advised()
+    {
         let state = state.lock().unwrap();
         if !state.closed {
             log_step(&state, step);
@@ -696,6 +716,9 @@ fn log_step(state: &Evaluation, step: EvaluationStep) {
             ));
         }
         EvaluationPhase::Log(_) => unreachable!(),
+        EvaluationPhase::Progress { .. }
+        | EvaluationPhase::Memory(_)
+        | EvaluationPhase::ScheduleStarted { .. } => (),
     }
 }
 

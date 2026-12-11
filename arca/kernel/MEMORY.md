@@ -61,21 +61,22 @@ segment using its linked address. Segment addresses and lengths are linker const
 resident pages. Overlapping segment boundaries may be charged twice. Generated
 Wasm instance storage additionally charges `M(A(instance_size))`.
 
-Each scratch/table/handle-arena region records its charged high-water extent.
-These extents follow Shell allocation calls and survive continuation capture.
+Each scratch, table, and handle-arena region records its charged extent.
+Capture preserves the extent of each live mapping except the handle arena. Clearing a memory slot
+removes its page tables and resets its extent to zero.
 They contain no information obtained from page tables.
 
 | Operation | Charge or refund | Basis |
 | --- | --- | --- |
 | First mapping beyond the charged extent | `P` per newly mapped page plus the increase in `H` over the extent | Backing and deterministic bookkeeping above. |
 | Mapping a page within an already charged extent | `P` | Backing **S**; its bookkeeping remains charged. |
-| Successful explicit unmap | Refund `P` per removed page | Backing release **S**; bookkeeping remains charged. |
+| Successful whole-slot unmap | Refund `H` for the former extent and `P` per owned backing page | The Shell clears the slot at its page-table roots. |
 | Failed unmap | No refund | The old mapping remains live. |
 | Wasm memory allocation/growth | Apply the mapping contract to the new byte range | Declared pages and page size **S**; maximum size checked **B**. |
 | Funcref table allocation/growth | Apply the mapping contract to its rounded element bytes | Element count/width **S**; maximum checked **B**. |
-| Blob/Tree attachment | Release replaced backing, then apply the mapping contract to the attachment's logical byte length | Blob length or `32 * child_count` **S**. Attachment backing is charged in full. |
-| Detach with copy | Keep the backing charge; the region becomes scratch state | No CoW discount and no release. |
-| Detach without copy | Release backing as an explicit unmap | Bookkeeping persists. |
+| Blob/Tree attachment | Release replaced backing, then charge the increase in `H` over the extent for the attachment's logical byte length | Blob length or `32 * child_count` **S**. The attached object keeps its own backing charge. |
+| Detach with copy | `P` per page of the attached length; the region becomes scratch state | No CoW discount. |
+| Detach without copy | Clear the memory slot and refund its mapping charges | An attached object keeps its own backing charge. |
 
 Source: [Wasm memory and table operations](../../fix/shell/src/rt.rs),
 [attachment and detach](../../fix/shell/src/shell.rs).
@@ -85,7 +86,9 @@ Source: [Wasm memory and table operations](../../fix/shell/src/rt.rs),
 Handle-arena capacity grows in blocks of 128 slots: one 4096-byte page of
 32-byte handles (**S/B**). Each block charges `128D` and its mapping cost. The
 initial arena page is covered by startup. Closing and reusing a slot do not grow
-capacity or refund its backing or free-slot bookkeeping.
+capacity or refund its backing or free-slot bookkeeping. Capture shrinks the
+arena to the page after the highest open slot, keeping at least one page, and
+refunds the removed pages' mapping and block charges.
 
 | Fix API operation | Additional charge | Lifetime and basis |
 | --- | --- | --- |
@@ -114,16 +117,16 @@ Sources: [descriptor capacity](../../fix/shell/src/descriptors.rs),
 | Effect, eval, call/return continuation | Shell `W`, plus runtime `W` while processing each effect | Request/response bookkeeping **E**. |
 | Advice | With `C = A(key_length) + A(payload_length)`, Shell `W + C` and runtime `C + (2C + R) + (C + 4R)` | Runtime working buffers, observer buffers, and scheduler delivery backing. Lengths **S**, allocation coverage **E**. |
 | Non-inline Blob read | Shell `W + A(requested_bytes)` and runtime `A(requested_bytes)` | Requested byte count **S**; buffer coverage **E**. |
-| Blob attachment | Runtime `M(blob_length)`, in addition to the resulting Shell mapping charge | Temporary backing/transfer coverage **E**. |
-| Tree attachment | Runtime `M(32 * child_count)`, plus resulting Shell mapping charge | Handle bytes **S**; temporary coverage **E**. |
 | Tree element fetch | Runtime `P` | Temporary bookkeeping **E**. |
 
 Shell temporary charges remain live while their API call is suspended and are
 released when it returns. Runtime working charges end after processing the
 request. Advice also charges for published data that observers may retain after
 the effect returns. The invocation counts this allowance for each event,
-independently of whether an observer is present. The reservation transfers the
-corresponding credit to the advice observers and the scheduler. Advice is
+independently of whether an observer is present. The reservation transfers
+`2C + R` to the advice observers and `C + 4R` to the delivered event, which
+keeps it while stored. Inline Blob fields add no backing. An event already in
+storage releases its credit. Advice is
 recorded while the application runs and is delivered to the scheduler before
 its result.
 
@@ -133,38 +136,22 @@ Internal Arca continuations transfer execution state while implementing a Fix
 API call. They do not create an additional program-visible copy of every mapped
 page and receive no separate full-process charge.
 
-For program-visible capture, the Shell supplies a serialization allowance built
-from its allocation contracts. Let:
+Program-visible capture charges the application 65536 bytes for the capture
+record, `A(128) + R` per attachment record, and `A(32n) + R` for a nonempty list
+of `n` attachments (**E**). The capture backing retains the credit for the
+saved frame and the new metadata. The invocation releases `I` when it ends.
+Read-only attachments refer to existing backing. Promoted local objects carry
+their own backing credit.
 
-- `T(n) = A(32n) + R` for nonempty Trees, and zero for an empty Tree;
-- `B(n) = T(2) + A(n) + R` when `n > 30`, and `T(2)` otherwise;
-- `N = 2*T(2) + T(512)`.
+The saved application budget records the live frame charges at capture, less
+`I`. Each resumption uses that budget and pays its own `I`. Captured data retains
+its credit for as long as the backing remains live.
 
-A known mapped range contributes `L * (B(P) + T(3))` for its logical leaves and
-`U * (N + T(3))` for the 2 MiB and 1 GiB prefixes covered by its declared range.
-The root contributes `N`. Prefix counts come from range endpoints. Scratch
-release removes leaf contributions; historical table-node allowances persist.
-Metadata allowances use at most two non-root nodes per possible logical page.
-These are structural upper counts; bytes per record and allocation coverage
-remain **E**. Regions can deliberately contribute overlapping upper bounds.
+Checkpoint encoding runs when the stored checkpoint is demanded. The capture
+charge does not depend on traversing the page tables or estimating serialized
+size.
 
-Read-only attachments and local objects are promoted or retained by handle;
-they do not require another encoded copy of their backing. Their mapping
-bookkeeping remains in the frame allowance. The handle arena and scratch
-regions retain their declared mapping/serialization allowances.
-
-Capture charges the native frame allowance, its encoded allowance, and 65536
-for budget serialization and container overhead (**E**). The serialized budget
-contains a Boolean and two pointer-width counts; on x86-64 their postcard values
-fit within 21 bytes (**B**). No mapping ledger is serialized in that budget.
-The saved budget excludes the new checkpoint charge and `I`; resumption charges
-its own `I`. Successive internal effects and resumes do not accumulate copies
-of predecessor checkpoint charges.
-
-Encoding a checkpoint reads the captured state to serialize it. That operation
-is separate from accounting: no page-table traversal estimates the charge.
-
-Sources: [Shell capture allowance](../../fix/shell/src/memory.rs),
+Sources: [capture accounting](../../fix/runtime/src/runtime/arca.rs),
 [capture and replay](../../fix/runtime/src/runtime/arca/continuation.rs),
 [checkpoint encoding](../../fix/runtime/src/runtime/arca/checkpoint.rs).
 

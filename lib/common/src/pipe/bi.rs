@@ -82,6 +82,15 @@ impl<D: DoorBell> ReadHalf<D> {
 }
 
 impl<D: DoorBell> WriteHalf<D> {
+    pub fn try_write_all(&mut self, data: &[u8]) -> Result<()> {
+        self.tx.as_mut().unwrap().try_write_all(data)?;
+        if !data.is_empty() {
+            self.pending = true;
+            self.flush();
+        }
+        Ok(())
+    }
+
     pub fn write(&mut self, data: &[u8]) -> Result<usize> {
         let res = self.write_deferred(data);
         self.flush();
@@ -270,6 +279,31 @@ mod tests {
         assert_eq!(q.read(&mut buf), Err(Error::Closed));
         assert!(q.can_write());
         assert_eq!(q.write(b"x"), Err(Error::Closed));
+    }
+
+    #[test]
+    fn a_full_pipe_does_not_accept_a_partial_frame() {
+        let (p, q) = pipe(
+            8,
+            TestDoorBell::new(),
+            TestDoorBell::new(),
+            TestDoorBell::new(),
+            TestDoorBell::new(),
+        );
+        let (_, mut writer) = p.split();
+        let (mut reader, _) = q.split();
+        assert_eq!(writer.try_write_all(b"first"), Ok(()));
+        assert_eq!(
+            writer.try_write_all(b"second"),
+            Err(crate::pipe::Error::WouldBlock)
+        );
+        let mut bytes = [0; 8];
+        assert_eq!(reader.read(&mut bytes), Ok(5));
+        assert_eq!(&bytes[..5], b"first");
+        assert_eq!(writer.try_write_all(b"second"), Ok(()));
+        let first = reader.read(&mut bytes).unwrap();
+        assert_eq!(reader.read(&mut bytes[first..]), Ok(6 - first));
+        assert_eq!(&bytes[..6], b"second");
     }
 
     #[test]

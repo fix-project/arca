@@ -5,6 +5,36 @@ load("@rules_python//python:defs.bzl", "py_binary")
 
 fix_jobs(name = "fix-jobs", build_setting_default = 0)
 
+config_setting(
+    name = "no_memory_accounting",
+    define_values = {"fix_memory_accounting": "off"},
+)
+
+config_setting(
+    name = "no_coupon_collection",
+    define_values = {"fix_coupon_collection": "off"},
+)
+
+config_setting(
+    name = "no_machine_names",
+    define_values = {"fix_machine_names": "off"},
+)
+
+config_setting(
+    name = "no_continuation_serialization",
+    define_values = {"fix_continuation_serialization": "off"},
+)
+
+config_setting(
+    name = "no_lazy_serialization",
+    define_values = {"fix_lazy_serialization": "off"},
+)
+
+config_setting(
+    name = "no_user_scheduler",
+    define_values = {"fix_user_scheduler": "off"},
+)
+
 exports_files([
     "cc.bzl",
     "fix.bzl",

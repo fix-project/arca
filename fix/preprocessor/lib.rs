@@ -21,6 +21,17 @@ pub enum Import {
     },
 }
 
+pub fn is_binding_name(name: &str) -> bool {
+    !name.chars().all(|ch| ch.is_ascii_digit())
+        && name.split('/').all(|component| {
+            !component.is_empty()
+                && !component.contains("--")
+                && component
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        })
+}
+
 pub struct Preprocessor<'a> {
     characters: Peekable<Chars<'a>>,
 }
@@ -129,7 +140,7 @@ impl<'a> Preprocessor<'a> {
                                     break;
                                 }
                                 let before = self.characters.clone();
-                                let name = self.identifier();
+                                let name = self.binding_name();
                                 self.spacing()?;
                                 if !name.is_empty() && self.characters.next_if_eq(&'=').is_some() {
                                     if name.chars().all(|ch| ch.is_ascii_digit()) {
@@ -158,7 +169,7 @@ impl<'a> Preprocessor<'a> {
                     output.push_str(&expand_import(&import)?);
                 }
                 '$' => {
-                    let name = self.identifier();
+                    let name = self.binding_name();
                     if name.is_empty() {
                         return Err(String::from("expected binding name"));
                     }
@@ -179,6 +190,15 @@ impl<'a> Preprocessor<'a> {
                 break;
             }
             name.push(self.characters.next().unwrap());
+        }
+        name
+    }
+
+    fn binding_name(&mut self) -> String {
+        let mut name = self.identifier();
+        while self.characters.next_if_eq(&'/').is_some() {
+            name.push('/');
+            name.push_str(&self.identifier());
         }
         name
     }

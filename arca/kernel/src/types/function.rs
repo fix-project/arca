@@ -47,10 +47,51 @@ impl Function {
         self.data.args.iter()
     }
 
+    pub(crate) fn visit_page_allocations(
+        extra: &[Value],
+        visit: &mut dyn FnMut(usize, usize) -> bool,
+    ) {
+        let mut pending: Vec<_> = extra.iter().collect();
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::Page(page) => {
+                    let address = page.inner().as_ptr();
+                    if crate::vm::ka2pa(address) != SharedPage::zero_address() {
+                        visit(address as usize, page.len());
+                    }
+                }
+                Value::Table(table) => table.inner().visit_allocations(visit),
+                Value::Tuple(tuple) => pending.extend(tuple.inner().iter()),
+                Value::Function(function) => {
+                    function.inner().visit_frame_pages(visit, &mut pending)
+                }
+                Value::Null(_) | Value::Word(_) | Value::Blob(_) => {}
+            }
+        }
+    }
+
+    fn visit_frame_pages<'a>(
+        &'a self,
+        visit: &mut dyn FnMut(usize, usize) -> bool,
+        pending: &mut Vec<&'a Value>,
+    ) {
+        match self.definition() {
+            Definition::Arcane(arca) => {
+                arca.mappings().inner().visit_allocations(visit);
+                pending.extend(arca.descriptors().iter());
+            }
+            Definition::Symbolic(value) => pending.push(value),
+        }
+        pending.extend(self.arguments());
+    }
+
     pub fn force_with_memory(
         self,
         memory: &mut crate::memory::Budget,
     ) -> Result<Value, crate::memory::Exhausted> {
+        if !crate::memory::ACCOUNTING_ENABLED {
+            return Ok(self.force_on(&mut CPU.borrow_mut()));
+        }
         let mut function = self;
         loop {
             let result = function.force_on_with_memory(&mut CPU.borrow_mut(), Some(memory));
@@ -302,6 +343,7 @@ impl Function {
                         }
                         ControlFlow::Break(Action::Capture) => {
                             let (mut original, cpu) = arca.unload_with_cpu();
+                            original.share_page_tables();
                             let mut snapshot = original.clone();
                             snapshot.registers_mut()[Register::RAX] =
                                 -(arcane::__ERR_interrupted as i64) as u64;

@@ -228,7 +228,7 @@ import!(fix_collector_create_tag(exchange, slot: u32) -> u32 {
     if !author.same_encoding(&Tree::empty().into()) {
         return None;
     }
-    exchange.insert(tree.tag_descriptor().into())
+    exchange.insert(exchange.storage.tag_tree(tree).into())
 });
 
 import!(fix_collector_create_tag_unchecked(exchange, slot: u32) -> u32 {
@@ -236,7 +236,7 @@ import!(fix_collector_create_tag_unchecked(exchange, slot: u32) -> u32 {
     if tree.is_empty() {
         return None;
     }
-    exchange.insert(tree.tag_descriptor().into())
+    exchange.insert(exchange.storage.tag_tree(tree).into())
 });
 
 import!(fix_collector_create_application_thunk(exchange, slot: u32) -> u32 {

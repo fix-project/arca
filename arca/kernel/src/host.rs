@@ -94,6 +94,46 @@ pub fn memclr(region: *mut [u8]) {
 }
 
 pub mod os {
+    use common::protocol::control::EvaluationCounters;
+
+    static EVALUATION_COUNTERS: common::util::initcell::OnceLock<&'static EvaluationCounters> =
+        common::util::initcell::OnceLock::new();
+    static EVALUATION_STATUS: common::util::initcell::OnceLock<
+        Option<KMutex<crate::pipe::HostPipe>>,
+    > = common::util::initcell::OnceLock::new();
+
+    pub fn initialize_evaluation_counters() {
+        EVALUATION_COUNTERS.get_or_init(|| {
+            use common::protocol::control::Request;
+            let counters = alloc::boxed::Box::leak(alloc::boxed::Box::new_in(
+                EvaluationCounters::default(),
+                common::BuddyAllocator,
+            ));
+            let offset = common::BuddyAllocator.to_offset(counters);
+            let _ = crate::pipe::HOST
+                .get()
+                .unwrap()
+                .request(&Request::EvaluationCounters { offset });
+            counters
+        });
+        EVALUATION_STATUS.get_or_init(|| {
+            match crate::pipe::HOST
+                .get()
+                .unwrap()
+                .request(&control::Request::EvaluationStatusPipe)
+            {
+                control::Response::Pipe(pipe) => {
+                    Some(KMutex::new(unsafe { super::get_pipe(pipe) }))
+                }
+                _ => None,
+            }
+        });
+    }
+
+    pub fn evaluation_counters() -> Option<&'static EvaluationCounters> {
+        EVALUATION_COUNTERS.get().copied()
+    }
+
     pub fn node_identity() -> [u8; 16] {
         match crate::pipe::HOST
             .get()
@@ -115,11 +155,21 @@ pub mod os {
         }
     }
 
-    pub fn evaluation_step(step: common::protocol::control::EvaluationStep) {
-        let _ = crate::pipe::HOST
+    pub fn system_cpu_time() -> Option<u64> {
+        match crate::pipe::HOST
             .get()
             .unwrap()
-            .request(&common::protocol::control::Request::EvaluationStep(step));
+            .request(&common::protocol::control::Request::SystemCpuTime)
+        {
+            common::protocol::control::Response::SystemCpuTime(value) => value,
+            _ => None,
+        }
+    }
+
+    pub fn evaluation_step(step: common::protocol::control::EvaluationStep) {
+        let _ = crate::pipe::HOST.get().unwrap().request(
+            &common::protocol::control::Request::EvaluationStep(Box::new(step)),
+        );
     }
 
     pub fn observe_evaluation() -> bool {
@@ -133,9 +183,31 @@ pub mod os {
     }
 
     pub fn evaluation_progress(snapshot: common::protocol::control::EvaluationSnapshot) {
+        if let Some(Some(pipe)) = EVALUATION_STATUS.get() {
+            let _ = pipe
+                .lock()
+                .send(&control::EvaluationStatus::Snapshot(snapshot));
+            return;
+        }
         let _ = crate::pipe::HOST.get().unwrap().request(
             &common::protocol::control::Request::EvaluationProgress(snapshot),
         );
+    }
+
+    pub fn report_activity(
+        sample_ns: u64,
+        id: [u8; 32],
+        task: Option<common::protocol::control::ActiveEvaluation>,
+    ) {
+        if let Some(Some(pipe)) = EVALUATION_STATUS.get()
+            && let Some(mut pipe) = pipe.try_lock()
+        {
+            pipe.try_send(&control::EvaluationStatus::Activity {
+                sample_ns,
+                id,
+                task: task.map(Box::new),
+            });
+        }
     }
 
     pub fn sleep(milliseconds: u64) {

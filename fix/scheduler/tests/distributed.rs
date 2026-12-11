@@ -28,6 +28,10 @@ fn seed(directory: &Path, scheduler: &str) -> Repository {
         .arg(format!("advisor={}", fixture(env!("ADVISOR")).display()))
         .arg(format!("fanout={}", fixture(env!("FANOUT")).display()))
         .arg(format!("work={}", fixture(env!("WORK")).display()))
+        .arg(format!(
+            "continuation={}",
+            fixture(env!("CONTINUATION")).display()
+        ))
         .current_dir(directory)
         .output()
         .unwrap();
@@ -504,6 +508,100 @@ fn remote_evaluation_requires_trust_and_returns_a_coupon_for_the_original_input(
 }
 
 #[test]
+fn delegated_resumption_loads_the_continuation_payload() {
+    let directory =
+        std::env::temp_dir().join(format!("fix-delegated-resume-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let _cleanup = Directory(directory.clone());
+    let agent = Agent::new(&directory.join("agent"), 119);
+    let source_dir = directory.join("source");
+    let worker_dir = directory.join("worker");
+    seed(&source_dir, env!("DISTRIBUTED"));
+    seed(&worker_dir, env!("PARALLEL"));
+    let compiler = std::fs::read_to_string(source_dir.join(".fix/trust")).unwrap();
+    for path in [&source_dir, &worker_dir] {
+        configuration(&path.join("user"), &agent, &compiler, &[]);
+        sign_seed(path, &agent, true);
+    }
+    let open = |path: &Path| {
+        Repository::open(path.join(".fix").to_str().unwrap())
+            .unwrap()
+            .with_policy(Policy {
+                authorized_keys: agent.public_keys.clone(),
+                ..Policy::default()
+            })
+    };
+    let source = open(&source_dir);
+    let worker = open(&worker_dir);
+    let number = |value: u64| Handle::from(Blob::literal(&value.to_le_bytes()).unwrap());
+    let limit = number(256 << 20);
+    let capture = source
+        .create_tree(&[limit, source.read_label("continuation").unwrap(), number(0)])
+        .unwrap();
+    let captured = Command::new(fixture(env!("FIX")))
+        .args([
+            "--config",
+            "memory=4096",
+            "--config",
+            "jobs=1",
+            "plumbing",
+            "call",
+        ])
+        .arg(Handle::from(capture).to_string())
+        .current_dir(&source_dir)
+        .env("SSH_AUTH_SOCK", &agent.socket)
+        .env("FIX_CONFIG_DIR", source_dir.join("user"))
+        .env_remove("FIX_TRUST")
+        .env_remove("FIX_UNSIGNED")
+        .env_remove("BUILD_WORKSPACE_DIRECTORY")
+        .output()
+        .unwrap();
+    let fields = source.read_tree(returned(&source, captured)).unwrap();
+    assert!(fields[0].same_encoding(&number(123)));
+    let continuation = Tree::try_from(fields[1]).unwrap();
+    assert!(continuation.is_tag());
+    let fields = source.read_tree(continuation).unwrap();
+    let payload = fixhandle::Ref::try_from(fields[1])
+        .unwrap()
+        .object_descriptor();
+    assert!(source.has_backing(payload).unwrap());
+    assert!(!worker.has_backing(payload).unwrap());
+
+    let application = source
+        .create_tree(&[limit, continuation.into(), number(41)])
+        .unwrap();
+    let input: Handle = application.into_ref().application().strict().into();
+    let request: Handle = source
+        .create_tree(&[
+            limit,
+            source.read_label("scheduler").unwrap(),
+            Blob::literal(b"eval").unwrap().into(),
+            input,
+        ])
+        .unwrap()
+        .into();
+    let (_worker, address) = start_worker(&worker_dir, &agent, 2, 2048);
+    let output = run_with_jobs(
+        &source_dir,
+        &agent,
+        request,
+        Some(("worker", &format!("tcp://{address}"))),
+        0,
+    );
+    let diagnostics = String::from_utf8_lossy(&output.stderr).into_owned();
+    let result = returned(&source, output);
+    assert!(result.is_tag(), "{diagnostics}");
+    let claim = source.read_tree(result).unwrap()[1];
+    let claim = fixhandle::TreeRef::try_from(claim)
+        .unwrap()
+        .object_descriptor();
+    let claim = source.read_tree(claim).unwrap();
+    assert!(claim[1].same_encoding(&input), "{diagnostics}");
+    assert!(claim[2].same_encoding(&number(42)), "{diagnostics}");
+    assert!(worker.has_backing(payload).unwrap(), "{diagnostics}");
+}
+
+#[test]
 fn schedulers_evaluate_with_only_one_resource_eligible_node() {
     let directory = std::env::temp_dir().join(format!("fix-placement-{}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
@@ -521,7 +619,7 @@ fn schedulers_evaluate_with_only_one_resource_eligible_node() {
     );
     sign_seed(&worker_dir, &worker_agent, true);
     let (_worker, address) = start_worker(&worker_dir, &worker_agent, 2, 2048);
-    for (index, scheduler) in [(0u64, env!("ONEPASS")), (1u64, env!("HINT"))] {
+    for (index, scheduler) in [(0u64, env!("ONEPASS")), (1, env!("HINT"))] {
         let source_dir = directory.join(format!("source-{index}"));
         seed(&source_dir, scheduler);
         configuration(
@@ -747,7 +845,6 @@ fn selection_loads_backing_created_after_the_peer_inventory() {
             Blob::literal(&(256u64 << 20).to_le_bytes()).unwrap().into(),
             coordinator.read_label("scheduler").unwrap(),
             Blob::literal(b"eval").unwrap().into(),
-            coordinator.read_label("collector").unwrap(),
             input,
         ])
         .unwrap();
@@ -776,6 +873,86 @@ fn selection_loads_backing_created_after_the_peer_inventory() {
     let fields = coordinator.read_tree(claim).unwrap();
     assert!(fields[1].same_encoding(&input));
     assert!(fields[2].same_encoding(&selected));
+}
+
+#[test]
+fn force_returns_the_original_claim_with_a_cached_intermediate_and_a_remote() {
+    let directory =
+        std::env::temp_dir().join(format!("fix-force-placement-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let _cleanup = Directory(directory.clone());
+    let source_dir = directory.join("source");
+    let worker_dir = directory.join("worker");
+    let source = seed(&source_dir, env!("HINT"));
+    seed(&worker_dir, env!("HINT"));
+    let agent = Agent::new(&directory.join("agent"), 142);
+    let compiler = std::fs::read_to_string(source_dir.join(".fix/trust")).unwrap();
+    for path in [&source_dir, &worker_dir] {
+        configuration(&path.join("user"), &agent, &compiler, &[]);
+        sign_seed(path, &agent, true);
+    }
+    let source = source.with_policy(Policy {
+        authorized_keys: agent.public_keys.clone(),
+        ..Policy::default()
+    });
+    let expected: Handle = source.create_blob(&[37; 64]).unwrap().into_ref().into();
+    let middle = fixhandle::Ref::try_from(expected).unwrap().identification();
+    let index = Blob::literal(&0u64.to_le_bytes()).unwrap().into();
+    let limits = Blob::literal(&(1u64 << 30).to_le_bytes()).unwrap().into();
+    let scheduler = source.read_label("scheduler").unwrap();
+    let schedule = |mode, subject: Handle| {
+        let request = source
+            .create_tree(&[
+                limits,
+                scheduler,
+                Blob::literal(mode).unwrap().into(),
+                subject,
+            ])
+            .unwrap();
+        let coupon = returned(&source, run(&source_dir, &agent, request.into(), None));
+        assert!(coupon.is_tag());
+        let fields = source.read_tree(coupon).unwrap();
+        assert!(fields[0].same_encoding(Tree::empty().as_handle()));
+        let claim = fixhandle::TreeRef::try_from(fields[1])
+            .unwrap()
+            .object_descriptor();
+        let fields = source.read_tree(claim).unwrap();
+        assert!(fields[1].same_encoding(&subject));
+        (fields[0], fields[2])
+    };
+
+    let force = Blob::literal(&3u64.to_le_bytes()).unwrap().into();
+    let (operation, result) = schedule(b"force", middle.into());
+    assert!(operation.same_encoding(&force) && result.same_encoding(&expected));
+    assert!(!source.claims(&[force, middle.into()]).unwrap().is_empty());
+
+    let mut root = middle;
+    for encoding in 0..3 {
+        let next = match encoding {
+            0 => root.into(),
+            1 => root.strict().into(),
+            _ => root.shallow().into(),
+        };
+        let target = source.create_tree(&[next]).unwrap().into_ref();
+        root = source
+            .create_tree(&[target.into(), index])
+            .unwrap()
+            .into_ref()
+            .selection();
+        let (_, result) = schedule(b"think", root.into());
+        assert!(result.same_encoding(&next));
+    }
+
+    let (_worker, address) = start_worker(&worker_dir, &agent, 1, 2048);
+    source
+        .set_remotes(vec![Remote {
+            name: "worker".into(),
+            address: format!("tcp://{address}"),
+            scheduler: None,
+        }])
+        .unwrap();
+    let (operation, result) = schedule(b"force", root.into());
+    assert!(operation.same_encoding(&force) && result.same_encoding(&expected));
 }
 
 #[test]

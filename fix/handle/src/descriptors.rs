@@ -35,7 +35,17 @@ impl Descriptors {
     }
 
     pub fn close(&mut self, index: u32) -> bool {
-        index < self.len && self.free.insert(index)
+        if index >= self.len {
+            return false;
+        }
+        if index + 1 != self.len {
+            return self.free.insert(index);
+        }
+        self.len = index;
+        while self.len != 0 && self.free.remove(&(self.len - 1)) {
+            self.len -= 1;
+        }
+        true
     }
 
     pub fn len(&self) -> u32 {

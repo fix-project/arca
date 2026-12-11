@@ -53,6 +53,15 @@ pub trait Scheduler {
         false
     }
 
+    /// Allow local-only proofs for private successors of public Force requests.
+    fn linear_continuations(&self) -> bool {
+        false
+    }
+
+    async fn finish_private_step(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Evaluate without creating coupons, recursing through the scheduler's steps.
     /// Reconstructing Tags requires the scheduler to be a trusted tagger.
     async fn default_eval(&self, input: &Value) -> Result<Value, Error> {
@@ -76,15 +85,21 @@ pub trait Scheduler {
                 let data = self.load(input).await?;
                 let mut results = Vec::new();
                 let children = fields(&data)?;
-                for value in &children {
-                    results.push(Box::pin(self.eval(value)).await?);
+                let progress = crate::progress::tree(input, children.len(), !self.discovering());
+                let result = async {
+                    for value in &children {
+                        results.push(Box::pin(self.eval(value)).await?);
+                        progress.completed();
+                    }
+                    let result = Tree::new(&results);
+                    if data.is_tag()? {
+                        shell::capture(result.inner().tag_unchecked()?)
+                    } else {
+                        Ok(result.into_value())
+                    }
                 }
-                let result = Tree::new(&results);
-                if data.is_tag()? {
-                    shell::capture(result.inner().tag_unchecked()?)
-                } else {
-                    Ok(result.into_value())
-                }
+                .await;
+                progress.finish(result)
             }
         }
         .await;
@@ -116,12 +131,25 @@ pub trait Scheduler {
     async fn default_force(&self, input: &Value) -> Result<Value, Error> {
         let evaluation = crate::progress::evaluation(3, input);
         let result = async {
-            let result = Box::pin(self.think(input)).await?;
-            if matches!(result.value_type(), ValueType::Object | ValueType::Ref) {
-                return Ok(result);
+            let mut current = input.clone();
+            loop {
+                let result = match Box::pin(self.think(&current)).await {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let Some((replay, _)) = crate::storage::application_recovery(&current)?
+                        else {
+                            return Err(error);
+                        };
+                        let origin = self.load(&replay).await?;
+                        load_application(self, &origin).await?;
+                        crate::kernel::run(origin, &mut |advice| self.on_advice(advice)).await?
+                    }
+                };
+                if matches!(result.value_type(), ValueType::Object | ValueType::Ref) {
+                    return Ok(result);
+                }
+                current = crate::storage::thunk(&result)?;
             }
-            let next = crate::storage::thunk(&result)?;
-            Box::pin(self.force(&next)).await
         }
         .await;
         evaluation.finish(result)
@@ -130,7 +158,11 @@ pub trait Scheduler {
     /// Run an ordinary application without requesting an Apply coupon.
     async fn default_apply(&self, input: Value) -> Result<Value, Error> {
         let evaluation = crate::progress::evaluation(2, &input);
-        let result = crate::kernel::run(input, &mut |advice| self.on_advice(advice)).await;
+        let result = async {
+            load_application(self, &input).await?;
+            crate::kernel::run(input, &mut |advice| self.on_advice(advice)).await
+        }
+        .await;
         evaluation.finish(result)
     }
 
@@ -155,4 +187,14 @@ pub trait Scheduler {
     async fn default_load(&self, value: &Value) -> Result<Value, Error> {
         crate::storage::identify(value)?.ok_or(Error::OutOfBounds)
     }
+}
+
+pub(crate) async fn load_application(
+    policy: &(impl Scheduler + ?Sized),
+    combination: &Value,
+) -> Result<(), Error> {
+    if let Some(backing) = crate::storage::resume_backing(combination)? {
+        policy.load(&backing).await?;
+    }
+    Ok(())
 }

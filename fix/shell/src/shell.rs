@@ -12,7 +12,6 @@ use core::ffi::{CStr, c_char, c_uint, c_void};
 use fixhandle::HANDLE_SIZE;
 use fixtypes::{DataType, EncodeType, ThunkType, ValueType};
 
-use user::ArcaError;
 use user::Runtime;
 use user::error::log as arca_log;
 use user::error::log_int as arca_log_int;
@@ -45,39 +44,16 @@ pub unsafe extern "C" fn fixpoint_attach_blob(
     addr: *mut c_void,
     old_size: usize,
 ) -> usize {
-    crate::locals::lift(&[handle]);
     if !unsafe { fixpoint_is_blob_obj(handle) } {
         arca_log("attach_blob: handle does not refer to a BlobObject");
         panic!()
     }
 
-    if unsafe { handles::query(handle, handles::Query::Literal) } != 0 {
-        let len = unsafe { fixpoint_len(handle) };
-        unsafe {
-            crate::rt::replace_region(addr.cast(), old_size, 0);
-            if len != 0 {
-                crate::rt::map_region(
-                    addr.cast(),
-                    len.next_multiple_of(crate::rt::PAGE_SIZE as usize),
-                    __MODE_read_write,
-                )
-                .expect("inline Blob mapping failed");
-                crate::rt::copy_guest_bytes(handles::address(handle), addr as usize, len);
-                assert_eq!(arca_mprotect(addr, __MODE_read_only as i32), 0);
-            }
-        }
-        return len;
-    }
-
-    let result: Result<Value<Runtime>, ArcaError> = crate::continuation::operation("get_blob")
-        .blob(&handles::bytes(handle))
-        .call_with_current_continuation()
-        .try_into()
-        .map_err(|_| ArcaError::BadType);
-
-    let Ok(blob) = result else {
-        arca_log("attach_blob: failed to get BlobData");
-        panic!()
+    let blob = match crate::locals::local_address(handles::address(handle)) {
+        Some(address) => crate::locals::backing(address),
+        None => crate::continuation::operation("get_blob")
+            .blob(&handles::bytes(handle))
+            .call_with_current_continuation(),
     };
     let len = unsafe { fixpoint_len(handle) };
     assert!(len <= crate::rt::PAYLOAD_SIZE);
@@ -200,16 +176,18 @@ pub unsafe fn detach_data(addr: *mut u8, size: usize, copy: bool) {
 /// [addr] must refer to an region of memory which is large enough for the specified [len];  
 #[inline]
 pub unsafe fn fixpoint_create_blob(result: Reference, slice: &[u8]) {
-    unsafe { fixpoint_create_blob_from_memory(result, slice.as_ptr(), slice.len()) }
+    unsafe { create_blob_from_memory(result, slice.as_ptr(), slice.len(), true) }
 }
 
 /// # Safety
 /// The region at `data` must contain `len` readable bytes.
+/// When `copy` is false, a region larger than 30 bytes must start at a memory slot.
 #[inline]
-pub unsafe extern "C" fn fixpoint_create_blob_from_memory(
+pub(crate) unsafe fn create_blob_from_memory(
     result: Reference,
     data: *const u8,
     len: usize,
+    copy: bool,
 ) {
     if len == 0 {
         unsafe { core::ptr::write_bytes(result, 0, HANDLE_SIZE) };
@@ -224,18 +202,25 @@ pub unsafe extern "C" fn fixpoint_create_blob_from_memory(
         }
         return;
     }
-    crate::memory::charge(fixhandle::accounting::object(len));
+    if crate::memory::ACCOUNTING_ENABLED {
+        crate::memory::charge(fixhandle::accounting::object(len));
+    }
     let address = crate::locals::region();
+    let mapped = len.next_multiple_of(4096);
+    let (data, old_size) = if copy {
+        unsafe {
+            crate::rt::map_region(address as *mut u8, mapped, __MODE_read_write)
+                .expect("blob allocation failed");
+            crate::rt::copy_guest_bytes(data as usize, address, len);
+        }
+        (address as *const u8, mapped)
+    } else {
+        (data, 0)
+    };
     let backing = unsafe { snapshot_tree(data, len) };
     unsafe {
-        attach_data(
-            backing.clone(),
-            address as *mut u8,
-            0,
-            len,
-            len.next_multiple_of(4096),
-        );
-        crate::locals::create(result, backing, address, len, 0x800f, 0);
+        attach_data(backing.clone(), address as *mut u8, old_size, len, mapped);
+        crate::locals::create(result, backing, address, len, 0x800f, 0, Default::default());
     }
 }
 
@@ -244,8 +229,12 @@ pub unsafe extern "C" fn fixpoint_create_blob_from_memory(
 pub unsafe fn fixpoint_create_tree(result: Reference, slice: &[u8]) {
     assert!(slice.len().is_multiple_of(HANDLE_SIZE));
     let mut metadata = 0xa00fu16;
+    let mut children = alloc::collections::BTreeSet::new();
     for offset in (0..slice.len()).step_by(HANDLE_SIZE) {
         let cell = slice.as_ptr() as usize + offset;
+        if let Some(address) = crate::locals::local_address(cell) {
+            children.insert(address);
+        }
         if unsafe { handles::query_cell(cell, Query::Comparable) } == 0 {
             metadata &= !4;
         }
@@ -269,7 +258,12 @@ pub unsafe fn fixpoint_create_tree(result: Reference, slice: &[u8]) {
             address,
             slice.len(),
             metadata,
-            fixhandle::accounting::mapping(slice.len()),
+            if crate::memory::ACCOUNTING_ENABLED {
+                fixhandle::accounting::mapping(slice.len())
+            } else {
+                0
+            },
+            children,
         );
     }
 }
@@ -283,7 +277,7 @@ pub unsafe fn snapshot_tree(addr: *const u8, len: usize) -> Value<Runtime> {
     let mut chunks = Tuple::<Runtime>::new(len.div_ceil(CHUNK).max(1));
     for index in 0..chunks.len() {
         let used = (len - index * CHUNK).min(CHUNK);
-        let position = unsafe { addr.add(index * CHUNK) };
+        let position = addr.wrapping_add(index * CHUNK);
         let mut raw = arca_entry {
             mode: arcane::__MODE_none,
             datatype: arcane::__TYPE_null,

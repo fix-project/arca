@@ -74,7 +74,8 @@ pub fn acquire_from(value: &Value, uri: &Value) -> Result<Option<Value>, Error> 
         uri
     };
     let size_bytes = (expected[31] == 0x80).then_some(size as u64);
-    let load = crate::progress::load(value, source, "", None, size_bytes);
+    let description = alloc::format!("Todo: {uri}");
+    let load = crate::progress::load(value, source, "", None, size_bytes, Some(&description));
     let result = (|| {
         let object = match expected[31] {
             0x80 => fixwasm::importers::blob(uri, size)?,

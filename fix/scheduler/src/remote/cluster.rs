@@ -1,5 +1,5 @@
 use super::{
-    Connection, configured,
+    Connection, Worker, configured,
     protocol::{self, Information, Message, Task},
 };
 use crate::{
@@ -40,7 +40,6 @@ pub struct Cluster {
     network: Rc<super::network::Network>,
     routes: RefCell<Vec<super::network::Route>>,
     failures: Vec<Option<String>>,
-    inventories: Vec<Information>,
 }
 
 pub struct PendingTransfer {
@@ -48,6 +47,7 @@ pub struct PendingTransfer {
     peer: Option<Peer>,
     expected: Expected,
     names: Vec<super::protocol::Name>,
+    _delegation: Option<crate::progress::Delegation>,
 }
 
 enum Expected {
@@ -60,28 +60,12 @@ enum Expected {
 }
 
 impl Cluster {
-    pub async fn connect(io: &Io, inventory: bool) -> Result<Self, Error> {
+    pub async fn connect(io: &Io) -> Result<Self, Error> {
         let network = super::network::Network::get()?;
         let peer_failures = network.discover(io).await?;
         let mut failures = Vec::new();
-        let mut inventories = Vec::new();
         for remote in configured()? {
-            if remote.address.starts_with("file://") {
-                let information = if inventory {
-                    super::file_information(&remote.address)
-                } else {
-                    Ok(Information::default())
-                };
-                let (information, failure) = match information {
-                    Ok(information) => (information, None),
-                    Err(error) => {
-                        log(&alloc::format!("remote {}: {error}", remote.name))?;
-                        (Information::default(), Some(error))
-                    }
-                };
-                inventories.push(information);
-                failures.push(failure);
-            } else if let Some(failure) = peer_failures.get(&remote.name) {
+            if let Some(failure) = peer_failures.get(&remote.name) {
                 failures.push(Some(failure.clone()));
             }
         }
@@ -89,7 +73,6 @@ impl Cluster {
             network,
             routes: RefCell::new(Vec::new()),
             failures,
-            inventories,
         })
     }
 
@@ -97,38 +80,46 @@ impl Cluster {
         self.failures.iter().find_map(|failure| failure.as_deref())
     }
 
-    pub fn information(&self) -> Vec<Information> {
+    pub fn information(&self) -> Vec<Worker> {
         let discovered = self.network.routes();
         let mut routes = self.routes.borrow_mut();
-        for previous in routes.iter_mut() {
-            previous.information = Information::default();
-        }
-        for mut route in discovered {
-            route.information.data.sort_unstable();
-            route
-                .information
-                .results
-                .sort_unstable_by_key(|task| (task.operation, task.input));
-            super::report_node_status(
-                &route.path.name,
-                "available",
-                Some(&route.information),
-                "",
-                Some(route.path.node),
-            );
-            if let Some(previous) = routes
-                .iter_mut()
-                .find(|previous| previous.path.node == route.path.node)
-            {
-                *previous = route;
+        let indices: BTreeMap<_, _> = routes
+            .iter()
+            .enumerate()
+            .map(|(index, route)| (route.path.node, index))
+            .collect();
+        let mut seen = alloc::vec![false; routes.len()];
+        for route in discovered {
+            let previous = indices.get(&route.path.node).copied();
+            if previous.is_none_or(|index| {
+                let current = &routes[index];
+                current.path.name != route.path.name
+                    || current.information.parallelism != route.information.parallelism
+                    || current.information.memory_bytes != route.information.memory_bytes
+            }) {
+                super::report_node_status(
+                    &route.path.name,
+                    "available",
+                    Some(&route.information.status()),
+                    "",
+                    Some(route.path.node),
+                );
+            }
+            if let Some(index) = previous {
+                seen[index] = true;
+                routes[index] = route;
             } else {
                 routes.push(route);
             }
         }
-        self.inventories
+        for (route, seen) in routes.iter_mut().zip(seen) {
+            if !seen {
+                route.information = Worker::default();
+            }
+        }
+        routes
             .iter()
-            .cloned()
-            .chain(routes.iter().map(|route| route.information.clone()))
+            .map(|route| route.information.clone())
             .collect()
     }
 
@@ -148,11 +139,11 @@ impl Cluster {
                     let index = routes.len();
                     routes.push(super::network::Route {
                         path,
-                        information: Information::default(),
+                        information: Worker::default(),
                     });
                     index
                 });
-                (slots, index + self.inventories.len() + 1)
+                (slots, index + 1)
             })
             .collect();
         workers.sort_by_key(|&(slots, index)| (core::cmp::Reverse(slots), index));
@@ -173,9 +164,9 @@ impl Cluster {
             .enumerate()
             .map(|(index, route)| {
                 (
-                    self.inventories.len() + index + 1,
+                    index + 1,
                     route.path.name.clone(),
-                    route.information.data.binary_search(&name).is_ok(),
+                    route.information.has_backing(&name),
                     self.network.is_direct(route.path.node),
                 )
             })
@@ -214,12 +205,12 @@ impl Cluster {
     }
 
     pub fn location(&self, location: usize) -> Option<String> {
-        let index = location.checked_sub(self.inventories.len() + 1)?;
+        let index = location.checked_sub(1)?;
         Some(self.routes.borrow().get(index)?.path.name.clone())
     }
 
     fn peer(&self, location: usize) -> Option<Peer> {
-        let index = location.checked_sub(self.inventories.len() + 1)?;
+        let index = location.checked_sub(1)?;
         let routes = self.routes.borrow();
         let route = routes.get(index)?;
         let (connection, node, name) = self.network.open(route.path.node).ok()?;
@@ -247,6 +238,7 @@ impl Cluster {
             peer: Some(peer),
             expected: Expected::Value(name),
             names: Vec::new(),
+            _delegation: None,
         };
         protocol::asynchronous::send(&mut pending.peer.as_mut().unwrap().connection, request)
             .await
@@ -265,16 +257,17 @@ impl Cluster {
         if !matches!(operation, 1 | 4 | 2 | 3 | 6) || location == 0 {
             return Ok(None);
         }
+        let local = input;
         let input = persist(input).await?;
         let mut name = input.raw_handle_bytes()?;
         name[31] &= 0xe0;
         let resident = location
-            .checked_sub(self.inventories.len() + 1)
+            .checked_sub(1)
             .and_then(|index| {
                 self.routes
                     .borrow()
                     .get(index)
-                    .map(|route| route.information.data.binary_search(&name).is_ok())
+                    .map(|route| route.information.has_backing(&name))
             })
             .unwrap_or(false);
         let descriptor_only = (operation == 1 && input.is_value()?)
@@ -285,7 +278,7 @@ impl Cluster {
             super::propose_task(&input, !resident, !resident && !descriptor_only, inventory)
                 .await
                 .map_err(Failure::Export)?;
-        self.submit_transfer(location, operation, input, proposal)
+        self.submit_transfer(location, operation, local, input, proposal)
             .await
     }
 
@@ -294,6 +287,7 @@ impl Cluster {
         &self,
         location: usize,
         operation: u64,
+        local: &Value,
         input: Value,
         proposal: protocol::Proposal,
     ) -> Result<Option<PendingTransfer>, Failure> {
@@ -322,6 +316,7 @@ impl Cluster {
             request.mark_used();
         }
         let mut peer = peer;
+        let delegation = crate::progress::Delegation::new(local, &input, operation, peer.node);
         let mut load = None;
         let sent = protocol::asynchronous::send_proposal(
             &mut peer.connection,
@@ -331,7 +326,7 @@ impl Cluster {
             proposal,
             |name| {
                 load.get_or_insert_with(|| {
-                    crate::progress::load(&input, "", &peer.name, Some(peer.node), None)
+                    crate::progress::load(&input, "", &peer.name, Some(peer.node), None, None)
                 });
                 super::read_object(name)
             },
@@ -351,6 +346,7 @@ impl Cluster {
                 result: None,
             },
             names,
+            _delegation: delegation,
         }))
     }
 
@@ -380,7 +376,7 @@ impl Cluster {
         let node = self
             .routes
             .borrow()
-            .get(location.checked_sub(self.inventories.len() + 1)?)?
+            .get(location.checked_sub(1)?)?
             .path
             .node;
         if !self.network.offers_coupons(node) {
@@ -417,6 +413,7 @@ impl Cluster {
                 result: Some(result),
             },
             names: Vec::new(),
+            _delegation: None,
         }
         .receive()
         .await
@@ -545,7 +542,7 @@ async fn stage_scheduler(io: &Io, remote: &super::Remote) -> Result<Connection, 
                 proposal,
                 |name| {
                     load.get_or_insert_with(|| {
-                        crate::progress::load(&scheduler, "", &remote.name, None, None)
+                        crate::progress::load(&scheduler, "", &remote.name, None, None, None)
                     });
                     super::read_object(name)
                 },
@@ -620,6 +617,7 @@ impl PendingTransfer {
                             "",
                             Some(peer.node),
                             size,
+                            None,
                         ));
                     }
                     Some(missing)

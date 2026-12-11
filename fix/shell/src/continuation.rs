@@ -209,9 +209,10 @@ pub fn transfer(destination: Reference, name: &'static str, value: Reference) {
     let result = if matches!(result, Value::Null(_)) {
         crate::locals::lift_all();
         crate::shell::clear_privilege_cache();
+        let arena_bytes = crate::descriptors::prepare_capture();
         operation("capture")
             .word(crate::memory::snapshot() as u64)
-            .word((crate::descriptors::range().1 * fixhandle::HANDLE_SIZE) as u64)
+            .word(arena_bytes as u64)
             .argument(attachments())
             .call_with_current_continuation()
     } else {

@@ -10,13 +10,11 @@ pub fn number(value: u64) -> Handle {
 }
 
 pub fn fix_program(memory: &MemoryStorage, author: Handle, elf: &[u8]) -> FixTree {
-    memory
-        .add_tree(&[
-            author,
-            memory.add_blob(elf).into(),
-            FixBlob::literal(b"Runnable").unwrap().into(),
-        ])
-        .tag_descriptor()
+    memory.tag_tree(memory.add_tree(&[
+        author,
+        memory.add_blob(elf).into(),
+        FixBlob::literal(b"Runnable").unwrap().into(),
+    ]))
 }
 
 pub struct FixState {

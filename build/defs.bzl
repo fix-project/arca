@@ -6,7 +6,8 @@ load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 load("//build:cc.bzl", "cc_object")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
 
-FIX_COPTS = ["-O2", "-fno-optimize-sibling-calls", "-frounding-math", "-ffreestanding", "-fno-stack-protector", "-nostdlib", "-nostartfiles", "-mcmodel=small", "-fPIC", "-fvisibility=hidden", "-mno-red-zone", "-march=x86-64-v3", "-static"]
+FIX_COPTS = ["-O2", "-fno-optimize-sibling-calls", "-frounding-math", "-ffreestanding", "-fno-stack-protector", "-mcmodel=small", "-fPIC", "-fvisibility=hidden", "-mno-red-zone", "-march=x86-64-v3"]
+FIX_LINKOPTS = ["-nostdlib", "-nostartfiles", "-static"]
 
 ARCA = "//build/platforms:arca"
 ARCA_USER = "//build/platforms:arca_user"
@@ -219,6 +220,7 @@ def _fix_script_test(ctx):
         "FIX_TEST_ARCHIVES": "\n".join([path(file) for file in archives]),
         "FIX_TEST_DATA": "\n".join([path(file) for file in ctx.files.data]),
         "FIX_TEST_SCRIPT": ctx.attr.script,
+        "FIX_TEST_SCHEDULER": ctx.attr.scheduler,
         "FIX_TEST_JOBS": str(ctx.attr.jobs),
         "FIX_TEST_EXPECTED": ctx.attr.expected,
     }
@@ -237,6 +239,7 @@ fix_script_test = rule(
         "seed": attr.label(default = "//bootstrap:seed_tool", executable = True, cfg = "target"),
         "archives": attr.label_list(default = ["//bootstrap:seed"]),
         "script": attr.string(mandatory = True),
+        "scheduler": attr.string(default = "scheduler"),
         "data": attr.label_list(allow_files = True),
         "jobs": attr.int(default = 1),
         "expected": attr.string(mandatory = True),
@@ -294,9 +297,9 @@ def fix_procedure(name, wasm, memories = None, tables = None, runnable = False, 
         name = artifact,
         tags = tags,
         srcs = objects + ["//fix/shell:memmap", "//fix/shell:shell"],
-        tools = ["@local_tools//:gcc", "//tools:compile", "//tools:fix_copts"],
+        tools = ["@local_tools//:gcc", "//tools:compile", "//tools:fix_linkopts"],
         outs = [name + ".elf"],
-        cmd = "$(execpath //tools:compile) link $(execpath @local_tools//:gcc) $(location //tools:fix_copts) $(location //fix/shell:memmap) $(location //fix/shell:shell) $@ " + " ".join(["$(location " + obj + ")" for obj in objects]),
+        cmd = "$(execpath //tools:compile) link $(execpath @local_tools//:gcc) $(location //tools:fix_linkopts) $(location //fix/shell:memmap) $(location //fix/shell:shell) $@ " + " ".join(["$(location " + obj + ")" for obj in objects]),
         visibility = artifact_visibility if runnable else visibility,
     )
     if runnable:

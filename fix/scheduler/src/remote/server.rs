@@ -302,6 +302,8 @@ async fn handle(
             .await?;
             continue;
         }
+        let _scheduling = matches!(task.operation, 1 | 2 | 3 | 4 | 6)
+            .then(|| crate::progress::schedule(task.input, task.operation));
         let roots = match super::import_transfer(incoming.transfer) {
             Ok(roots) => roots,
             Err(error) => {

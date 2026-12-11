@@ -190,6 +190,28 @@ pub struct Writer {
 }
 
 impl Writer {
+    pub fn try_write_all(&mut self, data: &[u8]) -> Result<()> {
+        let ring = self.ring.as_ref().unwrap();
+        unsafe {
+            if !ring.reader_open() {
+                return Err(Error::Closed);
+            }
+            let write = ring.write_cursor.load(Ordering::SeqCst);
+            let read = ring.read_cursor.load(Ordering::SeqCst);
+            let len = ring.len();
+            if data.len() > len - 1 - (write.wrapping_sub(read) % len) {
+                return Err(Error::WouldBlock);
+            }
+            let start = write % len;
+            let (first, second) = data.split_at(data.len().min(len - start));
+            let buffer = ring.buffer.get() as *mut u8;
+            core::ptr::copy_nonoverlapping(first.as_ptr(), buffer.add(start), first.len());
+            core::ptr::copy_nonoverlapping(second.as_ptr(), buffer, second.len());
+            ring.write(data.len());
+        }
+        Ok(())
+    }
+
     pub fn write(&mut self, data: &[u8]) -> Result<usize> {
         unsafe {
             if self.is_closed() {

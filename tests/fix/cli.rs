@@ -387,3 +387,68 @@ fn persistent_continuation() {
     let fields = value(&directory, &["plumbing", "read-tree", &tag]);
     assert_eq!(fields.lines().next().unwrap(), original);
 }
+
+fn has_claim(directory: &Path, operation: u64, input: &str) -> bool {
+    let repo = fixrepository::Repository::open(directory.join(".fix").to_str().unwrap())
+        .unwrap()
+        .unsigned();
+    let input = repo
+        .lookup(&hex::decode(input).unwrap().try_into().unwrap())
+        .unwrap();
+    let operation = fixhandle::Blob::literal(&operation.to_le_bytes()).unwrap();
+    !repo.claims(&[operation.into(), input]).unwrap().is_empty()
+}
+
+#[test]
+fn spacetime_retains_small_results_without_advice() {
+    let directory =
+        PathBuf::from(std::env::var("TEST_TMPDIR").unwrap()).join("spacetime-retention");
+    std::fs::create_dir(&directory).unwrap();
+    seed(
+        &directory,
+        &[
+            ("spacetime", env!("FIX_SPACETIME")),
+            ("add", env!("FIX_ADDBLOB")),
+        ],
+    );
+    let budget = value(
+        &directory,
+        &["plumbing", "create-blob", "--u64", "536870912"],
+    );
+    let answer = value(&directory, &["plumbing", "create-blob", "--u64", "42"]);
+    let zero = value(&directory, &["plumbing", "create-blob", "--u64", "0"]);
+    let target = value(
+        &directory,
+        &["plumbing", "create-tree", &budget, "add", &answer, &zero],
+    );
+    let application = value(
+        &directory,
+        &["plumbing", "create-application-thunk", &target],
+    );
+    let request = value(
+        &directory,
+        &["plumbing", "create-strict-encode", &application],
+    );
+
+    assert_eq!(
+        {
+            let mode = value(&directory, &["plumbing", "create-blob", "--string", "eval"]);
+            let combination = value(
+                &directory,
+                &[
+                    "plumbing",
+                    "create-tree",
+                    &budget,
+                    "spacetime",
+                    &mode,
+                    &request,
+                ],
+            );
+            let coupon = value(&directory, &["plumbing", "schedule", &combination]);
+            claim(&directory, &coupon)[2].clone()
+        },
+        answer
+    );
+    assert!(has_claim(&directory, 2, &target));
+    assert!(has_claim(&directory, 1, &request));
+}

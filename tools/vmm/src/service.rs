@@ -1,11 +1,15 @@
 use crate::session::Session;
 use common::protocol::{
-    control::{EvaluationSnapshot, EvaluationStep},
+    control::{
+        ActiveEvaluation, EvaluationCounters, EvaluationIdentity, EvaluationMemory,
+        EvaluationOperation, EvaluationPhase, EvaluationSnapshot, EvaluationState, EvaluationStep,
+        EvaluationTask, MachineProgress, RuntimeStats, TopSnapshot,
+    },
     session::{Command as GuestCommand, Id, Request, Response, Settings},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     net::Shutdown,
@@ -23,6 +27,7 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 pub fn identity() -> io::Result<Id> {
@@ -72,7 +77,13 @@ fn lock(file: &File, flags: i32) -> io::Result<()> {
     }
 }
 fn directory() -> io::Result<PathBuf> {
-    let path = PathBuf::from(format!("/tmp/fix-sessions-{}", unsafe { libc::geteuid() }));
+    let path = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join("fix"))
+        .unwrap_or_else(|| {
+            PathBuf::from(format!("/tmp/fix-sessions-{}", unsafe { libc::geteuid() }))
+        });
     match std::fs::DirBuilder::new().mode(0o700).create(&path) {
         Ok(()) => (),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
@@ -86,6 +97,13 @@ fn directory() -> io::Result<PathBuf> {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(path)
+}
+
+pub enum OpenMode {
+    Compatible,
+    Explicit,
+    Join,
+    Observe,
 }
 
 pub struct Client {
@@ -103,7 +121,7 @@ impl Client {
         executable: &Path,
         key: &str,
         settings: Settings,
-        create: bool,
+        mode: OpenMode,
     ) -> io::Result<Self> {
         if key.len() != 64 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -128,7 +146,7 @@ impl Client {
             .open(owner_path)?;
         loop {
             let (launched, _startup) = match lock(&owner, libc::LOCK_EX | libc::LOCK_NB) {
-                Ok(()) if create => (
+                Ok(()) if !matches!(mode, OpenMode::Join) => (
                     true,
                     Some(Self::launch(executable, &path, &owner, &settings)?),
                 ),
@@ -143,10 +161,11 @@ impl Client {
             };
             let opened = (|| {
                 let mut stream = UnixStream::connect(&path)?;
-                let request = if create {
-                    Request::Create(settings.clone())
-                } else {
-                    Request::Join
+                let request = match mode {
+                    _ if launched => Request::Create(settings.clone()),
+                    OpenMode::Explicit => Request::Create(settings.clone()),
+                    OpenMode::Compatible => Request::Compatible(settings.clone()),
+                    OpenMode::Join | OpenMode::Observe => Request::Join,
                 };
                 send(&mut stream, &request)?;
                 let response = receive(&mut stream)?;
@@ -261,6 +280,15 @@ impl Client {
         }
     }
 
+    pub fn status(&mut self) -> io::Result<common::protocol::control::TopSnapshot> {
+        send(&mut self.stream, &Request::Status)?;
+        match receive(&mut self.stream)? {
+            Response::Status(snapshot) => Ok(snapshot),
+            Response::Error(error) => Err(io::Error::other(error)),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
     pub fn execute(&mut self, arguments: &[String], stdio: bool) -> io::Result<(u8, Vec<u8>)> {
         let request = self.next;
         self.next = self
@@ -317,23 +345,32 @@ impl Drop for Client {
 
 struct Peer {
     socket: UnixStream,
-    outgoing: Mutex<VecDeque<Response>>,
+    outgoing: Mutex<Option<VecDeque<Response>>>,
     ready: Condvar,
-    closed: AtomicBool,
     observing: AtomicBool,
     stdio: Mutex<Option<u64>>,
 }
 impl Peer {
     fn send(&self, response: Response) {
         let mut queue = self.outgoing.lock().unwrap();
+        let Some(queue) = queue.as_mut() else {
+            return;
+        };
         if matches!(&response, Response::Progress(_)) {
             queue.retain(|old| !matches!(old, Response::Progress(_)));
         }
         queue.push_back(response);
         self.ready.notify_one();
     }
+    fn next(&self) -> Option<Response> {
+        let mut queue = self.outgoing.lock().unwrap();
+        while queue.as_ref().is_some_and(VecDeque::is_empty) {
+            queue = self.ready.wait(queue).unwrap();
+        }
+        queue.as_mut().and_then(VecDeque::pop_front)
+    }
     fn stop(&self) {
-        self.closed.store(true, Ordering::Release);
+        self.outgoing.lock().unwrap().take();
         let _ = self.socket.shutdown(Shutdown::Both);
         self.ready.notify_all();
     }
@@ -349,7 +386,28 @@ pub(crate) struct Broker {
     listener: UnixListener,
     state: Mutex<State>,
     ready: Condvar,
+    top: Mutex<TopStatus>,
+    started: Instant,
 }
+
+#[derive(Default)]
+struct TopStatus {
+    latest: TopSnapshot,
+    activity_sample: u64,
+    activities: BTreeMap<[u8; 32], (u64, Option<ActiveEvaluation>)>,
+    observed: Option<Instant>,
+    counters: Option<usize>,
+    direct: BTreeMap<u64, (Instant, ActiveEvaluation)>,
+    scheduling: BTreeMap<[u8; 32], Scheduling>,
+}
+
+#[derive(Clone)]
+struct Scheduling {
+    task: EvaluationTask,
+    started: Instant,
+    requests: BTreeMap<u64, Option<([u8; 32], EvaluationOperation)>>,
+}
+
 impl Broker {
     fn new(settings: Settings, listener: UnixListener) -> Self {
         Self {
@@ -362,6 +420,8 @@ impl Broker {
                 streams: 0,
             }),
             ready: Condvar::new(),
+            top: Mutex::new(TopStatus::default()),
+            started: Instant::now(),
         }
     }
     pub(crate) fn start(self: &Arc<Self>, session: &Arc<Session>) {
@@ -448,6 +508,21 @@ impl Broker {
             Request::Create(settings) if settings.repository == self.settings.repository => {
                 settings.id
             }
+            Request::Compatible(settings) => {
+                if settings.repository != self.settings.repository
+                    || settings.workers != self.settings.workers
+                    || settings.memory != self.settings.memory
+                    || settings.scheduler != self.settings.scheduler
+                    || settings.arguments != self.settings.arguments
+                    || settings.profile != self.settings.profile
+                {
+                    send(&mut socket, &Response::Error(
+                        "running repository runtime has incompatible settings (workers, memory, scheduler, trust, remotes, or profiling)".into(),
+                    ))?;
+                    return Ok(());
+                }
+                self.settings.id
+            }
             Request::Join => self.settings.id,
             _ => {
                 send(
@@ -467,9 +542,8 @@ impl Broker {
         let connection = identity()?;
         let peer = Arc::new(Peer {
             socket: socket.try_clone()?,
-            outgoing: Mutex::new(VecDeque::new()),
+            outgoing: Mutex::new(Some(VecDeque::new())),
             ready: Condvar::new(),
-            closed: AtomicBool::new(false),
             observing: AtomicBool::new(false),
             stdio: Mutex::new(None),
         });
@@ -492,17 +566,7 @@ impl Broker {
             let writer = peer.clone();
             let mut output = socket.try_clone()?;
             session.spawn(move || {
-                loop {
-                    let response = {
-                        let mut queue = writer.outgoing.lock().unwrap();
-                        while queue.is_empty() && !writer.closed.load(Ordering::Acquire) {
-                            queue = writer.ready.wait(queue).unwrap();
-                        }
-                        if writer.closed.load(Ordering::Acquire) {
-                            return;
-                        }
-                        queue.pop_front().unwrap()
-                    };
+                while let Some(response) = writer.next() {
                     if send(&mut output, &response).is_err() {
                         writer.stop();
                         return;
@@ -526,6 +590,10 @@ impl Broker {
                         session.stop(0);
                     }
                     return Ok(());
+                }
+                if matches!(request, Request::Status) {
+                    peer.send(Response::Status(self.top_snapshot()));
+                    continue;
                 }
                 let Request::Execute {
                     request,
@@ -563,7 +631,8 @@ impl Broker {
         let empty = {
             let mut state = self.state.lock().unwrap();
             state.peers.remove(&connection);
-            state.peers.is_empty() && state.streams == 0
+            state.stopped |= state.peers.is_empty() && state.streams == 0;
+            state.stopped
         };
         if empty {
             session.stop(0);
@@ -583,7 +652,8 @@ impl Broker {
                 let empty = {
                     let mut state = broker.state.lock().unwrap();
                     state.streams -= 1;
-                    state.streams == 0 && state.peers.is_empty()
+                    state.stopped |= state.streams == 0 && state.peers.is_empty();
+                    state.stopped
                 };
                 if empty && let Some(session) = session.upgrade() {
                     session.stop(0);
@@ -613,7 +683,205 @@ impl Broker {
             });
         }
     }
-    pub(crate) fn progress(&self, snapshot: EvaluationSnapshot) {
+    pub(crate) fn initialize_top(&self, node: Id) {
+        self.top
+            .lock()
+            .unwrap()
+            .latest
+            .machines
+            .push(MachineProgress {
+                node: Some(node),
+                runtime: Some(RuntimeStats {
+                    workers: self.settings.workers as u64,
+                    memory_total: self.settings.memory as u64,
+                    ..RuntimeStats::default()
+                }),
+                ..MachineProgress::default()
+            });
+    }
+    pub(crate) fn register_counters(&self, offset: usize) {
+        if offset != 0
+            && offset.is_multiple_of(std::mem::align_of::<EvaluationCounters>())
+            && offset
+                .checked_add(std::mem::size_of::<EvaluationCounters>())
+                .is_some_and(|end| end <= common::BuddyAllocator.len())
+        {
+            let mut top = self.top.lock().unwrap();
+            if top.counters.is_none() {
+                top.counters = Some(offset);
+                if let Some(counters) = self.counters(top.counters) {
+                    counters
+                        .observed
+                        .store(top.observed.is_some(), Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    fn counters(&self, offset: Option<usize>) -> Option<&EvaluationCounters> {
+        // Only the trusted kernel registers this allocation, which lives until VM shutdown.
+        offset.map(|offset| unsafe { &*common::BuddyAllocator.from_offset(offset) })
+    }
+    pub(crate) fn top_snapshot(&self) -> TopSnapshot {
+        let mut top = self.top.lock().unwrap();
+        top.observed = Some(Instant::now());
+        let mut snapshot = top.latest.clone();
+        let direct_pending = top
+            .direct
+            .values()
+            .filter(|(_, row)| row.state == EvaluationState::Pending)
+            .count() as u64;
+        snapshot
+            .tasks
+            .extend(top.direct.values().map(|(started, row)| ActiveEvaluation {
+                elapsed_ns: started.elapsed().as_nanos() as u64,
+                ..row.clone()
+            }));
+        let scheduling = top.scheduling.values().cloned().collect::<Vec<_>>();
+        let activities = top.activities.clone();
+        let counters = self.counters(top.counters);
+        if let Some(counters) = counters {
+            counters.observed.store(true, Ordering::Relaxed);
+        }
+        drop(top);
+        snapshot.tasks.retain_mut(|row| {
+            if row.location.is_empty()
+                && row.task.operation == Some(EvaluationOperation::Apply)
+                && let Some((_, update)) = activities.get(&row.task.id)
+            {
+                let Some(update) = update else {
+                    return false;
+                };
+                row.state = update.state;
+                row.memory = update.memory;
+                row.progress = update.progress;
+                row.task.title.clone_from(&update.task.title);
+                row.anonymous &= update.anonymous;
+            }
+            true
+        });
+        let local_applications: BTreeSet<_> = snapshot
+            .tasks
+            .iter()
+            .filter(|row| {
+                row.location.is_empty() && row.task.operation == Some(EvaluationOperation::Apply)
+            })
+            .map(|row| row.task.id)
+            .collect();
+        snapshot
+            .tasks
+            .extend(activities.into_values().filter_map(|(_, task)| {
+                task.filter(|task| !local_applications.contains(&task.task.id))
+            }));
+        if let Some(node) = snapshot.machines.first().and_then(|machine| machine.node) {
+            for activity in scheduling {
+                let parent = EvaluationIdentity {
+                    node,
+                    id: activity.task.id,
+                    operation: EvaluationOperation::Schedule,
+                };
+                let roots: BTreeSet<_> = activity.requests.values().flatten().copied().collect();
+                for row in &mut snapshot.tasks {
+                    if row.node == node
+                        && let Some(operation) = row.task.operation
+                        && roots.contains(&(row.task.id, operation))
+                        && !row.parents.contains(&parent)
+                    {
+                        row.parents.push(parent);
+                    }
+                }
+                snapshot.tasks.push(ActiveEvaluation {
+                    node,
+                    location: Vec::new(),
+                    task: activity.task,
+                    elapsed_ns: activity.started.elapsed().as_nanos() as u64,
+                    state: EvaluationState::Running,
+                    parents: Vec::new(),
+                    progress: None,
+                    anonymous: false,
+                    memory: None,
+                });
+            }
+        }
+        if let Some(local) = snapshot
+            .machines
+            .iter_mut()
+            .find(|machine| machine.location.is_empty())
+            .and_then(|machine| machine.runtime.as_mut())
+        {
+            local.elapsed_ns = self.started.elapsed().as_nanos() as u64;
+            local.cpu_ns = crate::comm::cpu_time();
+            local.system_cpu_ns = crate::comm::system_cpu_time();
+            local.memory_used = common::BuddyAllocator.used_size() as u64;
+            local.memory_total = common::BuddyAllocator.total_size() as u64;
+            if let Some(counters) = counters {
+                local.busy_workers = counters.busy.load(Ordering::Relaxed);
+                local.queued = counters.queued.load(Ordering::Relaxed);
+                if let Some((reserved, used, unreserved)) = counters.capacity() {
+                    local.memory_reserved = reserved;
+                    local.memory_reserved_used = used;
+                    local.memory_unreserved_used = unreserved;
+                }
+            }
+            local.queued += direct_pending;
+        }
+        snapshot
+    }
+    pub(crate) fn activity(&self, sample_ns: u64, id: [u8; 32], task: Option<ActiveEvaluation>) {
+        let Ok(mut top) = self.top.try_lock() else {
+            return;
+        };
+        if top.activity_sample >= sample_ns {
+            return;
+        }
+        let capacity = self.settings.workers.max(1).saturating_mul(2);
+        if !top.activities.contains_key(&id)
+            && top.activities.len() >= capacity
+            && let Some(oldest) = top
+                .activities
+                .iter()
+                .min_by_key(|(_, (sample, _))| *sample)
+                .map(|(id, _)| *id)
+        {
+            top.activities.remove(&oldest);
+        }
+        top.activities.insert(id, (sample_ns, task));
+    }
+    pub(crate) fn progress(&self, mut snapshot: EvaluationSnapshot) {
+        {
+            let mut top = self.top.lock().unwrap();
+            let time = |machines: &[MachineProgress]| {
+                machines
+                    .iter()
+                    .find(|machine| machine.location.is_empty())
+                    .and_then(|machine| machine.runtime.as_ref())
+                    .map_or(0, |runtime| runtime.sample_ns)
+            };
+            let observed = top
+                .observed
+                .is_some_and(|time| time.elapsed() < Duration::from_secs(5));
+            if time(&snapshot.machines) >= time(&top.latest.machines) {
+                top.latest.machines = snapshot.machines.clone();
+                if let Some(mut tasks) = snapshot.tasks.take() {
+                    let sample = time(&snapshot.machines);
+                    top.activity_sample = sample;
+                    top.activities.retain(|_, (updated, _)| *updated > sample);
+                    let local = top.latest.machines.first().and_then(|node| node.node);
+                    tasks.retain(|row| {
+                        Some(row.node) != local
+                            || row.task.operation != Some(EvaluationOperation::Schedule)
+                    });
+                    top.latest.tasks = tasks;
+                }
+            }
+            if !observed {
+                top.latest.tasks.clear();
+                top.activities.clear();
+                if let Some(counters) = self.counters(top.counters) {
+                    counters.observed.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+        snapshot.tasks = None;
         for peer in self.state.lock().unwrap().peers.values() {
             if peer.observing.load(Ordering::Acquire) {
                 peer.send(Response::Progress(snapshot.clone()));
@@ -621,6 +889,79 @@ impl Broker {
         }
     }
     pub(crate) fn step(&self, step: EvaluationStep) {
+        if step.node.is_none() && step.task.operation == Some(EvaluationOperation::Schedule) {
+            let mut top = self.top.lock().unwrap();
+            let id = step.task.id;
+            match step.phase {
+                EvaluationPhase::ScheduleStarted { root } => {
+                    top.scheduling
+                        .entry(id)
+                        .or_insert_with(|| Scheduling {
+                            task: step.task,
+                            started: Instant::now(),
+                            requests: BTreeMap::new(),
+                        })
+                        .requests
+                        .insert(step.sequence, root);
+                }
+                EvaluationPhase::Finished { .. } => {
+                    if let Some(activity) = top.scheduling.get_mut(&id) {
+                        activity.requests.remove(&step.sequence);
+                        if activity.requests.is_empty() {
+                            top.scheduling.remove(&id);
+                        }
+                    }
+                }
+                _ => (),
+            }
+            return;
+        }
+        if step.node.is_none() && step.task.operation == Some(EvaluationOperation::Apply) {
+            let mut top = self.top.lock().unwrap();
+            if matches!(step.phase, EvaluationPhase::Finished { .. }) {
+                top.direct.remove(&step.sequence);
+            } else if let Some(node) = top.latest.machines.first().and_then(|machine| machine.node)
+            {
+                let (_, row) = top.direct.entry(step.sequence).or_insert_with(|| {
+                    (
+                        Instant::now(),
+                        ActiveEvaluation {
+                            node,
+                            location: Vec::new(),
+                            task: step.task.clone(),
+                            elapsed_ns: 0,
+                            state: EvaluationState::Running,
+                            parents: Vec::new(),
+                            progress: None,
+                            anonymous: true,
+                            memory: None,
+                        },
+                    )
+                });
+                row.task = step.task;
+                row.anonymous = row.task.name.is_empty()
+                    && row.task.title.is_empty()
+                    && row
+                        .task
+                        .callable
+                        .as_ref()
+                        .is_none_or(|(_, label)| label.is_empty());
+                match step.phase {
+                    EvaluationPhase::Progress { completed, total } => {
+                        row.progress = Some((completed, total));
+                    }
+                    EvaluationPhase::Memory(memory) => {
+                        row.memory = Some(memory);
+                        row.state = match memory {
+                            EvaluationMemory::Pending { .. } => EvaluationState::Pending,
+                            EvaluationMemory::Admitted { .. } => EvaluationState::Running,
+                        };
+                    }
+                    _ => (),
+                }
+            }
+            return;
+        }
         for peer in self.state.lock().unwrap().peers.values() {
             if peer.observing.load(Ordering::Acquire) {
                 peer.send(Response::Step(step.clone()));

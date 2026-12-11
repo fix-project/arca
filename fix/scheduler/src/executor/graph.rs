@@ -1,4 +1,6 @@
 pub use super::node::Node;
+use super::node::NodeKey;
+use crate::progress::{self, GraphPhase};
 use crate::shell::Value;
 use alloc::{
     boxed::Box,
@@ -17,6 +19,7 @@ use fixwasm::{Error, Value as _};
 
 const RUNNING: u64 = 1;
 const READY: u64 = 2;
+const BLOCKED: u64 = 3;
 
 pub enum Claim {
     Owned,
@@ -42,7 +45,7 @@ impl From<Error> for Failure {
 pub struct Graph {
     nodes: RefCell<BTreeMap<Node, u64>>,
     ready: RefCell<VecDeque<Node>>,
-    completed: RefCell<BTreeMap<Node, Result<Value, Failure>>>,
+    completed: RefCell<BTreeMap<NodeKey, Result<Value, Failure>>>,
     failures: RefCell<BTreeMap<Node, Failure>>,
     current: RefCell<Option<Node>>,
     executing: RefCell<Option<Node>>,
@@ -86,11 +89,7 @@ impl Graph {
             None
         }
         .or_else(|| {
-            let bytes = crate::storage::canonical_value(node.input())
-                .as_ref()
-                .unwrap_or(node.input())
-                .raw_handle_bytes()
-                .ok()?;
+            let bytes = node.input().raw_handle_bytes().ok()?;
             let mut input = String::new();
             for byte in bytes {
                 let _ = write!(input, "{byte:02x}");
@@ -108,13 +107,27 @@ impl Graph {
         self.current.borrow().clone()
     }
 
+    fn poll_state(&self, node: &Node, from: u64, to: u64, phase: GraphPhase) {
+        let mut nodes = self.nodes.borrow_mut();
+        if let Some(state) = nodes.get_mut(node)
+            && *state == from
+        {
+            *state = to;
+            progress::graph(node, phase, None);
+        }
+    }
+
     /// Establish the dependency parent only while polling the supplied future.
     pub async fn within<T>(&self, node: &Node, evaluate: impl Future<Output = T>) -> T {
         let mut future = Box::pin(evaluate);
         poll_fn(|cx| {
+            self.poll_state(node, BLOCKED, RUNNING, GraphPhase::Running);
             let previous = self.current.replace(Some(node.clone()));
             let result = future.as_mut().poll(cx);
             self.current.replace(previous);
+            if result.is_pending() {
+                self.poll_state(node, RUNNING, BLOCKED, GraphPhase::Blocked);
+            }
             result
         })
         .await
@@ -168,8 +181,11 @@ impl Graph {
 
     /// Submit work without tying its lifetime to any one waiter.
     pub fn submit(&self, node: &Node) -> Result<(), Error> {
-        if matches!(self.claim(node)?, Claim::Owned) {
-            self.offer(node.clone())?;
+        if matches!(
+            self.claim_with_state(node, READY, GraphPhase::Pending)?,
+            Claim::Owned
+        ) {
+            self.ready.borrow_mut().push_back(node.clone());
         }
         Ok(())
     }
@@ -182,7 +198,7 @@ impl Graph {
     }
 
     pub(crate) async fn defer_detailed(&self, node: &Node) -> Result<Value, Failure> {
-        if let Some(result) = self.completed.borrow().get(node).cloned() {
+        if let Some(result) = self.completed.borrow().get(&node.key).cloned() {
             return result;
         }
         self.submit(node)?;
@@ -203,9 +219,13 @@ impl Graph {
         let result = {
             let mut future = Box::pin(node.dispatch(policy));
             poll_fn(|cx| {
+                self.poll_state(&node, BLOCKED, RUNNING, GraphPhase::Running);
                 let previous = self.executing.replace(Some(node.clone()));
                 let result = future.as_mut().poll(cx);
                 self.executing.replace(previous);
+                if result.is_pending() {
+                    self.poll_state(&node, RUNNING, BLOCKED, GraphPhase::Blocked);
+                }
                 result
             })
             .await
@@ -217,13 +237,29 @@ impl Graph {
     }
 
     pub fn claim(&self, request: &Node) -> Result<Claim, Error> {
+        self.claim_with_state(request, RUNNING, GraphPhase::Running)
+    }
+
+    fn dependency_parent(&self, node: &Node) -> Option<Node> {
+        self.current()
+            .or_else(|| self.executing.borrow().clone())
+            .filter(|parent| parent != node)
+    }
+
+    fn claim_with_state(
+        &self,
+        request: &Node,
+        state: u64,
+        phase: GraphPhase,
+    ) -> Result<Claim, Error> {
         if let Some(result) = self.completed(request)? {
             return Ok(Claim::Done(result));
         }
         match self.nodes.borrow_mut().entry(request.clone()) {
             alloc::collections::btree_map::Entry::Occupied(_) => Ok(Claim::Busy),
             alloc::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(RUNNING);
+                entry.insert(state);
+                progress::graph(request, phase, self.dependency_parent(request).as_ref());
                 Ok(Claim::Owned)
             }
         }
@@ -232,7 +268,7 @@ impl Graph {
     pub fn completed(&self, request: &Node) -> Result<Option<Value>, Error> {
         self.completed
             .borrow()
-            .get(request)
+            .get(&request.key)
             .cloned()
             .transpose()
             .map_err(|failure| self.propagate(failure))
@@ -259,6 +295,9 @@ impl Graph {
     }
 
     async fn wait_detailed(&self, request: &Node) -> Result<Value, Failure> {
+        if let Some(parent) = self.dependency_parent(request) {
+            progress::graph(request, GraphPhase::Dependency, Some(&parent));
+        }
         let registration = Waiting {
             graph: self,
             node: request.clone(),
@@ -271,7 +310,7 @@ impl Graph {
             .push(Rc::downgrade(&registration.waker));
         poll_fn(|cx| {
             *registration.waker.borrow_mut() = Some(cx.waker().clone());
-            match self.completed.borrow().get(request).cloned() {
+            match self.completed.borrow().get(&request.key).cloned() {
                 Some(result) => Poll::Ready(result),
                 None => Poll::Pending,
             }
@@ -300,10 +339,12 @@ impl Graph {
         if result.is_ok() || wakers.iter().any(|waker| waker.strong_count() != 0) {
             self.completed
                 .borrow_mut()
-                .entry(request.clone())
+                .entry(request.key)
                 .or_insert_with(|| result.clone());
         }
-        self.nodes.borrow_mut().remove(request);
+        if self.nodes.borrow_mut().remove(request).is_some() {
+            progress::graph(request, GraphPhase::Finished, None);
+        }
         if result.is_ok() {
             self.wakers.borrow_mut().remove(request);
         }
@@ -325,6 +366,7 @@ impl Graph {
                 && *state == READY
             {
                 *state = RUNNING;
+                progress::graph(&request, GraphPhase::Running, None);
                 return Ok(Some(request));
             }
         }
@@ -337,6 +379,7 @@ impl Graph {
             && *state != READY
         {
             *state = READY;
+            progress::graph(&request, GraphPhase::Pending, None);
             self.ready.borrow_mut().push_back(request);
         }
         Ok(())
@@ -357,8 +400,8 @@ impl Drop for Waiting<'_> {
             if wakers.is_empty() {
                 entries.remove(&self.node);
                 let mut completed = self.graph.completed.borrow_mut();
-                if completed.get(&self.node).is_some_and(Result::is_err) {
-                    completed.remove(&self.node);
+                if completed.get(&self.node.key).is_some_and(Result::is_err) {
+                    completed.remove(&self.node.key);
                 }
             }
         }

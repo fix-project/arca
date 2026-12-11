@@ -7,8 +7,23 @@ use crate::storage::repository::RepositoryStorage;
 use crate::storage::{ImmutableBytes, Storage};
 use alloc::{collections::BTreeMap, sync::Arc};
 use common::protocol::control::{EvaluationPhase, EvaluationStep};
+#[cfg(not(feature = "no_continuation_serialization"))]
 mod checkpoint;
+#[cfg(feature = "no_coupon_collection")]
+#[path = "arca/collector_unchecked.rs"]
 mod collector;
+#[cfg(not(feature = "no_coupon_collection"))]
+mod collector;
+#[cfg(all(
+    feature = "no_continuation_serialization",
+    feature = "no_machine_names"
+))]
+compile_error!("no-machine-names cannot name an opaque continuation");
+#[cfg(all(
+    feature = "no_continuation_serialization",
+    feature = "no_lazy_serialization"
+))]
+compile_error!("no-lazy-serialization requires continuation serialization");
 mod continuation;
 mod handles;
 mod images;
@@ -48,10 +63,10 @@ pub enum EffectAction {
     Unhandled,
 }
 
-/// What a combination applies.
-enum Callable {
-    Continuation(Function, usize, Tree, kernel::memory::Budget),
-    Runnable(Blob, usize),
+enum CallableTarget {
+    Continuation(Tree, TreeRef),
+    Runnable(Tree, usize),
+    Error(Tree),
 }
 
 pub struct Advice {
@@ -62,10 +77,32 @@ pub struct Advice {
     pub(crate) delivery_memory: kernel::memory::FreeMemory,
 }
 
+impl Advice {
+    pub fn title(&self) -> Option<&str> {
+        if self.key != b"fix::title" {
+            return None;
+        }
+        core::str::from_utf8(&self.payload)
+            .ok()
+            .filter(|title| !title.is_empty())
+    }
+
+    pub fn units(&self) -> Option<(u64, u64)> {
+        if self.key != b"fix::progress" {
+            return None;
+        }
+        let payload: [u8; 16] = self.payload.as_slice().try_into().ok()?;
+        let (completed, total) = payload.split_at(8);
+        let completed = u64::from_le_bytes(completed.try_into().unwrap());
+        let total = u64::from_le_bytes(total.try_into().unwrap());
+        (completed <= total).then_some((completed, total))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AdviceBytes {
     bytes: Arc<[u8]>,
-    _memory: Arc<kernel::memory::FreeMemory>,
+    _memory: Option<Arc<kernel::memory::FreeMemory>>,
 }
 
 impl AdviceBytes {
@@ -106,15 +143,41 @@ pub enum Execution<T = Handle> {
 
 pub(crate) type OwnedExecution = Execution<OwnedValue>;
 
+pub(crate) fn report_advice_log(key: &[u8], payload: &[u8]) {
+    if key == b"fix::log" && !payload.is_empty() {
+        kernel::host::os::evaluation_step(EvaluationStep {
+            node: None,
+            sequence: 0,
+            location: alloc::vec::Vec::new(),
+            task: Default::default(),
+            phase: EvaluationPhase::Log(
+                alloc::string::String::from_utf8_lossy(payload).into_owned(),
+            ),
+        });
+    }
+}
+
 pub struct Suspended {
     invocation: Invocation,
-    application: Option<Tree>,
+    certification: Option<Certification>,
+}
+
+enum Certification {
+    Apply(Tree),
+    Think(Thunk),
+}
+
+impl Suspended {
+    pub fn admission_usage(&self) -> kernel::memory::accounting::Usage {
+        self.invocation.admission.usage()
+    }
 }
 
 struct Invocation {
     runtime_id: usize,
     function: Function,
     combination: Tree,
+    application: Option<Thunk>,
     privileged: bool,
     pending: Option<(ArcaBlob, usize, Handle)>,
     profiles: Vec<([u8; 32], usize)>,
@@ -162,6 +225,13 @@ pub struct FixOnArca<S = MemoryStorage> {
 const WASM_TRAP_UNREACHABLE: u32 = 5;
 
 type Coordinator<'a> = dyn FnMut(&[u8], &[Handle]) -> CoordinationAction + 'a;
+type ApplicationObserver<'a> = dyn FnMut(Option<Tree>, &Arc<kernel::memory::Admission>) + 'a;
+
+#[derive(Clone, Copy)]
+struct InvokeFlags {
+    privileged: bool,
+    observing: bool,
+}
 
 type ProfileKey = ([u8; 32], usize);
 type ProfileTiming = (u64, u64);
@@ -234,6 +304,11 @@ impl<S: Storage + AsRef<MemoryStorage>> Runtime for FixOnArca<S> {
             combination.as_handle().is_value(),
             "application requires an evaluated combination"
         );
+        let fields = self
+            .storage
+            .get_tree(combination)
+            .map_err(|_| ExecutionError::InvalidApplication)?;
+        crate::runtime::memory_limit(&self.storage, &fields)?;
         let result = self.storage.execute(combination, false)?;
         Ok(self.storage.certificate(2, combination.into(), result))
     }
@@ -253,8 +328,8 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
             .collect()
     }
 
-    pub(crate) fn capture_count(&self) -> usize {
-        self.storage.capture_count()
+    pub(crate) fn capture_profile(&self) -> (usize, usize) {
+        self.storage.capture_profile()
     }
 
     pub(crate) fn elf_loads(&self) -> (usize, u64) {
@@ -279,6 +354,50 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
             .memory()
             .index_claim(&self.storage, value)
             .map_err(|_| "could not index claim")
+    }
+
+    pub(crate) fn known_canonical(&self, value: Handle) -> Option<Handle> {
+        self.storage.memory().known_canonical(value)
+    }
+
+    #[cfg(feature = "no_user_scheduler")]
+    pub(crate) fn canonicalize_present(&self, value: Handle) {
+        let _ = self.storage.memory().canonicalize_present(value);
+    }
+
+    /// Return the application budget if its continuation is resident in this runtime.
+    pub fn resident_continuation_budget(&self, combination: Tree) -> Option<u64> {
+        if combination.len() != 3 {
+            return None;
+        }
+        let memory = self.storage.memory();
+        let fields = memory.present_children(combination)?;
+        if !self.storage.has_resident_continuation(fields[1]) {
+            return None;
+        }
+        Some(crate::runtime::memory_limit(memory, &fields).ok()? as u64)
+    }
+
+    pub(crate) fn resume_backing(&self, combination: Tree) -> Option<TreeRef> {
+        if combination.len() != 3 {
+            return None;
+        }
+        let fields = self.storage.get_tree(combination).ok()?;
+        match self.storage.callable_target(&fields).ok()? {
+            CallableTarget::Continuation(tag, payload)
+                if !self.storage.has_resident_continuation(tag.into()) =>
+            {
+                Some(payload)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn preserve_persistence_input(
+        &self,
+        value: Handle,
+    ) -> Result<bool, crate::storage::StorageError> {
+        self.storage.memory().preserve_persistence_input(value)
     }
 
     pub fn cached_claims_in(
@@ -371,10 +490,6 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         result.as_handle().is_canonical().then_some(result)
     }
 
-    pub(crate) fn keep_memory(&self, memory: kernel::memory::FreeMemory) {
-        self.storage.memory().keep_memory(memory);
-    }
-
     /// Runs an application or privileged callable, yielding each advice event to the caller.
     /// Applications complete with an Apply coupon; privileged calls return their raw result.
     /// Resuming never supplies scheduler data to the application.
@@ -383,14 +498,52 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         combination: Tree,
         privileged: bool,
     ) -> Result<Execution, ExecutionError> {
-        self.observe(combination, privileged, !privileged)
+        self.observe(combination, privileged, !privileged, None)
             .map(|execution| self.storage.publish_execution(execution))
     }
 
     /// Run an ordinary application with advice delivery and no Apply coupon.
     pub fn run_observed(&self, combination: Tree) -> Result<Execution, ExecutionError> {
-        self.observe(combination, false, false)
+        self.observe(combination, false, false, None)
             .map(|execution| self.storage.publish_execution(execution))
+    }
+
+    pub(crate) fn call_observed(
+        &self,
+        combination: Tree,
+        on_start: &mut dyn FnMut(Option<Tree>, &Arc<kernel::memory::Admission>),
+    ) -> Result<Execution, ExecutionError> {
+        let owner = self
+            .storage
+            .memory()
+            .own(&self.storage, combination.into())?;
+        self.storage
+            .invoke(
+                combination,
+                owner,
+                InvokeFlags {
+                    privileged: false,
+                    observing: true,
+                },
+                &mut |_| EffectAction::Unhandled,
+                &mut None,
+                Some(on_start),
+            )
+            .map(|execution| self.storage.publish_execution(execution))
+    }
+
+    pub(crate) fn advice_matches(&self, input: Handle, target: Handle) -> bool {
+        input.same_encoding(&target)
+            || self
+                .known_canonical(input)
+                .zip(self.known_canonical(target))
+                .is_some_and(|(input, target)| input.same_encoding(&target))
+    }
+
+    pub(crate) fn application_callable(&self, combination: Tree) -> Option<Handle> {
+        let fields = self.storage.memory().present_children(combination)?;
+        let callable = *fields.get(1)?;
+        Some(self.known_canonical(callable).unwrap_or(callable))
     }
 
     pub(crate) fn observe(
@@ -398,12 +551,13 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         combination: Tree,
         privileged: bool,
         certify: bool,
+        on_start: Option<&mut ApplicationObserver<'_>>,
     ) -> Result<OwnedExecution, ExecutionError> {
         let owner = self
             .storage
             .memory()
             .own(&self.storage, combination.into())?;
-        self.observe_with_owner(combination, owner, privileged, certify)
+        self.observe_with_owner(combination, owner, privileged, certify, on_start)
     }
 
     pub(crate) fn with_owned_observation<T>(
@@ -411,12 +565,13 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         application: OwnedValue,
         privileged: bool,
         certify: bool,
+        on_start: Option<&mut ApplicationObserver<'_>>,
         complete: impl FnOnce(Result<OwnedExecution, ExecutionError>) -> T,
     ) -> T {
         let execution = Tree::try_from(application.handle())
             .map_err(|_| ExecutionError::InvalidApplication)
             .and_then(|combination| {
-                self.observe_with_owner(combination, None, privileged, certify)
+                self.observe_with_owner(combination, None, privileged, certify, on_start)
             });
         let result = complete(execution);
         drop(application);
@@ -429,6 +584,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         owner: Option<ObjectOwner>,
         privileged: bool,
         certify: bool,
+        on_start: Option<&mut ApplicationObserver<'_>>,
     ) -> Result<OwnedExecution, ExecutionError> {
         if !privileged {
             assert!(
@@ -439,12 +595,18 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         let execution = self.storage.invoke(
             combination,
             owner,
-            privileged,
+            InvokeFlags {
+                privileged,
+                observing: true,
+            },
             &mut |_| EffectAction::Unhandled,
             &mut None,
-            true,
+            on_start,
         )?;
-        self.complete_observed(execution, certify.then_some(combination))
+        self.complete_observed(
+            execution,
+            certify.then_some(Certification::Apply(combination)),
+        )
     }
 
     /// Resumes an invocation belonging to this runtime with its fixed acknowledgement.
@@ -463,7 +625,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
             &mut None,
             true,
         )?;
-        self.complete_observed(execution, suspended.application)
+        self.complete_observed(execution, suspended.certification)
     }
 
     pub(crate) fn own(&self, value: Handle) -> Result<OwnedValue, crate::storage::StorageError> {
@@ -476,7 +638,19 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
     }
 
     pub(crate) fn owned_tree(&self, values: &[Handle]) -> OwnedValue {
-        let (tree, owner) = self.storage.memory().add_owned_tree(values);
+        self.owned_tree_with_memory(values, core::iter::empty())
+    }
+
+    pub(crate) fn owned_tree_with_memory(
+        &self,
+        values: &[Handle],
+        memory: impl IntoIterator<Item = kernel::memory::FreeMemory>,
+    ) -> OwnedValue {
+        let data = memory
+            .into_iter()
+            .fold(ImmutableBytes::from_handles(values), ImmutableBytes::retain);
+        // All entries came from typed handles with established naming provenance.
+        let (tree, owner) = unsafe { self.storage.memory().add_owned_tree_backing(data) };
         OwnedValue {
             value: tree.into(),
             owner,
@@ -486,14 +660,16 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
     fn complete_observed(
         &self,
         execution: OwnedExecution,
-        application: Option<Tree>,
+        certification: Option<Certification>,
     ) -> Result<OwnedExecution, ExecutionError> {
         Ok(match execution {
             OwnedExecution::Complete(value) => {
-                let value = if let Some(combination) = application {
-                    let coupon = self
-                        .storage
-                        .certificate(2, combination.into(), value.handle());
+                let value = if let Some(certification) = certification {
+                    let (operation, subject) = match certification {
+                        Certification::Apply(combination) => (2, combination.into()),
+                        Certification::Think(thunk) => (4, thunk.into()),
+                    };
+                    let coupon = self.storage.certificate(operation, subject, value.handle());
                     self.own(coupon.into())?
                 } else {
                     value
@@ -504,7 +680,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
                 event,
                 mut suspended,
             } => {
-                suspended.application = application;
+                suspended.certification = certification;
                 OwnedExecution::Advice { event, suspended }
             }
         })
@@ -514,6 +690,155 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
     /// Exchanges `[rule, lhs, rhs, witnesses]` for a kernel-authored coupon.
     pub fn collect(&self, request: Tree) -> Option<Tree> {
         collector::collect(&self.storage, request)
+    }
+
+    #[doc(hidden)]
+    pub fn private_application_reply(&self, thunk: Thunk) -> Option<Handle> {
+        let (_, [_, _, reply]) = self.storage.memory().private_application(thunk)?;
+        Some(reply)
+    }
+
+    pub(crate) fn private_replay(&self, thunk: Thunk) -> Option<(Thunk, Handle)> {
+        let (origin, [_, _, reply]) = self.storage.memory().private_application(thunk)?;
+        Some((origin, reply))
+    }
+
+    pub(crate) fn private_reply_for(&self, thunk: Thunk, replay: Thunk) -> Option<Handle> {
+        let (origin, [_, _, reply]) = self.storage.memory().private_application(thunk)?;
+        Handle::from(origin)
+            .same_encoding(&replay.into())
+            .then_some(reply)
+    }
+
+    #[doc(hidden)]
+    pub fn application_recovery(&self, thunk: Thunk) -> Option<(Thunk, Tree)> {
+        self.storage.memory().application_recovery(thunk)
+    }
+
+    #[doc(hidden)]
+    pub fn resume_private_application(
+        &self,
+        thunk: Thunk,
+        recovery: Tree,
+        evaluated_reply: Tree,
+    ) -> Result<Option<Execution<OwnedValue>>, ExecutionError> {
+        self.resume_private_observed(thunk, recovery, evaluated_reply, None)
+    }
+
+    pub(crate) fn resume_private_observed(
+        &self,
+        thunk: Thunk,
+        recovery: Tree,
+        evaluated_reply: Tree,
+        on_start: Option<&mut ApplicationObserver<'_>>,
+    ) -> Result<Option<OwnedExecution>, ExecutionError> {
+        let Some((replay, [limit, continuation, expression])) =
+            self.storage.memory().private_application(thunk)
+        else {
+            return Ok(None);
+        };
+        let Some([expected, replaced]) = self.storage.kernel_claim(recovery, 0) else {
+            return Ok(None);
+        };
+        if !expected.same_encoding(&replay.into()) || !replaced.same_encoding(&thunk.into()) {
+            return Ok(None);
+        }
+        let Some([input, reply]) = self.storage.kernel_claim(evaluated_reply, 1) else {
+            return Ok(None);
+        };
+        if !input.same_encoding(&expression) || !reply.is_value() {
+            return Ok(None);
+        }
+
+        let limit = crate::runtime::memory_limit(&self.storage, &[limit])?;
+        let continuation =
+            Tree::try_from(continuation).map_err(|_| ExecutionError::InvalidApplication)?;
+        let fields = self.storage.get_tree(continuation)?;
+        let [_, state, _] = fields.as_ref() else {
+            return Err(ExecutionError::InvalidApplication);
+        };
+        let state = TreeRef::try_from(*state).map_err(|_| ExecutionError::InvalidApplication)?;
+        let Some((resident, address, author, roots, mut memory)) =
+            self.storage.captured(continuation)
+        else {
+            return Ok(None);
+        };
+        memory.enforce(true);
+        if memory.used().saturating_add(INVOCATION_COST) > limit || memory.set_limit(limit).is_err()
+        {
+            return Ok(None);
+        }
+        let owners = roots.iter().cloned().collect();
+        let reply = self.own(reply)?;
+        let object = Handle::from(replay).object_descriptor();
+        let replay_owner = self.own(object.into())?.owner;
+        let replay_owners = [replay_owner, self.own(recovery.into())?.owner];
+        // This application created both the replay operand and the private capture payload.
+        let mut admission_error = None;
+        let resumed = unsafe {
+            self.storage.memory().replace_application(
+                thunk,
+                replay,
+                recovery,
+                replay_owners,
+                state,
+                || match self
+                    .storage
+                    .consume_capture(continuation, &resident, &mut memory)
+                {
+                    Ok(resumed) => resumed,
+                    Err(error) => {
+                        admission_error = Some(error);
+                        None
+                    }
+                },
+            )
+        };
+        if let Some(error) = admission_error {
+            return Err(ExecutionError::Admission(error));
+        }
+        let Some((mut function, admission)) = resumed else {
+            return Ok(None);
+        };
+        memory
+            .charge(INVOCATION_COST)
+            .expect("resume has an admission");
+        let mut descriptors = DescriptorOwners::default();
+        let address = descriptors.write(&mut function, address, reply);
+        if let Some(on_start) = on_start {
+            on_start(Some(author), &admission);
+        }
+        let execution = self.storage.resume(
+            Invocation {
+                runtime_id: self.storage.image_cache_id,
+                function: function.apply(pack_reference(address)),
+                combination: author,
+                application: Some(replay),
+                privileged: false,
+                pending: None,
+                profiles: Vec::new(),
+                memory,
+                admission,
+                owners,
+                descriptors,
+            },
+            &mut |_| EffectAction::Unhandled,
+            &mut None,
+            true,
+        )?;
+        Ok(Some(execution))
+    }
+
+    pub(crate) fn think_private_application(
+        &self,
+        thunk: Thunk,
+        recovery: Tree,
+        evaluated_reply: Tree,
+        on_start: Option<&mut ApplicationObserver<'_>>,
+    ) -> Result<Option<OwnedExecution>, ExecutionError> {
+        self.resume_private_observed(thunk, recovery, evaluated_reply, on_start)?
+            .map(|execution| self.complete_observed(execution, Some(Certification::Think(thunk))))
+            .transpose()
     }
 
     pub fn execute_privileged(&self, combination: Tree) -> Result<Handle, ExecutionError> {
@@ -550,6 +875,20 @@ impl FixOnArca<Arc<RepositoryStorage>> {
 }
 
 impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
+    fn kernel_claim(&self, coupon: Tree, operation: u64) -> Option<[Handle; 2]> {
+        if !coupon.is_tag() {
+            return None;
+        }
+        let [author, claim] = self.get_tree(coupon).ok()?.as_ref().try_into().ok()?;
+        if !trust::is_kernel_author(author) {
+            return None;
+        }
+        let claim = TreeRef::try_from(claim).ok()?.object_descriptor();
+        let [kind, input, result] = self.get_tree(claim).ok()?.as_ref().try_into().ok()?;
+        let expected = Blob::literal(&operation.to_le_bytes()).unwrap();
+        kind.same_encoding(&expected.into())
+            .then_some([input, result])
+    }
     fn own(&self, value: Handle) -> Result<OwnedValue, crate::storage::StorageError> {
         Ok(OwnedValue {
             value,
@@ -619,8 +958,18 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         handler: &mut dyn FnMut(Handle) -> EffectAction,
     ) -> Result<Handle, ExecutionError> {
         let owner = self.memory().own(self, combination.into())?;
-        self.invoke(combination, owner, privileged, handler, &mut None, false)
-            .map(|execution| self.publish_result(execution))
+        self.invoke(
+            combination,
+            owner,
+            InvokeFlags {
+                privileged,
+                observing: false,
+            },
+            handler,
+            &mut None,
+            None,
+        )
+        .map(|execution| self.publish_result(execution))
     }
 
     fn execute_with_coordination(
@@ -633,10 +982,13 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         self.invoke(
             combination,
             owner,
-            true,
+            InvokeFlags {
+                privileged: true,
+                observing: false,
+            },
             handler,
             &mut Some(coordinator),
-            false,
+            None,
         )
         .map(|execution| self.publish_result(execution))
     }
@@ -645,12 +997,20 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         &self,
         combination: Tree,
         owner: Option<ObjectOwner>,
-        privileged: bool,
+        flags: InvokeFlags,
         handler: &mut dyn FnMut(Handle) -> EffectAction,
         coordinator: &mut Option<&mut Coordinator<'_>>,
-        observing: bool,
+        on_start: Option<&mut ApplicationObserver<'_>>,
     ) -> Result<OwnedExecution, ExecutionError> {
-        let contents = self.get_tree(combination)?;
+        let InvokeFlags {
+            privileged,
+            observing,
+        } = flags;
+        let input_combination = combination;
+        let application = Some(combination.into_ref().application());
+        let contents = self
+            .get_tree(combination)
+            .map_err(|_| ExecutionError::InvalidApplication)?;
         let limit = crate::runtime::memory_limit(self, &contents)?;
         let admission = Arc::new(if privileged {
             kernel::memory::Admission::unreserved()
@@ -658,14 +1018,24 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
             kernel::memory::Admission::new(limit).map_err(ExecutionError::Admission)?
         });
         let mut owners: Vec<_> = owner.into_iter().collect();
-        let (function, combination, profiles, mut memory) = match self
-            .callable(&contents, &mut owners)?
-        {
-            Callable::Continuation(mut function, address, author, mut memory) => {
-                memory.enforce(!privileged);
-                if memory.set_limit(limit).is_err() {
+        let (function, combination, profiles, memory) = match self.callable_target(&contents)? {
+            CallableTarget::Continuation(tag, payload) => {
+                let prepared = self.continuation(tag, payload, &mut owners, |memory| {
+                    memory.enforce(!privileged);
+                    if memory.set_limit(limit).is_err()
+                        || memory.attach(&admission).is_err()
+                        || memory.charge(INVOCATION_COST).is_err()
+                    {
+                        if let Some(error) = memory.capacity_failure() {
+                            return Err(ExecutionError::Admission(error));
+                        }
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })?;
+                let Some((mut function, address, author, memory)) = prepared else {
                     return Ok(self.memory_failure(limit));
-                }
+                };
                 let reply = handles::insert(&mut function, address, contents[2]);
                 let profiles = if !privileged && self.profile.load(Ordering::Relaxed) {
                     self.application_profile(author).into_iter().collect()
@@ -679,7 +1049,16 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     memory,
                 )
             }
-            Callable::Runnable(executable, arguments) => {
+            CallableTarget::Runnable(tag, arguments) => {
+                let executable = self
+                    .trust
+                    .runnable(self, tag)
+                    .map_err(|_| ExecutionError::InvalidApplication)?;
+                let mut memory = kernel::memory::Budget::new(limit);
+                memory.enforce(!privileged);
+                if memory.attach(&admission).is_err() || memory.charge(INVOCATION_COST).is_err() {
+                    return self.allocation_failure(&memory);
+                }
                 let mut function = self.image(executable)?;
                 let root = handles::insert(&mut function, handles::HANDLE_BASE, combination.into());
                 let profiles = if !privileged && self.profile.load(Ordering::Relaxed) {
@@ -687,20 +1066,33 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                 } else {
                     Vec::new()
                 };
-                let function = function.apply(pack_reference(root));
-                let mut memory = kernel::memory::Budget::new(limit);
-                memory.enforce(!privileged);
-                (function, combination, profiles, memory)
+                (
+                    function.apply(pack_reference(root)),
+                    combination,
+                    profiles,
+                    memory,
+                )
+            }
+            CallableTarget::Error(tag) => {
+                let error = self
+                    .canonicalize(tag.into())
+                    .map_err(|_| ExecutionError::InvalidApplication)?;
+                return Err(ExecutionError::ApplicationError(error));
             }
         };
-        if memory.attach(admission.clone()).is_err() || memory.charge(INVOCATION_COST).is_err() {
-            return self.allocation_failure(&memory);
+        if let Some(on_start) = on_start {
+            let origin = (!combination
+                .as_handle()
+                .same_encoding(input_combination.as_handle()))
+            .then_some(combination);
+            on_start(origin, &admission);
         }
         self.resume(
             Invocation {
                 runtime_id: self.image_cache_id,
                 function,
                 combination,
+                application,
                 privileged,
                 pending: None,
                 profiles,
@@ -757,32 +1149,29 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         }
     }
 
-    /// What `contents`, a combination, applies: a continuation taking one reply, or a
-    /// trusted Runnable found by following the first element of each Tree.
-    fn callable(
-        &self,
-        contents: &[Handle],
-        owners: &mut Vec<ObjectOwner>,
-    ) -> Result<Callable, ExecutionError> {
+    fn callable_target(&self, contents: &[Handle]) -> Result<CallableTarget, ExecutionError> {
         let mut procedure = *contents.get(1).ok_or(ExecutionError::InvalidApplication)?;
         let mut arguments = contents.len().saturating_sub(2);
         loop {
             let tree = Tree::try_from(procedure).map_err(|_| ExecutionError::InvalidApplication)?;
-            if let Some((function, address, author, memory)) = self.continuation(tree, owners)? {
-                if contents.len() != 3 {
-                    return Err(ExecutionError::InvalidApplication);
-                }
-                return Ok(Callable::Continuation(function, address, author, memory));
-            }
             let fields = self
                 .get_tree(tree)
                 .map_err(|_| ExecutionError::InvalidApplication)?;
+            if let Some(payload) = Self::continuation_payload(tree, &fields)? {
+                if contents.len() != 3 {
+                    return Err(ExecutionError::InvalidApplication);
+                }
+                return Ok(CallableTarget::Continuation(tree, payload));
+            }
+            if tree.is_tag()
+                && let [_, _, kind] = fields.as_ref()
+                && kind.same_encoding(&Blob::literal(b"Error").unwrap().into())
+            {
+                return Ok(CallableTarget::Error(tree));
+            }
             procedure = *fields.get(1).ok_or(ExecutionError::InvalidApplication)?;
             if Blob::try_from(procedure).is_ok() {
-                return Ok(Callable::Runnable(
-                    self.trust.runnable(self, tree)?,
-                    arguments,
-                ));
+                return Ok(CallableTarget::Runnable(tree, arguments));
             }
             arguments += fields.len().saturating_sub(2);
         }
@@ -791,7 +1180,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
     fn tag(&self, data: ImmutableBytes) -> OwnedValue {
         let (tree, owner) = unsafe { self.memory().add_owned_tree_backing(data) };
         OwnedValue {
-            value: tree.tag_descriptor().into(),
+            value: self.tag_tree(tree).into(),
             owner,
         }
     }
@@ -816,8 +1205,16 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         assert!(rest.is_empty());
         for slot in slots {
             let address = handles::HANDLE_BASE + u32::from_le_bytes(*slot) as usize * HANDLE_SIZE;
-            let value = handles::resolve(function, address);
-            descriptors.replace(address, self.memory().own(self, value)?);
+            let mut bytes = [0; HANDLE_SIZE];
+            let owner = match handles::read(function, address, &mut bytes) {
+                0 => None,
+                HANDLE_SIZE => self.memory().own(
+                    self,
+                    unsafe { Handle::parse(bytes) }.expect("invalid handle cell"),
+                )?,
+                _ => panic!("truncated handle cell"),
+            };
+            descriptors.replace(address, owner);
         }
         descriptors.displaced.clear();
         Ok(())
@@ -834,6 +1231,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
             runtime_id,
             function: mut f,
             combination,
+            application,
             privileged,
             mut pending,
             profiles,
@@ -851,15 +1249,29 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
             };
             self.record_force(started);
             let Value::Function(g) = value else {
-                return Err(ExecutionError::InvalidApplication);
+                return Err(ExecutionError::InvalidExecution(
+                    "native code returned a non-function",
+                ));
             };
-            let (effect, mut args) = g
-                .into_inner()
-                .into_symbolic()
-                .ok_or(ExecutionError::InvalidApplication)?;
-            let effect: ArcaBlob = effect
-                .try_into()
-                .map_err(|_| ExecutionError::InvalidApplication)?;
+            let (effect, mut args) =
+                g.into_inner()
+                    .into_symbolic()
+                    .ok_or(ExecutionError::InvalidExecution(
+                        "native code returned a non-symbolic function",
+                    ))?;
+            let effect: ArcaBlob = effect.try_into().map_err(|_| {
+                ExecutionError::InvalidExecution("native call has a non-Blob effect name")
+            })?;
+            if effect.is_empty()
+                && matches!(args.front(), Some(Value::Blob(marker)) if &**marker == b"exception")
+                && let Some(Value::Blob(reason)) = args.back()
+            {
+                let reason = self.add_blob(reason);
+                let reason = self
+                    .canonicalize_blob(reason)
+                    .expect("stored exception Blob");
+                return Err(ExecutionError::NativeException(reason));
+            }
             if memory.charge(8192).is_err() {
                 return self.allocation_failure(&memory);
             }
@@ -868,7 +1280,9 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                 self.record_kernel_call(&effect);
             }
             let Some(Value::Function(mut k)) = args.pop_back() else {
-                return Err(ExecutionError::InvalidApplication);
+                return Err(ExecutionError::InvalidExecution(
+                    "native call has no return continuation",
+                ));
             };
 
             let result_address = if matches!(
@@ -940,19 +1354,15 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     };
                     let target = handles::resolve(&mut k, unpack_reference(&value));
                     let function = k.apply(kernel::prelude::Word::new(0));
-                    if !observing && &*key == b"fix::log" && !payload.is_empty() {
-                        kernel::host::os::evaluation_step(EvaluationStep {
-                            node: None,
-                            sequence: 0,
-                            location: alloc::vec::Vec::new(),
-                            task: Default::default(),
-                            phase: EvaluationPhase::Log(
-                                alloc::string::String::from_utf8_lossy(&payload).into_owned(),
-                            ),
-                        });
+                    if !observing {
+                        report_advice_log(&key, &payload);
                     }
-                    let copied = fixhandle::accounting::allocation(key.len())
-                        .saturating_add(fixhandle::accounting::allocation(payload.len()));
+                    let copied = if kernel::memory::ACCOUNTING_ENABLED {
+                        fixhandle::accounting::allocation(key.len())
+                            .saturating_add(fixhandle::accounting::allocation(payload.len()))
+                    } else {
+                        0
+                    };
                     if memory.charge(copied).is_err() {
                         return self.allocation_failure(&memory);
                     }
@@ -967,16 +1377,16 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     {
                         return self.allocation_failure(&memory);
                     }
+                    let observer_memory = memory
+                        .retain(observed_bytes)
+                        .expect("advice has an admission");
+                    let delivery_memory = memory
+                        .retain(delivery_bytes)
+                        .expect("advice has an admission");
                     if observing {
                         memory.release(temporary);
-                        let observer_memory = Arc::new(
-                            memory
-                                .retain(observed_bytes)
-                                .expect("advice has an admission"),
-                        );
-                        let delivery_memory = memory
-                            .retain(delivery_bytes)
-                            .expect("advice has an admission");
+                        let observer_memory =
+                            kernel::memory::ACCOUNTING_ENABLED.then(|| Arc::new(observer_memory));
                         return Ok(OwnedExecution::Advice {
                             event: Advice {
                                 target,
@@ -996,6 +1406,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                                     runtime_id,
                                     function,
                                     combination,
+                                    application,
                                     privileged,
                                     pending,
                                     profiles,
@@ -1004,7 +1415,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                                     owners,
                                     descriptors,
                                 },
-                                application: None,
+                                certification: None,
                             },
                         });
                     }
@@ -1064,42 +1475,35 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     };
 
                     memory.release(temporary);
-                    let Some(Value::Word(allowance)) = args.pop_back() else {
+                    let Some(Value::Word(_)) = args.pop_back() else {
                         panic!("missing capture allowance")
                     };
-                    let metadata = fixhandle::accounting::BUDGET;
-                    if memory.charge(metadata).is_err() {
+                    let Some(continuation) = self.capture(
+                        continuation::Frame {
+                            function: k,
+                            used: used.read() as usize,
+                            reply,
+                            attachments,
+                            combination,
+                        },
+                        &mut memory,
+                        &*effect == b"eval",
+                    )?
+                    else {
                         return self.allocation_failure(&memory);
-                    }
-                    let retained = allowance.read() as usize;
-                    if memory.charge(retained - metadata).is_err() {
-                        return self.allocation_failure(&memory);
-                    }
-                    let mut captured_memory = memory.clone();
-                    captured_memory.release(retained + INVOCATION_COST);
-                    let continuation = self.capture(
-                        k,
-                        used.read() as usize,
-                        reply,
-                        attachments,
-                        combination,
-                        captured_memory,
-                    );
-                    if let Some(memory) = memory.retain(retained) {
-                        self.memory().keep_memory(memory);
-                    }
+                    };
                     if &*effect == b"eval" {
                         let metadata = Blob::literal(&(memory.limit() as u64).to_le_bytes())
                             .unwrap()
                             .into();
-                        return Ok(OwnedExecution::Complete(
-                            self.own(
-                                self.add_tree(&[metadata, continuation.into(), value])
-                                    .into_ref()
-                                    .application()
-                                    .into(),
-                            )?,
-                        ));
+                        // The continuation and state have no other outward handle.
+                        let thunk = unsafe {
+                            self.memory().add_application_definition(
+                                &[metadata, continuation.into(), value],
+                                application,
+                            )
+                        };
+                        return Ok(OwnedExecution::Complete(self.own(thunk.into())?));
                     }
                     return if &*effect != b"call_cc" {
                         Ok(OwnedExecution::Complete(self.own(
@@ -1110,14 +1514,19 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                             .unwrap()
                             .into();
                         let combination = self.add_tree(&[metadata, value, continuation.into()]);
+                        drop(memory);
+                        drop(admission);
                         let owner = self.memory().own(self, combination.into())?;
                         let mut execution = self.invoke(
                             combination,
                             owner,
-                            privileged,
+                            InvokeFlags {
+                                privileged,
+                                observing,
+                            },
                             handler,
                             coordinator,
-                            observing,
+                            None,
                         )?;
                         if let OwnedExecution::Advice { suspended, .. } = &mut execution {
                             suspended.invocation.profiles.extend(profiles);
@@ -1128,20 +1537,25 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                 b"lift" => {
                     let slots: ArcaBlob = args.pop_back().unwrap().try_into().unwrap();
                     let objects: Tuple = args.pop_back().unwrap().try_into().unwrap();
-                    let total = objects
-                        .inner()
-                        .iter()
-                        .map(|record| {
-                            let Value::Tuple(record) = record else {
-                                panic!("invalid local object")
-                            };
-                            let Value::Word(bytes) = &record.inner()[2] else {
-                                panic!("missing object length")
-                            };
-                            fixhandle::accounting::object(bytes.read() as usize)
-                        })
-                        .fold(0usize, usize::saturating_add);
-                    let retained = self.lift(&mut k, objects, &slots, &memory, &mut descriptors)?;
+                    let total = if kernel::memory::ACCOUNTING_ENABLED {
+                        objects
+                            .inner()
+                            .iter()
+                            .map(|record| {
+                                let Value::Tuple(record) = record else {
+                                    panic!("invalid local object")
+                                };
+                                let Value::Word(bytes) = &record.inner()[2] else {
+                                    panic!("missing object length")
+                                };
+                                fixhandle::accounting::object(bytes.read() as usize)
+                            })
+                            .fold(0usize, usize::saturating_add)
+                    } else {
+                        0
+                    };
+                    let retained =
+                        self.lift(&mut k, objects, &slots, &mut memory, &mut descriptors)?;
                     memory.release(total.saturating_sub(retained));
                     k.apply(kernel::prelude::Word::new(0))
                 }
@@ -1237,14 +1651,13 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     };
                     let name = Blob::try_from(handles::resolve(&mut k, unpack_reference(&value)))
                         .expect("expected Blob Object");
-                    if memory
-                        .charge(fixhandle::accounting::allocation(length.read() as usize))
-                        .is_err()
-                    {
-                        return self.allocation_failure(&memory);
+                    if kernel::memory::ACCOUNTING_ENABLED {
+                        let cost = fixhandle::accounting::allocation(length.read() as usize);
+                        if memory.charge(cost).is_err() {
+                            return self.allocation_failure(&memory);
+                        }
+                        temporary = temporary.saturating_add(cost);
                     }
-                    temporary = temporary
-                        .saturating_add(fixhandle::accounting::allocation(length.read() as usize));
                     let backing = self.get_blob_backing(name)?;
                     let mut offset = offset.read() as usize;
                     let mut destination = destination.read() as usize;
@@ -1282,15 +1695,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     };
                     let name = Blob::try_from(handles::resolve(&mut k, unpack_reference(&b)))
                         .expect("expected blob object");
-                    if memory
-                        .charge(fixhandle::accounting::mapping(name.len()))
-                        .is_err()
-                    {
-                        return self.allocation_failure(&memory);
-                    }
-                    temporary =
-                        temporary.saturating_add(fixhandle::accounting::mapping(name.len()));
-                    k.apply(self.get_blob_backing(name)?.attachment())
+                    k.apply(self.get_blob_backing(name).unwrap().attachment())
                 }
                 b"get_tree_element" => {
                     let started = profile.then(kernel::tsc::read);
@@ -1308,7 +1713,14 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     temporary += 4096;
                     let index = index.read() as usize;
                     assert!(index < tree.len(), "Tree index out of bounds");
-                    let child = handles::read_backing(&self.get_tree_backing(tree).unwrap(), index);
+                    let backing = match self.get_tree_backing(tree) {
+                        Ok(backing) => backing,
+                        Err(crate::storage::StorageError::OpaqueContinuation) => {
+                            return Ok(self.trap(WASM_TRAP_UNREACHABLE));
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                    let child = handles::read_backing(&backing, index);
                     if coordinator.is_some() {
                         self.write_descriptor(&mut k, &mut descriptors, result_address, child)?;
                     } else {
@@ -1318,6 +1730,44 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     self.record_call_time(b"get_tree_element", started);
                     result
                 }
+                b"get_tree_elements" => {
+                    let started = profile.then(kernel::tsc::read);
+                    let Some(Value::Blob(destinations)) = args.pop_back() else {
+                        panic!("missing Tree destinations");
+                    };
+                    let Some(Value::Word(offset)) = args.pop_back() else {
+                        panic!("missing Tree offset");
+                    };
+                    let Some(Value::Blob(source)) = args.pop_back() else {
+                        panic!("missing Tree handle");
+                    };
+                    if kernel::memory::ACCOUNTING_ENABLED {
+                        let cost = 4096 + fixhandle::accounting::allocation(destinations.len());
+                        if memory.charge(cost).is_err() {
+                            return self.allocation_failure(&memory);
+                        }
+                        temporary += cost;
+                    }
+                    let tree = Tree::try_from(handles::resolve(&mut k, unpack_reference(&source)))
+                        .expect("expected Tree Object");
+                    let offset = offset.read() as usize;
+                    let (cells, remainder) = destinations.as_chunks::<8>();
+                    assert!(remainder.is_empty());
+                    assert!(offset <= tree.len() && cells.len() <= tree.len() - offset);
+                    let backing = match self.get_tree_backing(tree) {
+                        Ok(backing) => backing,
+                        Err(crate::storage::StorageError::OpaqueContinuation) => {
+                            return Ok(self.trap(WASM_TRAP_UNREACHABLE));
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                    for (index, cell) in cells.iter().enumerate() {
+                        let child = handles::read_backing(&backing, offset + index);
+                        handles::insert(&mut k, handles::reference(cell), child);
+                    }
+                    self.record_call_time(b"get_tree_element", started);
+                    k.apply(kernel::prelude::Word::new(0))
+                }
                 b"get_tree" => {
                     let started = profile.then(kernel::tsc::read);
                     let Some(Value::Blob(reference)) = args.pop_back() else {
@@ -1326,18 +1776,13 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     let name =
                         Tree::try_from(handles::resolve(&mut k, unpack_reference(&reference)))
                             .expect("expected tree object");
-                    if memory
-                        .charge(fixhandle::accounting::mapping(
-                            (name.len()).saturating_mul(32),
-                        ))
-                        .is_err()
-                    {
-                        return self.allocation_failure(&memory);
-                    }
-                    temporary = temporary.saturating_add(fixhandle::accounting::mapping(
-                        (name.len()).saturating_mul(32),
-                    ));
-                    let backing = self.get_tree_backing(name).unwrap();
+                    let backing = match self.get_tree_backing(name) {
+                        Ok(backing) => backing,
+                        Err(crate::storage::StorageError::OpaqueContinuation) => {
+                            return Ok(self.trap(WASM_TRAP_UNREACHABLE));
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
                     let result = k.apply(backing.attachment());
                     self.record_call_time(b"get_tree", started);
                     result

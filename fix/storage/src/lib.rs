@@ -5,6 +5,7 @@ extern crate alloc;
 extern crate std;
 
 use alloc::{boxed::Box, string::String};
+use bytes::Buf;
 use fixhandle::*;
 pub use fixrepository::StorageError;
 
@@ -96,6 +97,11 @@ pub trait Storage {
     fn add_blob_backing(&self, data: ImmutableBytes) -> Blob;
     fn add_tree(&self, data: &[Handle]) -> Tree;
 
+    /// Issues a Tag for a stored Tree on behalf of a trusted caller.
+    fn tag_tree(&self, tree: Tree) -> Tree {
+        tree.tag_descriptor()
+    }
+
     /// # Safety
     /// Every entry must encode a handle with established naming provenance.
     unsafe fn add_tree_backing(&self, data: ImmutableBytes) -> Tree;
@@ -179,8 +185,10 @@ pub trait Storage {
                 }
             }
             ObjectView::Blob(blob) => {
-                let data = self.get_blob(*blob)?;
-                self.add_blob(&data[start..end]).into_ref().into()
+                let mut data = self.get_blob_backing(*blob)?.into_buf();
+                data.advance(start);
+                let range = data.copy_to_bytes(end - start);
+                self.add_blob(&range).into_ref().into()
             }
         })
     }
@@ -188,8 +196,7 @@ pub trait Storage {
     /// For trusted kernel/storage issuers only.
     fn certificate(&self, kind: u64, input: Handle, result: Handle) -> Tree {
         let claim = self.add_tree(&[self.add_blob(&kind.to_le_bytes()).into(), input, result]);
-        self.add_tree(&[self.add_tree(&[]).into(), claim.into_ref().into()])
-            .tag_descriptor()
+        self.tag_tree(self.add_tree(&[self.add_tree(&[]).into(), claim.into_ref().into()]))
     }
 
     /// Returns the assertion's Object descriptor; its data may be unavailable.
@@ -235,6 +242,9 @@ impl<S: Storage + ?Sized> Storage for alloc::sync::Arc<S> {
     }
     fn add_tree(&self, data: &[Handle]) -> Tree {
         (**self).add_tree(data)
+    }
+    fn tag_tree(&self, tree: Tree) -> Tree {
+        (**self).tag_tree(tree)
     }
     unsafe fn add_tree_backing(&self, data: ImmutableBytes) -> Tree {
         unsafe { (**self).add_tree_backing(data) }

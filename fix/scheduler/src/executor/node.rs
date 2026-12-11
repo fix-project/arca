@@ -6,11 +6,13 @@ use alloc::{rc::Rc, string::String};
 use core::fmt::Write;
 use fixwasm::{Error, ThunkType, Value as AsValue, ValueType};
 
+pub(super) type NodeKey = (u64, [u8; 32]);
+
 /// A dependency-graph node, keyed by operation and input identity.
 #[derive(Clone)]
 pub struct Node {
     input: Rc<Value>,
-    key: (u64, [u8; 32]),
+    pub(super) key: NodeKey,
 }
 
 impl Node {
@@ -93,9 +95,9 @@ impl Node {
 pub(crate) fn describe_application(input: &Value) -> Result<String, Error> {
     let combination = storage::identify(input)?.ok_or(Error::OutOfBounds)?;
     let budget = child(&combination, 0)?.read_u64()?;
-    let canonical = storage::canonical_value(&combination)?.raw_handle_bytes()?;
+    let name = combination.raw_handle_bytes()?;
     let mut description = String::from("combination ");
-    for byte in canonical {
+    for byte in name {
         let _ = write!(description, "{byte:02x}");
     }
     let _ = write!(description, " (requested {budget} bytes)");

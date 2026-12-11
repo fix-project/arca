@@ -1,0 +1,7 @@
+load("//build:fix.bzl", "fix_program_install")
+
+fix_program_install(
+    name = "install",
+    programs = {"//programs/fix/schedulers:parallel_elf": "parallel"},
+    tags = ["manual"],
+)
