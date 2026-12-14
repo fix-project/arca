@@ -114,6 +114,9 @@ impl Shell {
     pub fn call(&mut self, value: &Value) -> Result<Value, Error> {
         Self::with(|client| client.call(value.inner())).map(Value::from_inner)
     }
+    pub fn load(&mut self, value: &Value) -> Result<Value, Error> {
+        Self::with(|client| client.load(value.inner())).map(Value::from_inner)
+    }
     pub fn schedule(&mut self, value: &Value) -> Result<Value, Error> {
         Self::with(|client| client.schedule(value.inner())).map(Value::from_inner)
     }

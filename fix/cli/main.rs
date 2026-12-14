@@ -1,6 +1,7 @@
 mod flatware;
 mod repl;
 mod top;
+mod tui;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use fix::FailureKind;
@@ -62,6 +63,13 @@ enum Command {
 
     /// Monitor cluster load and live work in this repository.
     Top,
+    /// Browse repository labels and objects in an interactive terminal.
+    ///
+    /// Press ? for keys. Evaluation and backing acquisition require explicit actions.
+    Tui {
+        /// Evaluate a Fix expression and open its result.
+        expression: Option<String>,
+    },
     /// Create an empty repository in the current directory.
     Init,
     /// Install a bootstrap seed and default programs in the user Fix store.
@@ -480,6 +488,7 @@ fn run_command(
                 | Command::FlatwareExport { .. }
                 | Command::Repl
                 | Command::Top
+                | Command::Tui { .. }
                 | Command::Serve { .. }
         )
     {
@@ -492,6 +501,7 @@ fn run_command(
             Ok(0)
         }
         Command::Top => top::run(global.open(options)?),
+        Command::Tui { expression } => tui::run(&global, options, expression.as_deref()),
         Command::Repl => repl::run(global.open(options)?, bindings),
         Command::Eval { expression } => {
             let mut client = global.open(options)?;

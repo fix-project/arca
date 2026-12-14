@@ -611,6 +611,85 @@ fn schedulers_choose_whether_to_persist_coupons() {
 }
 
 #[test]
+fn force_chain_returns_coupons_for_mixed_thunk_encodings() {
+    use fixrepository::{
+        Repository,
+        handle::{Blob, Handle},
+    };
+
+    let directory = repository("force-chain");
+    let repository = Repository::open(directory.join(".fix").to_str().unwrap())
+        .unwrap()
+        .unsigned();
+    let payload = [42; 64];
+    let reference = repository.create_blob(&payload).unwrap().into_ref();
+    let reference_name = Handle::from(reference).to_string();
+    let index = Blob::literal(&0u64.to_le_bytes()).unwrap().into();
+    let mut thunk = reference.identification();
+    let mut intermediate = thunk;
+    let chain_length = 2048;
+    for step in 1..=chain_length {
+        let selected = match step % 3 {
+            0 => thunk.into(),
+            1 => thunk.strict().into(),
+            _ => thunk.shallow().into(),
+        };
+        let target = repository.create_tree(&[selected]).unwrap().into_ref();
+        thunk = repository
+            .create_tree(&[target.into(), index])
+            .unwrap()
+            .into_ref()
+            .selection();
+        if step == chain_length / 2 {
+            intermediate = thunk;
+        }
+    }
+
+    let check_force = |client: &mut Client, subject: Handle| {
+        let limits = client.blob(&(1u64 << 30).to_le_bytes()).unwrap();
+        let scheduler = client.lookup("scheduler").unwrap();
+        let operation = client.blob(b"force").unwrap();
+        let input = client.lookup(&subject.to_string()).unwrap();
+        let request = client
+            .tree(&[limits, scheduler, operation, input.clone()])
+            .unwrap();
+        let coupon = client.schedule(&request).unwrap();
+        let result = client.claimed(&coupon, 3, &input).unwrap();
+        assert_eq!(client.value_type(&result).unwrap(), ValueType::Ref);
+        assert_eq!(client.save(&result).unwrap(), reference_name);
+
+        let force = Blob::literal(&3u64.to_le_bytes()).unwrap().into();
+        let saved = client.save(&coupon).unwrap();
+        assert!(
+            repository
+                .claims(&[force, subject])
+                .unwrap()
+                .iter()
+                .any(|claim| claim.as_handle().to_string() == saved)
+        );
+    };
+
+    let mut session = client(&directory);
+    check_force(&mut session, intermediate.into());
+    session.close().unwrap();
+
+    let mut session = client(&directory);
+    check_force(&mut session, thunk.into());
+    let input = session.lookup(&Handle::from(thunk).to_string()).unwrap();
+    let shallow = session.shallow(&input).unwrap();
+    let result = session.eval(&shallow).unwrap();
+    assert_eq!(session.value_type(&result).unwrap(), ValueType::Ref);
+    assert_eq!(session.save(&result).unwrap(), reference_name);
+    let strict = session.strict(&input).unwrap();
+    let result = session.eval(&strict).unwrap();
+    assert_eq!(session.value_type(&result).unwrap(), ValueType::Object);
+    let mut bytes = [0; 64];
+    session.read(&result, 0, &mut bytes).unwrap();
+    assert_eq!(bytes, payload);
+    session.close().unwrap();
+}
+
+#[test]
 fn hint_persists_apply_and_eval_coupons_for_advised_inputs() {
     use fixrepository::handle::{Blob, Handle, Ref, Tree};
 

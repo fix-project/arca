@@ -237,6 +237,30 @@ fn run_guest(
     })
 }
 
+pub(crate) fn run_in_filesystem(
+    client: &mut Client,
+    root: Value,
+    working_directory: &[u8],
+    command: &[&[u8]],
+) -> Result<(u32, Value, Value)> {
+    let args = std::iter::once(blob(b"wali"))
+        .chain(command.iter().map(|arg| blob(arg)))
+        .collect::<Vec<_>>();
+    let env = [
+        blob(b"PATH=/usr/bin:/bin"),
+        blob(&[b"PWD=", working_directory].concat()),
+    ];
+    let mounts = [
+        stream(b"stdin", b""),
+        stream(b"stdout", b""),
+        stream(b"stderr", b""),
+        mount("/", root)?,
+    ];
+    let output = run_guest(client, 512 << 20, &args, &env, &mounts)?;
+    let filesystem = field(&output.descriptors, 3)?;
+    Ok((output.status, filesystem, output.result))
+}
+
 impl Run {
     fn execute(
         self,

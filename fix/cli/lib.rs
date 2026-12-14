@@ -14,6 +14,10 @@ pub mod commands;
 pub mod configuration;
 pub mod expressions;
 mod info;
+pub use info::{
+    ClaimFormat, TagIndex, coupon_claim_format, coupon_format, coupons_for_input,
+    kernel_coupon_claim, kernel_coupon_results, recorded_claim_format, related_tags, tag_subject,
+};
 pub mod remotes;
 pub mod shell;
 pub use shell::Shell;
