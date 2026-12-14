@@ -1,0 +1,29 @@
+load("@bazel_lib//lib:directory_path.bzl", "directory_path")
+load("//bootstrap:files.bzl", "mapped_directory", "unpack_tar")
+load("//packages/base:defs.bzl", "fix_package")
+
+unpack_tar(name = "sdk", src = "//bootstrap:wali_cxx_eh_sysroot", tags = ["manual"])
+directory_path(name = "sysroot", directory = ":sdk", path = "sysroot", tags = ["manual"])
+directory_path(name = "resource_lib", directory = ":sdk", path = "resource/lib", tags = ["manual"])
+
+mapped_directory(
+    name = "root",
+    srcs = {
+        "//bootstrap:clang_guest.wasm": "bin/clang",
+        "//bootstrap:lld_guest.wasm": "bin/wasm-ld",
+        "//bootstrap:llvm-ar_guest.wasm": "bin/llvm-ar",
+        "//bootstrap:llvm-nm_guest.wasm": "bin/llvm-nm",
+        ":sysroot": "sysroot",
+        ":resource_lib": "resource/lib",
+        "//bootstrap:clang_headers": "resource/include",
+    },
+    tags = ["manual"],
+)
+
+fix_package(
+    name = "llvm",
+    deps = {"merge": "base/fix-mergedirs"},
+    programs = {"//programs/flatware/package:package": "project"},
+    root = ":root",
+    directories = {"bin": ["refs", "0755"], "sysroot": ["objects", "0644"], "resource": ["objects", "0644"]},
+)

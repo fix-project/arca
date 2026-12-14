@@ -1,0 +1,19 @@
+project = @label("fs-package")
+shell = @label("wali")
+base = @label("base")
+merge = @label("fs-merge")
+limit = 8589934592u64
+cmake = @script("dev/cmake/compute.fix"
+  (("project" project) ("shell" shell) ("base" base)
+   ("source" @script("dev/cmake/sources.fix")) ("limit" limit)))
+ffmpeg = @script("media/ffmpeg/compute.fix"
+  (("project" project) ("shell" shell) ("base" base)
+   ("source" @script("media/ffmpeg/sources.fix")) ("limit" limit)))
+hello = @script("text/hello/compute.fix"
+  (("project" project) ("shell" shell) ("base" base)
+   ("source" @script("text/hello/sources.fix")) ("limit" limit)))
+tex = @script("text/tex/compute.fix"
+  (("project" project) ("shell" shell) ("base" base)
+   ("source" @script("text/tex/sources.fix")) ("limit" 4294967296u64)))
+directory = (0u64 3u8 1u64 0u64 0u64 0u64 0u64 493u64)
+("/" directory #(268435456u64 merge "overlay" base cmake ffmpeg hello tex) 1u8)

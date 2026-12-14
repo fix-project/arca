@@ -1,0 +1,28 @@
+load("//packages/base:defs.bzl", "fix_package")
+
+fix_package(
+    name = "make",
+    deps = {
+        "busybox": "base/busybox",
+        "flatware": "base/flatware",
+        "llvm": "base/llvm",
+        "merge": "base/fix-mergedirs",
+        "shell": "//programs/wali:wali",
+    },
+    programs = {"//programs/flatware/package:package": "project"},
+    data = {
+        "build.sh": "build.sh",
+        "sources.fix": "sources.fix",
+        "wali-config.h": "wali-config.h",
+        "//packages:flatware-shell.fix": "flatware-shell.fix",
+    },
+    install_label = "gnu-make",
+    memory_mib = 2048,
+)
+
+filegroup(
+    name = "archive",
+    srcs = [":make"],
+    output_group = "archive",
+    visibility = ["//tests/flatware:__pkg__"],
+)

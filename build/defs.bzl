@@ -223,6 +223,7 @@ def _fix_script_test(ctx):
         "FIX_TEST_SCHEDULER": ctx.attr.scheduler,
         "FIX_TEST_JOBS": str(ctx.attr.jobs),
         "FIX_TEST_EXPECTED": ctx.attr.expected,
+        "FIX_TEST_EXPECTED_STDERR": ctx.attr.expected_stderr,
     }
     runfiles = ctx.runfiles(files = ctx.files.data + archives + [ctx.executable.fix, ctx.executable.seed])
     for target in [ctx.attr.fix, ctx.attr.driver, ctx.attr.seed]:
@@ -232,7 +233,7 @@ def _fix_script_test(ctx):
 fix_script_test = rule(
     implementation = _fix_script_test,
     test = True,
-    doc = "Runs `script` in the bootstrap seed plus the ELFs in `data` as Runnables, and checks the result Blob.",
+    doc = "Runs `script` in the bootstrap seed plus the ELFs in `data` as Runnables, and checks the result Blob and, when `expected_stderr` is set, the script's stderr.",
     attrs = {
         "driver": attr.label(default = "//build:fix_test", executable = True, cfg = "exec"),
         "fix": attr.label(default = "//fix/cli:fix", executable = True, cfg = "target"),
@@ -243,6 +244,7 @@ fix_script_test = rule(
         "data": attr.label_list(allow_files = True),
         "jobs": attr.int(default = 1),
         "expected": attr.string(mandatory = True),
+        "expected_stderr": attr.string(),
     },
 )
 

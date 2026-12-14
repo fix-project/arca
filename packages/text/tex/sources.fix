@@ -1,0 +1,5 @@
+(@todo("2577821c3c76cbd7034ed49a2c0031f3734dae89d322ae999efefc0800000c90" "https://codeload.github.com/tex-live/texlive-source/tar.gz/dce038dd1bd98fac739254da4a2066c8347cdf6c")
+ @todo("9ec9e4c367afddea98b289f790f7645c075693609dfe100ebc71000000000c90" "https://mirrors.ibiblio.org/CTAN/systems/texlive/tlnet/archive/plain.r75712.tar.xz")
+ @todo("3678196b4d7b99a076bc98dd4772bd1c84f91ba6b690614d7458000000000c90" "https://mirrors.ibiblio.org/CTAN/systems/texlive/tlnet/archive/hyphen-base.r78076.tar.xz")
+ @todo("a7f3eb495f490d30ad0084b56c88498e41f07ad87be2e453f0a1030000000c90" "https://mirrors.ibiblio.org/CTAN/systems/texlive/tlnet/archive/cm.r57963.tar.xz")
+ @todo("06224cae4cbcac33358a2803d9c48a021658bddeca38032a2c77000000000c90" "https://mirrors.ibiblio.org/CTAN/systems/texlive/tlnet/archive/knuth-lib.r57963.tar.xz"))

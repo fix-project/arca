@@ -1,0 +1,192 @@
+--- a/texk/kpathsea/configure
++++ b/texk/kpathsea/configure
+@@ -3565,29 +3565,12 @@
+ esac
+ 
+-# Do 'set' in a subshell so we don't clobber the current shell's
+-# arguments.  Must try -L first in case configure is actually a
+-# symlink; some systems play weird games with the mod time of symlinks
+-# (eg FreeBSD returns the mod time of the symlink's containing
+-# directory).
+-am_build_env_is_sane=no
+-am_has_slept=no
++am_build_env_is_sane=yes
++am_sleep_pid=
+ rm -f conftest.file
+-for am_try in 1 2; do
+-  echo "timestamp, slept: $am_has_slept" > conftest.file
+-  if (
+-    set X `ls -Lt "$srcdir/configure" conftest.file 2> /dev/null`
+-    if test "$*" = "X"; then
+-      # -L didn't work.
+-      set X `ls -t "$srcdir/configure" conftest.file`
+-    fi
+-    test "$2" = conftest.file
+-  ); then
+-    am_build_env_is_sane=yes
+-    break
+-  fi
+-  # Just in case.
+-  sleep "$am_cv_filesystem_timestamp_resolution"
+-  am_has_slept=yes
+-done
++echo timestamp > conftest.file
++if test "$srcdir/configure" -nt conftest.file; then
++  am_build_env_is_sane=no
++fi
++rm -f conftest.file
+ 
+ { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $am_build_env_is_sane" >&5
+@@ -3597,16 +3580,4 @@
+ Check your system clock" "$LINENO" 5
+ fi
+-
+-# If we didn't sleep, we still need to ensure time stamps of config.status and
+-# generated files are strictly newer.
+-am_sleep_pid=
+-if grep 'slept: no' conftest.file >/dev/null 2>&1
+-then :
+-    ( sleep "$am_cv_filesystem_timestamp_resolution" ) &
+-  am_sleep_pid=$!
+-
+-fi
+-
+-rm -f conftest.file
+ 
+ test "$program_prefix" != NONE &&
+--- a/texk/web2c/configure
++++ b/texk/web2c/configure
+@@ -5528,29 +5528,12 @@
+ esac
+ 
+-# Do 'set' in a subshell so we don't clobber the current shell's
+-# arguments.  Must try -L first in case configure is actually a
+-# symlink; some systems play weird games with the mod time of symlinks
+-# (eg FreeBSD returns the mod time of the symlink's containing
+-# directory).
+-am_build_env_is_sane=no
+-am_has_slept=no
++am_build_env_is_sane=yes
++am_sleep_pid=
+ rm -f conftest.file
+-for am_try in 1 2; do
+-  echo "timestamp, slept: $am_has_slept" > conftest.file
+-  if (
+-    set X `ls -Lt "$srcdir/configure" conftest.file 2> /dev/null`
+-    if test "$*" = "X"; then
+-      # -L didn't work.
+-      set X `ls -t "$srcdir/configure" conftest.file`
+-    fi
+-    test "$2" = conftest.file
+-  ); then
+-    am_build_env_is_sane=yes
+-    break
+-  fi
+-  # Just in case.
+-  sleep "$am_cv_filesystem_timestamp_resolution"
+-  am_has_slept=yes
+-done
++echo timestamp > conftest.file
++if test "$srcdir/configure" -nt conftest.file; then
++  am_build_env_is_sane=no
++fi
++rm -f conftest.file
+ 
+ { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $am_build_env_is_sane" >&5
+@@ -5560,16 +5543,4 @@
+ Check your system clock" "$LINENO" 5
+ fi
+-
+-# If we didn't sleep, we still need to ensure time stamps of config.status and
+-# generated files are strictly newer.
+-am_sleep_pid=
+-if grep 'slept: no' conftest.file >/dev/null 2>&1
+-then :
+-    ( sleep "$am_cv_filesystem_timestamp_resolution" ) &
+-  am_sleep_pid=$!
+-
+-fi
+-
+-rm -f conftest.file
+ 
+ test "$program_prefix" != NONE &&
+--- a/texk/web2c/web2c/configure
++++ b/texk/web2c/web2c/configure
+@@ -3539,29 +3539,12 @@
+ esac
+ 
+-# Do 'set' in a subshell so we don't clobber the current shell's
+-# arguments.  Must try -L first in case configure is actually a
+-# symlink; some systems play weird games with the mod time of symlinks
+-# (eg FreeBSD returns the mod time of the symlink's containing
+-# directory).
+-am_build_env_is_sane=no
+-am_has_slept=no
++am_build_env_is_sane=yes
++am_sleep_pid=
+ rm -f conftest.file
+-for am_try in 1 2; do
+-  echo "timestamp, slept: $am_has_slept" > conftest.file
+-  if (
+-    set X `ls -Lt "$srcdir/configure" conftest.file 2> /dev/null`
+-    if test "$*" = "X"; then
+-      # -L didn't work.
+-      set X `ls -t "$srcdir/configure" conftest.file`
+-    fi
+-    test "$2" = conftest.file
+-  ); then
+-    am_build_env_is_sane=yes
+-    break
+-  fi
+-  # Just in case.
+-  sleep "$am_cv_filesystem_timestamp_resolution"
+-  am_has_slept=yes
+-done
++echo timestamp > conftest.file
++if test "$srcdir/configure" -nt conftest.file; then
++  am_build_env_is_sane=no
++fi
++rm -f conftest.file
+ 
+ { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $am_build_env_is_sane" >&5
+@@ -3571,16 +3554,4 @@
+ Check your system clock" "$LINENO" 5
+ fi
+-
+-# If we didn't sleep, we still need to ensure time stamps of config.status and
+-# generated files are strictly newer.
+-am_sleep_pid=
+-if grep 'slept: no' conftest.file >/dev/null 2>&1
+-then :
+-    ( sleep "$am_cv_filesystem_timestamp_resolution" ) &
+-  am_sleep_pid=$!
+-
+-fi
+-
+-rm -f conftest.file
+ 
+ test "$program_prefix" != NONE &&
+--- a/texk/web2c/web2c/convert
++++ b/texk/web2c/web2c/convert
+@@ -129,5 +129,4 @@
+     ;;
+   mf|mflua|mfluajit|tex|aleph|etex|pdftex|ptex|eptex|euptex|uptex|xetex)
+-    sleep 2 # so timestamps are definitely later, to avoid make weirdness
+     cat $srcdir/web2c/coerce.h >>${basefile}coerce.h
+     touch ${basefile}d.h
+--- a/texk/kpathsea/Makefile.in
++++ b/texk/kpathsea/Makefile.in
+@@ -2568,5 +2568,5 @@
+ 	fi
+ 	rm -f paths.tmp
+-	date >$@
++	: >$@
+ 
+ kpathsea.h: stamp-kpathsea
+@@ -2583,5 +2583,5 @@
+ 	  echo "generated kpathsea.h"; \
+ 	  cp kpathsea.tmp kpathsea.h; \
+-	fi && rm -f kpathsea.tmp && date >$@
++	fi && rm -f kpathsea.tmp && : >$@
+ 
+ install-data-local: installdirs-am

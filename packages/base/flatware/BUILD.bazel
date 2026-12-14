@@ -1,0 +1,18 @@
+load("//bootstrap:files.bzl", "mapped_directory")
+load("//flatware:defs.bzl", "WALI_LIBRARIES")
+load("//packages/base:defs.bzl", "fix_package")
+
+mapped_directory(
+    name = "root",
+    srcs = {
+        "//flatware:ld_guest": "bin/ld.wasm",
+        "//flatware:wasm_link_guest": "bin/wasm-link",
+    } | {target: "lib/" + name for target, name in WALI_LIBRARIES.items()},
+    tags = ["manual"],
+)
+
+fix_package(
+    name = "flatware",
+    root = ":root",
+    directories = {"bin": ["refs", "0755"], "lib": ["refs", "0644"]},
+)

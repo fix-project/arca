@@ -1,0 +1,3 @@
+@script("recipe.fix" $0 @file("build.sh")
+    (("usr/bin/hello" "ref" 493u64))
+    @file("configuration"))

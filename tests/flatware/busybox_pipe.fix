@@ -1,0 +1,83 @@
+directory = (0u64 3u8 1u64 0u64 0u64 0u64 0u64 493u64)
+regular = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 420u64)
+executable = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 493u64)
+compiler = @label("compile")
+busybox = @file("busybox_guest.wasm")
+shell = *#(536870912u64 compiler @file("wali_adapter.wasm"))
+command = (0u64 shell compiler)
+tools = ("/bin" directory (("awk" executable busybox) ("busybox" executable busybox) ("echo" executable busybox) ("cat" executable busybox) ("ld.wasm" executable @file("ld_guest.wasm")) ("ls" executable busybox) ("sed" executable busybox) ("mv" executable busybox) ("rm" executable busybox) ("sh" executable busybox) ("probe" executable @file("runner_probe_wasm.wasm"))))
+libs = ("/lib" directory (("wali" regular @file("wali.wasm")) ("flatware_vfork" regular @file("flatware_vfork.wasm")) ("wasi_snapshot_preview1" regular @file("flatware.wasm"))))
+script = "
+cd /tmp/a/b
+PWD=/tmp /bin/sh -c 'test \"$(pwd -P)\" = /tmp/a/b' || exit 1
+PWD=/invalid /bin/awk 'BEGIN { exit (ENVIRON[\"PWD\"] != \"/invalid\") }' || exit 1
+one=$(ls -di .)
+two=$(cd \"$(pwd)\" && ls -di .)
+test -n \"$one\" && test \"$one\" = \"$two\" || exit 1
+/bin/echo piped | /bin/cat
+/bin/echo abc | /bin/sed 's/[ab]/x/g'
+subst=1q
+/bin/echo expanded | /bin/sed \"$subst\"
+result=$(/bin/echo captured)
+/bin/echo \"$result\"
+(/bin/echo paren)
+sed() { /bin/echo function; }
+(sed)
+unset -f sed
+probe=parent
+(probe=child; /bin/echo \"$probe\")
+/bin/echo \"$probe\"
+/bin/echo builtin | while read -r line; do /bin/echo \"read:$line\"; done
+{ /bin/echo first; /bin/echo second; } > /tmp/output
+PATH=/missing echo nofork
+PATH=/missing cat /tmp/output
+echo retained > /tmp/open-file
+exec 3</tmp/open-file
+/bin/rm /tmp/open-file
+test ! -e /tmp/open-file || exit 1
+/bin/cat <&3 || exit 1
+exec 3<&-
+echo original > /tmp/old-name
+exec 3</tmp/old-name
+/bin/mv /tmp/old-name /tmp/new-name
+echo moved > /tmp/new-name
+/bin/cat <&3 || exit 1
+echo replacement > /tmp/replacement
+/bin/mv /tmp/replacement /tmp/new-name
+remaining=$(cat <&3) || exit 1
+test -z \"$remaining\" || exit 1
+exec 3<&-
+echo before > /tmp/shared-file
+exec 3<>/tmp/shared-file 4</tmp/shared-file
+/bin/rm /tmp/shared-file
+{ echo shared >&3 && echo inherited >&3 && echo ready; } | {
+  read -r ready && test \"$ready\" = ready && read -r line <&4 && echo \"$line\" && /bin/cat <&4
+} || exit 1
+exec 3<&- 4<&-
+value='left\nright'
+export value
+exec /bin/sh -c '/bin/echo \"$value\"'"
+result = *#(67108864u64 command ("wali" "/bin/sh" "-c" script) ()
+  (("stdin" () "") ("stdout" () "") ("stderr" () "") tools libs
+   ("/tmp" directory (("a" directory (("b" directory ()))))))
+  0u64 0u64)
+stdout = *[*[result 0u64] 1u64]
+deferred = #(134217728u64 0u64)
+overlay_script = "
+test -d /packages/deferred || exit 1
+if (echo forbidden > /packages/forbidden) 2>/tmp/readonly-error; then exit 1; fi
+(/bin/echo left > /tmp/left; /bin/echo right) | (read -r item && /bin/echo \"$item\" > /tmp/right)
+read -r left </tmp/left && read -r right </tmp/right && test \"$left:$right\" = left:right || exit 1
+echo local > /scratch/keep
+/bin/probe copy /scratch/keep /tmp/copied || exit 1
+read -r copied </tmp/copied && test \"$copied\" = local || exit 1
+echo before > /tmp/source
+exec 7</tmp/source
+/bin/sh -ec '/bin/mv /tmp/source /tmp/renamed; echo after > /tmp/renamed; /bin/rm /tmp/renamed; echo child' || exit 1
+read -r held <&7 && read -r keep </scratch/keep && test \"$held:$keep\" = after:local && test ! -e /tmp/source && test ! -e /tmp/renamed"
+overlay = *#(67108864u64 command ("wali" "/bin/sh" "-c" overlay_script) ()
+  (("stdin" () "") ("stdout" () "prefix:") ("stderr" () "") tools libs
+   ("/tmp" directory ()) ("/scratch" directory ()) ("/packages" directory (("deferred" directory deferred)) 1u8))
+  0u64 0u64)
+*#(268435456u64 $check_result_native (*[stdout 2u64] *[result 1u64] *[*[*[overlay 0u64] 1u64] 2u64] *[overlay 1u64])
+  ("piped\nxxc\nexpanded\ncaptured\nparen\nfunction\nchild\nparent\nread:builtin\nnofork\nfirst\nsecond\nretained\nmoved\nshared\ninherited\nleft\nright\n" 0u32 "prefix:child\n" 0u32))

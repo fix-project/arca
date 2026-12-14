@@ -1,0 +1,134 @@
+diff --git a/bootstrap b/bootstrap
+--- a/bootstrap
++++ b/bootstrap
+@@ -51,5 +51,4 @@
+
+ # Detect system and directory information.
+-cmake_system=`uname`
+ cmake_source_dir=`cd "\`dirname \"$0\"\`";pwd`
+ cmake_binary_dir=`pwd`
+@@ -91,4 +90,19 @@
+ cmake_sphinx_flags=""
+
++if test -n "${CMAKE_BOOTSTRAP_WALI_SYSROOT}"; then
++  cmake_system=Linux
++  cmake_system_linux=true
++  cmake_system_cygwin=false
++  cmake_system_msys=false
++  cmake_system_mingw=false
++  cmake_system_darwin=false
++  cmake_system_beos=false
++  cmake_system_haiku=false
++  cmake_system_openvms=false
++  cmake_system_hpux=false
++  cmake_system_aix=false
++  cmake_machine_parisc=false
++else
++cmake_system=`uname`
+ # Determine whether this is a Cygwin environment.
+ if echo "${cmake_system}" | grep CYGWIN >/dev/null 2>&1; then
+@@ -186,4 +200,6 @@
+     cmake_machine_parisc=true
+   fi
++fi
++
+ fi
+
+@@ -1243,4 +1243,24 @@
+
+ #-----------------------------------------------------------------------------
++if test -n "${CMAKE_BOOTSTRAP_WALI_SYSROOT}"; then
++  cmake_c_compiler="${CC}"
++  cmake_cxx_compiler="${CXX}"
++  cmake_make_processor="${MAKE}"
++  cmake_make_flags="-j ${cmake_parallel_make}"
++  tab="`printf '\t'`"
++  cmake_have_cxx_features="-DCMake_HAVE_CXX_MAKE_UNIQUE=1 -DCMake_HAVE_CXX_FILESYSTEM=1"
++  KWSYS_NAME_IS_KWSYS=0
++  KWSYS_BUILD_SHARED=0
++  KWSYS_LFS_AVAILABLE=0
++  KWSYS_LFS_REQUESTED=0
++  KWSYS_CXX_HAS_EXT_STDIO_FILEBUF_H=0
++  KWSYS_CXX_HAS_SETENV=1
++  KWSYS_CXX_HAS_UNSETENV=1
++  KWSYS_CXX_HAS_ENVIRON_IN_STDLIB_H=0
++  KWSYS_CXX_HAS_UTIMENSAT=0
++  KWSYS_CXX_HAS_UTIMES=0
++  cmake_generate_file "${cmake_bootstrap_dir}/cmSTL.hxx" ""
++  cd "${cmake_bootstrap_dir}"
++else
+ # Test C compiler
+ cmake_c_compiler=
+@@ -1605,4 +1625,6 @@
+ else
+   echo "${cmake_cxx_compiler} does not have <ext/stdio_filebuf.h>"
++fi
++
+ fi
+
+@@ -1660,4 +1682,9 @@
+ fi
+
++if test -n "${CMAKE_BOOTSTRAP_WALI_SYSROOT}"; then
++  CMAKE_BOOTSTRAP_SOURCE_DIR="/usr/share/cmake-4.2"
++  CMAKE_BOOTSTRAP_BINARY_DIR="/usr"
++fi
++
+ # Write CMake version
+ cmake_report cmVersionConfig.h${_tmp} "#define CMake_VERSION_MAJOR ${cmake_version_major}"
+@@ -1890,4 +1917,12 @@
+   fi
+ }
++
++if test -n "${CMAKE_BOOTSTRAP_WALI_SYSROOT}"; then
++  cmake_wali_flags="${CMAKE_BOOTSTRAP_WALI_FLAGS} -O2"
++  cmake_c_flags="${cmake_wali_flags}"
++  cmake_cxx_flags="${cmake_wali_flags} -std=c++17 -nostdinc++ -isystem ${CMAKE_BOOTSTRAP_WALI_SYSROOT}/include/c++/v1"
++  cmake_ld_flags="${LDFLAGS}"
++  libs="-lm -lunwind"
++fi
+
+ cmake_c_flags_String="-DKWSYS_STRING_C"
+@@ -2092,4 +2127,7 @@
+   cmake_error 9 "Problem while running ${cmake_make_processor}"
+ fi
++if test -n "${CMAKE_BOOTSTRAP_WALI_SYSROOT}"; then
++  exit 0
++fi
+ cd "${cmake_binary_dir}"
+
+diff --git a/Source/cmExecuteProcessCommand.cxx b/Source/cmExecuteProcessCommand.cxx
+--- a/Source/cmExecuteProcessCommand.cxx
++++ b/Source/cmExecuteProcessCommand.cxx
+@@ -309,6 +309,10 @@
+   }
+   // Start the process.
+   auto chain = builder.Start();
++  if (!chain.Valid()) {
++    status.SetError("could not start process pipeline");
++    return false;
++  }
+
+   bool timedOut = false;
+   cm::uv_timer_ptr timer;
+diff --git a/Source/cmSystemTools.cxx b/Source/cmSystemTools.cxx
+--- a/Source/cmSystemTools.cxx
++++ b/Source/cmSystemTools.cxx
+@@ -132,3 +132,3 @@
+
+-#ifdef __linux__
++#if defined(__linux__) && !defined(__wasm__)
+ #  include <linux/fs.h>
+@@ -4254,3 +4254,3 @@
+   return DirCase::Insensitive;
+-#elif defined(__linux__)
++#elif defined(__linux__) && !defined(__wasm__)
+   int fd = open(dir.c_str(), O_RDONLY);
+diff --git a/Source/kwsys/SystemTools.cxx b/Source/kwsys/SystemTools.cxx
+--- a/Source/kwsys/SystemTools.cxx
++++ b/Source/kwsys/SystemTools.cxx
+@@ -90,3 +90,3 @@
+
+-#ifdef __linux
++#if defined(__linux) && !defined(__wasm__)
+ #  include <linux/fs.h>

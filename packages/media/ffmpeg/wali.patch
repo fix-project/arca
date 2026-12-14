@@ -1,0 +1,53 @@
+diff --git a/configure b/configure
+--- a/configure
++++ b/configure
+@@ -5906,5 +5906,5 @@
+ unsigned int endian = 'B' << 24 | 'I' << 16 | 'G' << 8 | 'E';
+ EOF
+-od -t x1 $TMPO | grep -q '42 *49 *47 *45' && enable bigendian
++od -b "$TMPO" | grep -q '102 *111 *107 *105' && enable bigendian
+
+ check_cc const_nan math.h "struct { double d; } static const bar[] = { { NAN } }"
+@@ -6247,4 +6247,8 @@
+ esac
+
++if test -n "$FFMPEG_WALI_CONFIG"; then
++    . "$FFMPEG_WALI_CONFIG"
++    wali_libc
++else
+ check_func_headers malloc.h _aligned_malloc     && enable aligned_malloc
+ check_func  ${malloc_prefix}memalign            && enable memalign
+@@ -6296,4 +6300,5 @@
+ check_func_headers windows.h VirtualAlloc
+ check_func_headers glob.h glob
++fi
+
+ if enabled xlib; then
+@@ -6311,4 +6316,7 @@
+ fi
+
++if test -n "$FFMPEG_WALI_CONFIG"; then
++    wali_headers
++else
+ check_headers direct.h
+ check_headers dirent.h
+@@ -6337,4 +6345,5 @@
+ check_headers windows.h
+ check_headers asm/types.h
++fi
+
+ # it seems there are versions of clang in some distros that try to use the
+@@ -6516,4 +6525,7 @@
+ powf_args=2
+
++if test -n "$FFMPEG_WALI_CONFIG"; then
++    wali_math
++else
+ for func in $MATH_FUNCS; do
+     eval check_mathfunc $func \${${func}_args:-1} $libm_extralibs
+@@ -6523,4 +6535,5 @@
+     eval check_complexfunc $func \${${func}_args:-1}
+ done
++fi
+
+ # these are off by default, so fail if requested and not available

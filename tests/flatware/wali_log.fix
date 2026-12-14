@@ -1,0 +1,23 @@
+directory = (0u64 3u8 1u64 0u64 0u64 0u64 0u64 493u64)
+executable = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 493u64)
+regular = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 420u64)
+symlink = (0u64 7u8 1u64 7u64 0u64 0u64 0u64 511u64)
+device = (0u64 2u8 1u64 0u64 0u64 0u64 0u64 146u64)
+command = (0u64 @compile("wali_adapter.wasm") @label("compile"))
+tools = ("/bin" directory (("busybox" executable @file("busybox_guest.wasm"))
+                          ("echo" symlink "busybox") ("printf" symlink "busybox")
+                          ("ld.wasm" executable @file("ld_guest.wasm"))
+                          ("sh" symlink "busybox")) 1u8)
+libs = ("/lib" directory (("wali" regular @file("wali.wasm"))
+                          ("flatware_vfork" regular @file("flatware_vfork.wasm"))) 1u8)
+proc = ("/proc" directory (("fix" directory (("log" device 61440u64)))) 1u8)
+result = *#(134217728u64 command ("wali" "/bin/sh" "-ec" "
+echo 'configuring hello' > /proc/fix/log
+/bin/printf partial > /proc/fix/log
+exec 3> /proc/fix/log
+echo inherited >&3
+/bin/sh -ec '/bin/echo child >&3'
+/bin/echo done") ()
+  (("stdin" () "") ("stdout" () "") ("stderr" () "") tools libs proc) 0u64 0u64)
+*#(268435456u64 $check_result_native (*[result 1u64] *[*[*[result 0u64] 1u64] 2u64])
+  (0u32 "done\n"))

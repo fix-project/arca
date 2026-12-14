@@ -1,0 +1,3 @@
+shell = #($2 $1 $3 $4 $5 0u64 0u64)
+output = #(268435456u64 $0 "out" *shell)
+*#(268435456u64 $0 "publish" output $6)

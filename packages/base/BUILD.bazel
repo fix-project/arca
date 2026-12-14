@@ -1,0 +1,14 @@
+load("//packages/base:defs.bzl", "fix_package")
+
+fix_package(
+    name = "base",
+    deps = {
+        "busybox": "base/busybox",
+        "flatware": "base/flatware",
+        "llvm": "base/llvm",
+        "make": "base/make",
+        "merge": "base/fix-mergedirs",
+    },
+    install_label = "base",
+    mount = "/",
+)

@@ -1,0 +1,22 @@
+project = *[*[$0 0u64] 1u64]
+shell = *[*[$0 1u64] 1u64]
+base = *[*[$0 2u64] 1u64]
+source = *[*[$0 3u64] 1u64]
+limit = *[*[$0 4u64] 1u64]
+directory = (0u64 3u8 1u64 0u64 0u64 0u64 0u64 493u64)
+file = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 420u64)
+@script("../../flatware-shell.fix" project shell limit
+  ("wali" "/bin/sh" "-s" "--") @script("../../build-environment.fix")
+  (("stdin" () $1) ("stdout" () "") ("stderr" () "")
+   ("/" directory base 1u8) ("/build" directory ()) ("/tmp" directory ())
+   ("/configuration" directory $3 1u8)
+   ("/inputs" directory
+     (("source.tar.gz" file *[source 0u64])
+      ("plain.tar.xz" file *[source 1u64])
+      ("hyphen-base.tar.xz" file *[source 2u64])
+      ("cm.tar.xz" file *[source 3u64])
+      ("knuth-lib.tar.xz" file *[source 4u64])
+      ("prepare.sh" file @file("prepare.sh"))
+      ("config.site" file @file("config.site"))
+      ("wali.patch" file @file("wali.patch"))))
+   ("/out" directory ())) $2)

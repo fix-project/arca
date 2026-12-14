@@ -73,7 +73,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .replace('"', "\\\"");
     arguments.extend(["eval".into(), format!("@script(\"{script}\")")]);
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    let handle = call(&fix, &arguments);
+    let evaluation = command(&fix, &arguments);
+    let stderr = String::from_utf8_lossy(&evaluation.stderr);
+    assert!(evaluation.status.success(), "fix eval failed: {stderr}");
+    let expected_stderr = env::var("FIX_TEST_EXPECTED_STDERR")?;
+    if !expected_stderr.is_empty() {
+        assert_eq!(stderr, expected_stderr);
+    }
+    let handle = String::from_utf8(evaluation.stdout)?.trim().to_owned();
     let value = command(&fix, &["plumbing", "read-blob", &handle]);
     assert!(
         value.status.success(),

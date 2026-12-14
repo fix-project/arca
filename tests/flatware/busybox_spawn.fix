@@ -1,0 +1,24 @@
+directory = (0u64 3u8 1u64 0u64 0u64 0u64 0u64 493u64)
+executable = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 493u64)
+regular = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 420u64)
+symlink = (0u64 7u8 1u64 7u64 0u64 0u64 0u64 511u64)
+command = (0u64 @compile("wali_adapter.wasm") @label("compile"))
+tools = ("/bin" directory (("busybox" executable @file("busybox_guest.wasm"))
+                          ("cat" symlink "busybox") ("echo" symlink "busybox")
+                          ("ld.wasm" executable @file("ld_guest.wasm"))
+                          ("sh" symlink "busybox") ("true" symlink "busybox")) 1u8)
+libs = ("/lib" directory (("wali" regular @file("wali.wasm"))
+                          ("flatware_vfork" regular @file("flatware_vfork.wasm"))) 1u8)
+result = *#(134217728u64 command ("wali" "/bin/sh" "-ec" "
+/bin/sh -ec '
+i=0
+while [ $i -lt 300 ]; do
+  x=$(/bin/echo a | /bin/cat | /bin/cat)
+  test \"$x\" = a
+  /bin/sh -ec \"/bin/sh -ec \\\"/bin/true; /bin/true\\\"; /bin/true\"
+  i=$((i + 1))
+done
+/bin/echo done'") ()
+  (("stdin" () "") ("stdout" () "") ("stderr" () "") tools libs) 0u64 0u64)
+*#(268435456u64 $check_result_native (*[result 1u64] *[*[*[result 0u64] 1u64] 2u64])
+  (0u32 "done\n"))

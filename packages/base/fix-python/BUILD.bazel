@@ -1,0 +1,7 @@
+load("//packages/base:defs.bzl", "fix_package")
+
+fix_package(
+    name = "fix-python",
+    kind = "fix",
+    programs = {"//programs/fix/python:python_elf": "program"},
+)

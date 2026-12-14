@@ -1,0 +1,3 @@
+wasm = *[*[$0 0u64] 1u64]
+compiler = *[*[$0 1u64] 1u64]
+(0u64 *#(536870912u64 compiler wasm) compiler)

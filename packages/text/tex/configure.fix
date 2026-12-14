@@ -1,0 +1,5 @@
+out = @script("recipe.fix"
+  (("project" @label("fs-package")) ("shell" @label("wali")) ("base" @label("base"))
+   ("source" @script("sources.fix")) ("limit" 4294967296u64))
+  @file("configure.sh") (("configuration/" "object")) ())
+("/configuration" (0u64 3u8 1u64 0u64 0u64 0u64 0u64 493u64) *[*[out 0u64] 2u64])

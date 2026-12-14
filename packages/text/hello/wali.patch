@@ -1,0 +1,68 @@
+--- a/configure
++++ b/configure
+@@ -4698,21 +4698,9 @@
+-# Do 'set' in a subshell so we don't clobber the current shell's
+-# arguments.  Must try -L first in case configure is actually a
+-# symlink; some systems play weird games with the mod time of symlinks
+-# (eg FreeBSD returns the mod time of the symlink's containing
+-# directory).
+ am_build_env_is_sane=no
+ am_has_slept=no
+ rm -f conftest.file
+ for am_try in 1 2; do
+   echo "timestamp, slept: $am_has_slept" > conftest.file
+-  if (
+-    set X `ls -Lt "$srcdir/configure" conftest.file 2> /dev/null`
+-    if test "$*" = "X"; then
+-      # -L didn't work.
+-      set X `ls -t "$srcdir/configure" conftest.file`
+-    fi
+-    test "$2" = conftest.file
+-  ); then
++  if test ! "$srcdir/configure" -nt conftest.file; then
+     am_build_env_is_sane=yes
+     break
+   fi
+@@ -32991,7 +32979,7 @@
+       sed_dirname2='s,\(.\)/$,\1,'
+       sed_dirname3='s,[^/]*$,,'
+       sed_basename1='s,.*/,,'
+-      for i in `for i in $gl_LIBOBJS; do echo "$i"; done | sed -e "$sed_drop_objext" | sort | uniq`; do
++      for i in `for i in $gl_LIBOBJS; do echo "$i"; done | sed -e "$sed_drop_objext" | sort -u`; do
+         gl_libobjs="$gl_libobjs lib/$i.$ac_objext"
+         gl_ltlibobjs="$gl_ltlibobjs lib/$i.lo"
+         i_dir=`echo "$i" | sed -e "$sed_dirname1" -e "$sed_dirname2" -e "$sed_dirname3"`
+@@ -33029,7 +33017,7 @@
+       sed_dirname2='s,\(.\)/$,\1,'
+       sed_dirname3='s,[^/]*$,,'
+       sed_basename1='s,.*/,,'
+-      for i in `for i in $gltests_LIBOBJS; do echo "$i"; done | sed -e "$sed_drop_objext" | sort | uniq`; do
++      for i in `for i in $gltests_LIBOBJS; do echo "$i"; done | sed -e "$sed_drop_objext" | sort -u`; do
+         gltests_libobjs="$gltests_libobjs lib/$i.$ac_objext"
+         gltests_ltlibobjs="$gltests_ltlibobjs lib/$i.lo"
+         i_dir=`echo "$i" | sed -e "$sed_dirname1" -e "$sed_dirname2" -e "$sed_dirname3"`
+diff --git a/Makefile.in b/Makefile.in
+--- a/Makefile.in
++++ b/Makefile.in
+@@ -7351,6 +7351,8 @@
+ 	      -e 's/@''GNULIB_UNICTYPE_PROPERTY_ISO_CONTROL_DLL_VARIABLE''@/$(GL_GNULIB_UNICTYPE_PROPERTY_ISO_CONTROL_DLL_VARIABLE)/g' \
+ 	      -e 's/@''GNULIB_UNICTYPE_PROPERTY_FORMAT_CONTROL_DLL_VARIABLE''@/$(GL_GNULIB_UNICTYPE_PROPERTY_FORMAT_CONTROL_DLL_VARIABLE)/g' \
+ 	      -e 's/@''GNULIB_UNICTYPE_PROPERTY_PREPENDED_CONCATENATION_MARK_DLL_VARIABLE''@/$(GL_GNULIB_UNICTYPE_PROPERTY_PREPENDED_CONCATENATION_MARK_DLL_VARIABLE)/g' \
++	      < $@-t3 > $@-t4
++	$(AM_V_at)sed \
+ 	      -e 's/@''GNULIB_UNICTYPE_PROPERTY_DASH_DLL_VARIABLE''@/$(GL_GNULIB_UNICTYPE_PROPERTY_DASH_DLL_VARIABLE)/g' \
+ 	      -e 's/@''GNULIB_UNICTYPE_PROPERTY_HYPHEN_DLL_VARIABLE''@/$(GL_GNULIB_UNICTYPE_PROPERTY_HYPHEN_DLL_VARIABLE)/g' \
+ 	      -e 's/@''GNULIB_UNICTYPE_PROPERTY_PUNCTUATION_DLL_VARIABLE''@/$(GL_GNULIB_UNICTYPE_PROPERTY_PUNCTUATION_DLL_VARIABLE)/g' \
+@@ -7372,9 +7374,9 @@
+ 	      -e 's/@''GNULIB_UNICTYPE_PROPERTY_EXTENDER_DLL_VARIABLE''@/$(GL_GNULIB_UNICTYPE_PROPERTY_EXTENDER_DLL_VARIABLE)/g' \
+ 	      -e 's/@''GNULIB_UNICTYPE_PROPERTY_IGNORABLE_CONTROL_DLL_VARIABLE''@/$(GL_GNULIB_UNICTYPE_PROPERTY_IGNORABLE_CONTROL_DLL_VARIABLE)/g' \
+ 	      -e 's/@''GNULIB_UNICTYPE_PROPERTY_REGIONAL_INDICATOR_DLL_VARIABLE''@/$(GL_GNULIB_UNICTYPE_PROPERTY_REGIONAL_INDICATOR_DLL_VARIABLE)/g' \
+-	      < $@-t3 > $@-t4
+-	$(AM_V_at)rm -f $@-t1 $@-t2 $@-t3
+-	$(AM_V_at)mv $@-t4 $@
++	      < $@-t4 > $@-t5
++	$(AM_V_at)rm -f $@-t1 $@-t2 $@-t3 $@-t4
++	$(AM_V_at)mv $@-t5 $@
+ 
+ lib/uninorm.h: lib/uninorm.in.h
+ 	$(AM_V_GEN)$(MKDIR_P) 'lib'

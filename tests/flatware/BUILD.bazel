@@ -58,7 +58,7 @@ fix_script_test(
 
 test_suite(
     name = "tests",
-    tests = [":flatware_guest_test", ":flatware_return_status_test", ":filesystem_test", ":read_preserves_tree_test", ":set_access_time_test", ":wali_guest_test", ":wali_fork_test", ":wali_process_groups_test", ":wali_vfork_test"],
+    tests = [":flatware_guest_test", ":flatware_return_status_test", ":filesystem_test", ":read_preserves_tree_test", ":set_access_time_test", ":wali_guest_test", ":wali_fork_test", ":wali_process_groups_test", ":wali_exec_test", ":wali_vfork_test"],
 )
 
 cc_test(
@@ -165,6 +165,100 @@ fix_script_test(
 )
 
 wat_module(name = "wali_exec_wasm", src = "wali_exec.wat")
+
+fix_script_test(
+    name = "wali_exec_test",
+    size = "large",
+    timeout = "moderate",
+    script = "wali_exec.fix",
+    data = [
+        "wali_exec.fix",
+        "//packages/base/busybox:raw_busybox",
+        "//flatware:ld_guest",
+        "//flatware:wali_adapter",
+        "//flatware:wali_library",
+        "//flatware:vfork_library",
+        ":wali_exec_wasm",
+        "//tests/fix:check_result_native",
+    ],
+    expected = "2a00000000000000",
+    tags = ["kvm", "local"],
+)
+
+fix_script_test(
+    name = "busybox_pipe_test",
+    size = "large",
+    timeout = "moderate",
+    script = "busybox_pipe.fix",
+    data = [
+        "busybox_pipe.fix",
+        ":runner_probe_wasm",
+        "//flatware:merged_wasm",
+        "//packages/base/busybox:raw_busybox",
+        "//flatware:ld_guest",
+        "//flatware:vfork_library",
+        "//flatware:wali_adapter",
+        "//flatware:wali_library",
+        "//tests/fix:check_result_native",
+    ],
+    expected = "2a00000000000000",
+    tags = ["kvm", "local", "manual"],
+)
+
+fix_script_test(
+    name = "busybox_spawn_test",
+    size = "large",
+    timeout = "moderate",
+    script = "busybox_spawn.fix",
+    data = [
+        "busybox_spawn.fix",
+        "//packages/base/busybox:raw_busybox",
+        "//flatware:ld_guest",
+        "//flatware:vfork_library",
+        "//flatware:wali_adapter",
+        "//flatware:wali_library",
+        "//tests/fix:check_result_native",
+    ],
+    expected = "2a00000000000000",
+    tags = ["kvm", "local", "manual"],
+)
+
+fix_script_test(
+    name = "wali_log_test",
+    size = "large",
+    timeout = "moderate",
+    script = "wali_log.fix",
+    data = [
+        "wali_log.fix",
+        "//packages/base/busybox:raw_busybox",
+        "//flatware:ld_guest",
+        "//flatware:vfork_library",
+        "//flatware:wali_adapter",
+        "//flatware:wali_library",
+        "//tests/fix:check_result_native",
+    ],
+    expected = "2a00000000000000",
+    expected_stderr = "configuring hello\npartial\ninherited\nchild\n",
+    tags = ["kvm", "local", "manual"],
+)
+
+fix_script_test(
+    name = "busybox_install_test",
+    size = "large",
+    timeout = "moderate",
+    script = "busybox_install.fix",
+    data = [
+        "busybox_install.fix",
+        "//packages/base/busybox:raw_busybox",
+        "//flatware:ld_guest",
+        "//flatware:vfork_library",
+        "//flatware:wali_adapter",
+        "//flatware:wali_library",
+        "//tests/fix:check_result_native",
+    ],
+    expected = "2a00000000000000",
+    tags = ["kvm", "local", "manual"],
+)
 
 wat_module(name = "wali_vfork_wasm", src = "wali_vfork.wat")
 

@@ -1,0 +1,66 @@
+--- a/editors/patch.c
++++ b/editors/patch.c
+@@ -104,6 +104,7 @@
+ 	long linenum;
+ 	int context, state, hunknum;
+ 	int filein, fileout;
++	FILE *source;
+ 	char *tempname;
+ 
+ 	int exitval;
+@@ -154,7 +155,16 @@
+ 		// Copy the rest of the data and replace the original with the copy.
+ 		char *temp;
+ 
+-		if (TT.filein != -1) {
++		if (TT.source) {
++			char buffer[4096];
++			size_t count;
++			while ((count = fread(buffer, 1, sizeof(buffer), TT.source)) != 0)
++				xwrite(TT.fileout, buffer, count);
++			if (ferror(TT.source))
++				bb_perror_msg_and_die("read");
++			fclose(TT.source);
++			TT.source = NULL;
++		} else if (TT.filein != -1) {
+ 			bb_copyfd_eof(TT.filein, TT.fileout);
+ 			xclose(TT.filein);
+ 		}
+@@ -189,7 +199,12 @@
+ 	TT.current_hunk = NULL;
+ 
+ 	// Abort the copy and delete the temporary file.
+-	close(TT.filein);
++	if (TT.source) {
++		fclose(TT.source);
++		TT.source = NULL;
++	} else {
++		close(TT.filein);
++	}
+ 	close(TT.fileout);
+ 	if (!ENABLE_LONG_OPTS || TT.tempname[0]) { /* not --dry-run? */
+ 		unlink(TT.tempname);
+@@ -235,8 +250,21 @@
+ 	plist = TT.current_hunk;
+ 	buf = NULL;
+ 	if (reverse ? TT.oldlen : TT.newlen) for (;;) {
+-//FIXME: this performs 1-byte reads:
+-		char *data = xmalloc_reads(TT.filein, NULL);
++		char *data = NULL;
++		size_t capacity = 0;
++		ssize_t length;
++
++		if (!TT.source)
++			TT.source = xfdopen_for_read(TT.filein);
++		length = getline(&data, &capacity, TT.source);
++		if (length < 0) {
++			if (!feof(TT.source))
++				bb_perror_msg_and_die("read");
++			free(data);
++			data = NULL;
++		} else if (length && data[length - 1] == '\n') {
++			data[length - 1] = '\0';
++		}
+ 
+ 		TT.linenum++;
+ 

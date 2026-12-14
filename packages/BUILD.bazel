@@ -1,0 +1,33 @@
+load("//build:defs.bzl", "fix_script_test")
+load("//build:fix.bzl", "fix_script_binary")
+
+exports_files(["flatware-shell.fix"], visibility = ["//packages/base/make:__pkg__"])
+
+fix_script_binary(
+    name = "install",
+    script = "system.fix",
+    result_label = "system",
+    installers = [
+        "//packages/base:install",
+        "//programs/flatware/package:install",
+        "//programs/fix/schedulers/wali_scheduler:install",
+        "//programs/flatware/merge:install",
+        "//programs/wali:install",
+    ],
+    data = ["build-environment.fix", "flatware-shell.fix"] + glob([
+        "dev/**/*.fix",
+        "dev/**/*.patch",
+        "dev/**/*.sh",
+        "media/**/*.fix",
+        "media/**/*.patch",
+        "media/**/*.sh",
+        "media/**/configuration/**",
+        "text/**/*.fix",
+        "text/**/configuration/**",
+        "text/**/*.patch",
+        "text/**/*.sh",
+        "text/**/*.site",
+    ]),
+    tags = ["manual"],
+)
+
