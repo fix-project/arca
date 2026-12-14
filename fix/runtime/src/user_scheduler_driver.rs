@@ -3408,6 +3408,7 @@ fn execute_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                             storage.add_blob(&entry.name).into(),
                             number(kind),
                             storage.add_blob(&target).into(),
+                            number(entry.mode as usize),
                         ])
                         .into(),
                 );

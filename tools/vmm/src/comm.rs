@@ -920,11 +920,12 @@ fn read_directory_uri(
     uri: &str,
 ) -> std::io::Result<Vec<common::protocol::control::DirectoryEntry>> {
     use common::protocol::control::{DirectoryEntry, DirectoryEntryKind};
-    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::{ffi::OsStringExt, fs::PermissionsExt};
     std::fs::read_dir(file_uri_path(uri)?)?
         .map(|entry| {
             let entry = entry?;
-            let filetype = entry.file_type()?;
+            let metadata = entry.metadata()?;
+            let filetype = metadata.file_type();
             let kind = if filetype.is_symlink() {
                 DirectoryEntryKind::Symlink(
                     std::fs::read_link(entry.path())?
@@ -941,6 +942,7 @@ fn read_directory_uri(
             Ok(DirectoryEntry {
                 name: entry.file_name().into_vec(),
                 kind,
+                mode: metadata.permissions().mode() & 0o7777,
             })
         })
         .collect()

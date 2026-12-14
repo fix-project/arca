@@ -1,6 +1,6 @@
 program = $runner_probe_native
-stat = (0u64 4u8 1u64 0u64 17u64 19u64 23u64)
-directory = ("/work" (0u64 3u8 1u64 0u64 17u64 19u64 23u64) (("input.txt" stat "original")))
+stat = (0u64 4u8 1u64 0u64 17u64 19u64 23u64 420u64)
+directory = ("/work" (0u64 3u8 1u64 0u64 17u64 19u64 23u64 493u64) (("input.txt" stat "original")))
 filesystem = (("stdin" () "") ("stdout" () "") ("stderr" () "") directory)
 result = *#(268435456u64 program ("probe" "set-atime") () filesystem 0u64 10000u64)
 directories = *[result 0u64]

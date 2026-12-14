@@ -14,6 +14,7 @@ use wasmparser::{
 };
 
 const UNRESOLVED: u32 = u32::MAX;
+mod prune;
 const KINDS: [ExternalKind; 5] = [
     ExternalKind::Func,
     ExternalKind::Table,
@@ -186,6 +187,32 @@ pub fn merge(
     rename_exports: bool,
     reject_resource_imports: bool,
 ) -> Result<Vec<u8>> {
+    merge_with_exports(inputs, rename_exports, reject_resource_imports, |_, _| true)
+}
+
+pub fn merge_executable(
+    inputs: &[(&str, &[u8])],
+    main: &str,
+    library_exports: &[&str],
+    reject_resource_imports: bool,
+) -> Result<Vec<u8>> {
+    ensure!(
+        inputs.iter().any(|(name, _)| *name == main),
+        "missing main module {main}"
+    );
+    merge_with_exports(inputs, true, reject_resource_imports, |module, export| {
+        module == main
+            || !matches!(export.kind, ExternalKind::Func | ExternalKind::FuncExact)
+            || library_exports.contains(&export.name)
+    })
+}
+
+fn merge_with_exports(
+    inputs: &[(&str, &[u8])],
+    rename_exports: bool,
+    reject_resource_imports: bool,
+    retain_export: impl Fn(&str, Export<'_>) -> bool,
+) -> Result<Vec<u8>> {
     ensure!(!inputs.is_empty(), "no input modules");
     let mut modules = inputs
         .iter()
@@ -277,6 +304,7 @@ pub fn merge(
     let mut data = DataSection::new();
     let mut starts = Vec::new();
     let mut export_names = HashSet::new();
+    let mut private_exports = HashSet::new();
     for module in &mut modules {
         let indices = &mut module.indices;
         for payload in Parser::new(0).parse_all(module.bytes) {
@@ -320,6 +348,9 @@ pub fn merge(
                                 name = format!("{prefix}.{suffix}");
                                 suffix += 1;
                             }
+                        }
+                        if !retain_export(module.name, export) {
+                            private_exports.insert(name.clone());
                         }
                         exports.export(
                             &name,
@@ -400,37 +431,10 @@ pub fn merge(
     }
     let output = output.finish();
     Validator::new_with_features(WasmFeatures::all()).validate_all(&output)?;
-    Ok(output)
-}
-
-fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
-    let mut inputs = Vec::new();
-    let mut output = None;
-    let mut rename = false;
-    let mut reject_resource_imports = false;
-    while let Some(argument) = args.next() {
-        match argument.as_str() {
-            "-o" => output = Some(args.next().context("missing output filename")?),
-            "--rename-export-conflicts" => rename = true,
-            "--no-resource-imports" => reject_resource_imports = true,
-            "--all-features" | "--disable-gc" => {}
-            _ if argument.starts_with('-') => bail!("unknown option: {argument}"),
-            _ => {
-                let name = args.next().context("expected INPUT NAME pairs")?;
-                inputs.push((
-                    name,
-                    std::fs::read(&argument).with_context(|| format!("reading {argument}"))?,
-                ));
-            }
-        }
+    if !private_exports.is_empty() {
+        let output = prune::functions(&output, &private_exports)?;
+        Validator::new_with_features(WasmFeatures::all()).validate_all(&output)?;
+        return Ok(output);
     }
-    let output =
-        output.context("usage: wasm-merge INPUT NAME ... -o OUTPUT [--rename-export-conflicts]")?;
-    let inputs: Vec<_> = inputs
-        .iter()
-        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
-        .collect();
-    std::fs::write(output, merge(&inputs, rename, reject_resource_imports)?)?;
-    Ok(())
+    Ok(output)
 }

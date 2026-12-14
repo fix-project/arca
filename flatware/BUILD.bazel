@@ -1,25 +1,108 @@
 load("//fix/sdk:defs.bzl", "fix_cc_wasm")
-load("//build:defs.bzl", "wat_module")
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library")
+load("//build:defs.bzl", "WASM", "wat_module")
+load(":defs.bzl", "flatware_module")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_shared_library")
 
 package(default_visibility = ["//visibility:public"])
 
-fix_cc_wasm(
-    name = "adapter_wasm",
-    srcs = ["c/main.c", "c/bytes.c", "c/filesystem.c", "c/wasi.c"],
-    hdrs = ["c/flatware.h", "//third_party/mt19937:mt19937.h"],
-    link_inputs = ["//third_party/dlmalloc:wasm", "//third_party/mt19937:wasm"],
-    copts = ["-I.", "-std=c17", "-Wall", "-Wextra", "-Werror"],
-    memories = 2,
-)
+WALI_COHERENCE_FLAGS = select({
+    "//build:no_wali_coherence": ["-DWALI_COHERENCE=0"],
+    "//conditions:default": [],
+})
+
+[
+    fix_cc_wasm(
+        name = name,
+        srcs = ["c/main.c", "c/bytes.c", "c/filesystem.c", "c/inodes.c", "c/wali.c", "c/wasi.c"],
+        hdrs = ["c/flatware.h", "//third_party/mt19937:mt19937.h"],
+        link_inputs = ["//third_party/dlmalloc:wasm", "//third_party/mt19937:wasm"],
+        copts = ["-I.", "-std=c17", "-Wall", "-Wextra", "-Werror", "-Os"] + defines,
+    )
+    for name, defines in [
+        ("adapter_wasm", []),
+        ("personality_wasm", ["-DWALI_LAUNCHER=1"] + WALI_COHERENCE_FLAGS),
+        ("wali_process_wasm", ["-DWALI_PROCESS=1"] + WALI_COHERENCE_FLAGS),
+    ]
+]
 
 rust_binary(
     name = "check_resources",
-    srcs = ["resources.rs"],
-    deps = ["@crates//:anyhow", "@crates//:wasmparser"],
+    srcs = ["check_resources_main.rs"],
+    deps = [":flatware_adapt", "@crates//:anyhow"],
 )
 
+rust_library(
+    name = "flatware_adapt",
+    srcs = ["adapt.rs", "resources.rs", "wali_stubs.rs"],
+    crate_root = "adapt.rs",
+    edition = "2024",
+    deps = ["//tools/module-combiner:wasm_link", "@crates//:anyhow", "@crates//:wasm-encoder", "@crates//:wasmparser"],
+)
+
+rust_binary(
+    name = "flatware_adapt_host",
+    srcs = ["adapt_main.rs"],
+    edition = "2024",
+    deps = [":flatware_adapt", "@crates//:anyhow"],
+)
+
+rust_binary(
+    name = "wali_abi_tool",
+    srcs = ["wali_abi_main.rs"],
+    edition = "2024",
+    deps = [":flatware_adapt", "@crates//:anyhow"],
+)
+
+genrule(
+    name = "wali_abi_stubs",
+    srcs = [":wali_process_wasm", "@wali_musl_source//file"],
+    tools = [":wali_abi_tool"],
+    outs = ["wali_abi_stubs.wasm"],
+    cmd = "tar -xOzf $(location @wali_musl_source//file) --wildcards '*/arch/wasm32/syscall_arch.h' | " +
+          "$(execpath :wali_abi_tool) $(location :wali_process_wasm) $@",
+)
+
+rust_shared_library(
+    name = "ld_wasm",
+    srcs = ["ld.rs"],
+    edition = "2024",
+    platform = WASM,
+    deps = [":flatware_adapt", "//fix/sdk:sdk_std", "@crates//:anyhow"],
+)
+
+genrule(
+    name = "ld_guest",
+    srcs = [":ld_wasm"],
+    tools = ["//tools:postprocess"],
+    outs = ["ld_guest.wasm"],
+    cmd = "$(execpath //tools:postprocess) $< $@ --memories 2",
+    tags = ["manual"],
+)
+
+flatware_module(name = "wasm_link_guest", wasm = "//tools/module-combiner:wasm_merge_wasm", tags = ["manual"])
+
 wat_module(name = "control_wasm", src = "control.wat", out = "control.wasm", visibility = ["//visibility:public"])
+wat_module(name = "vfork_wasm", src = "vfork.wat", out = "vfork.wasm", visibility = ["//visibility:public"])
+
+genrule(
+    name = "wali_control_wat",
+    srcs = ["control.wat"],
+    outs = ["wali_control.wat"],
+    cmd = "sed -e 's/\"wasi_snapshot_preview1\"/\"wali\"/' -e '/(export \"is_wali\")/s/i32.const 0/i32.const 1/' $< > $@",
+)
+
+wat_module(name = "wali_control_wasm", src = ":wali_control_wat", out = "wali_control.wasm", visibility = ["//visibility:public"])
+
+wat_module(name = "init_guest_wasm", src = "init.wat", out = "init_guest.wasm")
+
+genrule(
+    name = "wali_adapter",
+    srcs = [":personality_wasm", ":wali_control_wasm", ":init_guest_wasm"],
+    tools = [":flatware_adapt_host"],
+    outs = ["wali_adapter.wasm"],
+    cmd = "$(execpath :flatware_adapt_host) --personality $(location :personality_wasm) " +
+          "$(location :wali_control_wasm) $(location :init_guest_wasm) $@",
+)
 
 genrule(
     name = "merged_wasm",
@@ -28,6 +111,24 @@ genrule(
     outs = ["flatware.wasm"],
     cmd = "$(execpath //tools:wasm_merge) $(location :adapter_wasm) wasi_snapshot_preview1 $(location :control_wasm) flatware_control --rename-export-conflicts -o $@",
 )
+
+genrule(
+    name = "wali_library",
+    srcs = [":wali_process_wasm", ":wali_control_wasm", ":wali_abi_stubs"],
+    tools = ["//tools:wasm_merge"],
+    outs = ["wali.wasm"],
+    cmd = "$(execpath //tools:wasm_merge) $(location :wali_process_wasm) wali $(location :wali_control_wasm) flatware_control " +
+          "$(location :wali_abi_stubs) wali_abi_stubs --rename-export-conflicts -o $@",
+)
+
+genrule(
+    name = "vfork_library_wat",
+    srcs = ["vfork.wat"],
+    outs = ["vfork_library.wat"],
+    cmd = "sed 's/\"flatware_control\"/\"wali\"/' $< > $@",
+)
+
+wat_module(name = "vfork_library", src = ":vfork_library_wat", out = "flatware_vfork.wasm", visibility = ["//visibility:public"])
 
 rust_library(
     name = "tree",

@@ -1,0 +1,12 @@
+load("//build:fix.bzl", "fix_program_install")
+load("//programs/flatware:defs.bzl", "flatware_cxx_procedure")
+
+package(default_visibility = ["//visibility:public"])
+
+flatware_cxx_procedure(name = "package", srcs = ["package.cc"])
+
+fix_program_install(
+    name = "install",
+    programs = {":package": "fs-package"},
+    tags = ["manual"],
+)

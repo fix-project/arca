@@ -20,6 +20,7 @@ build:no-coupon-collection --define=fix_coupon_collection=off
 build:no-machine-names --define=fix_machine_names=off
 build:no-continuation-serialization --define=fix_continuation_serialization=off
 build:no-lazy-serialization --define=fix_lazy_serialization=off
+build:no-wali-coherence --define=fix_wali_coherence=off
 build:no-user-scheduler --define=fix_user_scheduler=off
 build:no-tracing --define=fix_tracing=off
 build:ci --linkopt=-fuse-ld=lld

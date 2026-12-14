@@ -1,0 +1,20 @@
+program = (0u64 @compile("wali_adapter.wasm") @label("compile"))
+directory = (0u64 3u8 1u64 0u64 0u64 0u64 0u64 493u64)
+regular = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 420u64)
+executable = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 493u64)
+symlink = (0u64 7u8 1u64 0u64 0u64 0u64 0u64 511u64)
+message = +[("mounted-message-longer-than-30-bytes/") 0u64]
+tools = ("/bin" directory (("fixture" executable @file("wali_guest_wasm.wasm")) ("ld.wasm" executable @file("ld_guest.wasm"))))
+libs = ("/lib" directory (("wali" regular @file("wali.wasm"))))
+device = (0u64 2u8 1u64 0u64 0u64 0u64 0u64 438u64)
+rdev = +[(259u64) 0u64]
+devices = ("/io" directory (("sink" device rdev)))
+result = *#(268435456u64 program ("wali" "/bin/fixture") ("PWD=/work") (("stdin" () "") ("stdout" () "prefix:") ("stderr" () "") ("/usr" directory (("message" regular message) ("link" symlink "message") ("nested" directory ()))) ("/work" directory (("message" regular "relative"))) ("/" directory ()) tools libs devices) 0u64 0u64)
+descriptors = *[result 0u64]
+stdout = *[descriptors 1u64]
+device_root = *[descriptors 8u64]
+discard = *[*[device_root 2u64] 0u64]
+metadata = *[discard 1u64]
+*#(268435456u64 $check_result_native
+  (*[stdout 2u64] *[result 1u64] (*[discard 0u64] *[metadata 0u64] *[metadata 1u64] *[metadata 3u64] *[discard 2u64]))
+  ("prefix:mounted-message-longer-than-30-bytes/relativemounted-message-longer-than-30-bytes/" 7u32 ("discard" 0u64 2u8 0u64 259u64)))

@@ -1,18 +1,16 @@
 use anyhow::{Context, Result, ensure};
-use std::collections::BTreeMap;
 use wasmparser::{ExternalKind, FunctionBody, Operator, Parser, Payload, TypeRef};
 
-fn operator_index(
+fn memory_index(
     body: &FunctionBody<'_>,
-    kind: &str,
     functions: &[FunctionBody<'_>],
     imported_functions: u32,
 ) -> Result<u32> {
     let mut result = None;
     for operator in body.get_operators_reader()? {
-        let index = match (kind, operator?) {
-            ("memory", Operator::MemorySize { mem }) => Some(mem),
-            (_, Operator::Call { function_index }) => {
+        let index = match operator? {
+            Operator::MemorySize { mem } => Some(mem),
+            Operator::Call { function_index } => {
                 let body = functions
                     .get(
                         function_index
@@ -21,7 +19,7 @@ fn operator_index(
                             as usize,
                     )
                     .context("missing resource operation")?;
-                Some(operator_index(body, kind, functions, imported_functions)?)
+                Some(memory_index(body, functions, imported_functions)?)
             }
             _ => None,
         };
@@ -32,8 +30,8 @@ fn operator_index(
     result.context("missing resource marker instruction")
 }
 
-fn validate(wasm: &[u8]) -> Result<()> {
-    let mut exports = BTreeMap::new();
+pub fn validate(wasm: &[u8]) -> Result<()> {
+    let mut main_memory_marker = None;
     let mut functions = Vec::new();
     let mut imported_functions = 0;
     let mut memories = 0;
@@ -41,7 +39,21 @@ fn validate(wasm: &[u8]) -> Result<()> {
         match payload? {
             Payload::ImportSection(section) => {
                 for import in section.into_imports() {
-                    match import?.ty {
+                    let import = import?;
+                    ensure!(
+                        !matches!(
+                            import.module,
+                            "wali"
+                                | "wasi_snapshot_preview1"
+                                | "flatware_vfork"
+                                | "flatware_control"
+                                | "flatware_guest"
+                        ),
+                        "unresolved Flatware import {}.{}",
+                        import.module,
+                        import.name,
+                    );
+                    match import.ty {
                         TypeRef::Func(_) => imported_functions += 1,
                         TypeRef::Table(_) => {
                             anyhow::bail!("unresolved imported Tables are unsupported")
@@ -57,8 +69,10 @@ fn validate(wasm: &[u8]) -> Result<()> {
             Payload::ExportSection(section) => {
                 for export in section {
                     let export = export?;
-                    if export.kind == ExternalKind::Func {
-                        exports.insert(export.name, export.index);
+                    if export.kind == ExternalKind::Func
+                        && export.name == "flatware_main_memory_size"
+                    {
+                        main_memory_marker = Some(export.index);
                     }
                 }
             }
@@ -66,39 +80,17 @@ fn validate(wasm: &[u8]) -> Result<()> {
             _ => {}
         }
     }
-    let marker = |name: &str, kind: &str| -> Result<u32> {
-        let index = *exports
-            .get(name)
-            .with_context(|| format!("missing Flatware resource export {name}"))?;
-        let body = functions
-            .get(
-                index
-                    .checked_sub(imported_functions)
-                    .context("imported resource marker")? as usize,
-            )
-            .context("missing resource marker body")?;
-        operator_index(body, kind, &functions, imported_functions)
-    };
+    let index = main_memory_marker.context("missing Flatware main Memory marker")?;
+    let body = functions
+        .get(
+            index
+                .checked_sub(imported_functions)
+                .context("imported resource marker")? as usize,
+        )
+        .context("missing resource marker body")?;
     ensure!(
-        marker("flatware_main_memory_size", "memory")? == 0,
+        memories > 0 && memory_index(body, &functions, imported_functions)? == 0,
         "invalid Flatware main Memory"
     );
-    let scratch = marker("flatware_scratch_memory_size", "memory")?;
-    ensure!(
-        scratch == 1 && scratch < memories,
-        "invalid Flatware scratch Memory"
-    );
-    Ok(())
-}
-
-fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args_os().collect();
-    ensure!(
-        args.len() == 3,
-        "check_resources <input.wasm> <output.wasm>"
-    );
-    let wasm = std::fs::read(&args[1])?;
-    validate(&wasm)?;
-    std::fs::write(&args[2], wasm)?;
     Ok(())
 }

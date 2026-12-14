@@ -1,0 +1,8 @@
+load("//build:fix.bzl", "fix_program_install")
+load("//programs/flatware:defs.bzl", "flatware_cxx_procedure")
+
+package(default_visibility = ["//visibility:public"])
+
+flatware_cxx_procedure(name = "merge", srcs = ["merge.cc"])
+
+fix_program_install(name = "install", programs = {":merge": "fs-merge"}, tags = ["manual"])

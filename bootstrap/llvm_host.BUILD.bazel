@@ -1,0 +1,17 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "bin/clang",
+    "bin/clang++",
+    "bin/clang-23",
+    "bin/clang-tblgen",
+    "bin/ld.lld",
+    "bin/lld",
+    "bin/llvm-ar",
+    "bin/llvm-nm",
+    "bin/llvm-ranlib",
+    "bin/llvm-tblgen",
+    "bin/wasm-ld",
+])
+
+filegroup(name = "headers", srcs = glob(["lib/clang/23/include/**"]))

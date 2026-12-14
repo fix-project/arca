@@ -75,24 +75,68 @@ archive_directory = rule(
     attrs = {"src": attr.label(mandatory = True), "strip_prefix": attr.string()},
 )
 
+def _unpack_tar_impl(ctx):
+    output = ctx.actions.declare_directory(ctx.label.name)
+    ctx.actions.run_shell(
+        inputs = [ctx.file.src],
+        outputs = [output],
+        arguments = [ctx.file.src.path, output.path],
+        command = 'set -eu; mkdir -p "$2"; tar -xf "$1" -C "$2"',
+        mnemonic = "UnpackTar",
+    )
+    return [DefaultInfo(files = depset([output]))]
 
-def wasm_tools(name, rootfs = ":release_rootfs", wasm2c = ":wasm2c", merge = "//tools:wasm_merge_wasm", **kwargs):
-    sources = {rootfs: ".", merge: "commands/wasm-merge.wasm"}
-    for role, directory, path, destination in [
-        ("clang", rootfs, "usr/bin/clang", "commands/clang.wasm"),
-        ("wasm2c", wasm2c, "wasm2c.wasm", "commands/wasm2c.wasm"),
-    ]:
-        target = name + "_" + role
-        directory_path(name = target, directory = directory, path = path, tags = ["manual"])
-        sources[":" + target] = destination
-    mapped_directory(name = name, srcs = sources, allow_overwrites = True, **kwargs)
+unpack_tar = rule(
+    implementation = _unpack_tar_impl,
+    attrs = {"src": attr.label(allow_single_file = True, mandatory = True)},
+)
+
+def _musl_headers_impl(ctx):
+    output = ctx.actions.declare_directory(ctx.label.name)
+    ctx.actions.run_shell(
+        inputs = [ctx.file.src],
+        tools = [ctx.executable._make],
+        outputs = [output],
+        arguments = [ctx.file.src.path, ctx.executable._make.path, output.path],
+        command = """set -euo pipefail
+src=$PWD/$1
+make=$PWD/$2
+output=$PWD/$3
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+tar -zxf "$src" -C "$work" --strip-components=1
+sed -i 's/^#define _Addr int$/#define _Addr long/' "$work/arch/x86_64/bits/alltypes.h.in"
+touch "$work/config.mak"
+"$make" -s -C "$work" ARCH=x86_64 includedir="$output" install-headers
+""",
+        mnemonic = "StageMuslHeaders",
+    )
+    return [DefaultInfo(files = depset([output]))]
+
+musl_headers = rule(
+    implementation = _musl_headers_impl,
+    attrs = {
+        "src": attr.label(allow_single_file = True, mandatory = True),
+        "_make": attr.label(default = "@local_tools//:make", allow_single_file = True, executable = True, cfg = "exec"),
+    },
+)
+
+def wasm_tools(name, clang, linker, wasm2c = ":wasm2c", merge = "//tools:wasm_merge_wasm", **kwargs):
+    sources = {
+        ":clang_headers": "usr/lib/clang/23/include",
+        ":native_headers": "usr/include",
+        clang: "usr/bin/clang",
+        linker: "usr/bin/ld.lld",
+        merge: "commands/wasm-merge.wasm",
+        wasm2c: "commands/wasm2c.wasm",
+    }
+    mapped_directory(name = name, srcs = sources, **kwargs)
 
 def toolchain_files(name, stage0, resources, **kwargs):
     sources = {}
     for role, path in [
-        ("linker", "usr/bin/ld.lld"),
         ("clang_headers", "usr/lib/clang/23/include"),
-        ("wasi_headers", "usr/include/wasm32-wasip1"),
+        ("native_headers", "usr/include"),
     ]:
         target = name + "_" + role
         directory_path(name = target, directory = stage0, path = path, tags = ["manual"])

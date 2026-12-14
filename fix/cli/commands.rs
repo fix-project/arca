@@ -402,26 +402,43 @@ pub fn visit(
     Ok(())
 }
 
+fn flatware_add(
+    repository: &Repository,
+    path: &Path,
+    name: Option<&str>,
+    file_refs: bool,
+    file_mode: Option<u32>,
+) -> Result<Tree, CliError> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let absolute = std::path::absolute(path).map_err(io_error)?;
+    let name = name
+        .map(str::as_bytes)
+        .or_else(|| absolute.file_name().map(OsStrExt::as_bytes))
+        .unwrap_or_default();
+    let mode = file_mode.map(|mode| move |_: &Path| mode);
+    let tree = flatware_tree::import(
+        repository,
+        path,
+        name,
+        flatware_tree::Symlinks::Preserve,
+        file_refs,
+        mode.as_ref().map(|f| f as &dyn Fn(&Path) -> u32),
+    )
+    .map_err(|error| CliError::Backend(error.to_string()))?;
+    Ok(tree)
+}
+
 pub fn flatware_import(
     path: &Path,
-    name: Option<String>,
+    name: Option<&str>,
+    file_refs: bool,
+    file_mode: Option<u32>,
     label: &Option<String>,
     options: &crate::Options,
 ) -> Result<(), CliError> {
     let repository = options.configure(Repository::discover(".")?);
-    let name = match name {
-        Some(name) => name.into_bytes(),
-        None => {
-            use std::os::unix::ffi::OsStrExt;
-            std::path::absolute(path)
-                .map_err(io_error)?
-                .file_name()
-                .map(|name| name.as_bytes().to_vec())
-                .unwrap_or_default()
-        }
-    };
-    let tree = flatware_tree::import(&repository, path, &name, flatware_tree::Symlinks::Preserve)
-        .map_err(|error| CliError::Backend(error.to_string()))?;
+    let tree = flatware_add(&repository, path, name, file_refs, file_mode)?;
     created(&repository, label, tree.into())
 }
 

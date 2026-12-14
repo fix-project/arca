@@ -67,10 +67,8 @@ opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = 
 opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "logs", "metrics", "trace", "with-serde"] }
 vmm-sys-util = "=0.15.0"
 
-[target.'cfg(target_os = "wasi")'.dependencies]
-wasm-encoder = { version = "=0.245.1", features = ["std", "wasmparser"] }
-wasmparser = "=0.245.1"
-
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tracing = { version = "=0.1.44", default-features = false, features = ["attributes"] }
+wasm-encoder = { version = "=0.245.1", features = ["std", "wasmparser"] }
+wasmparser = "=0.245.1"
 dlmalloc = { version = "=0.2.14", features = ["global"] }

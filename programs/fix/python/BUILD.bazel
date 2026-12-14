@@ -1,6 +1,7 @@
 load("@rules_rust//rust:defs.bzl", "rust_shared_library")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//build:defs.bzl", "WASM", "fix_procedure", "fix_script_test")
+load("//build:fix.bzl", "fix_program_install")
 
 rust_shared_library(
     name = "python_wasm",
@@ -25,6 +26,14 @@ fix_procedure(
     partitions = 16,
     runnable = True,
     visibility = ["//visibility:public"],
+    artifact_visibility = ["//packages/base/fix-python:__pkg__", "//packages:__pkg__"],
+)
+
+fix_program_install(
+    name = "install",
+    programs = {":python_elf": "python"},
+    tags = ["manual"],
+    visibility = ["//packages:__pkg__"],
 )
 
 fix_script_test(

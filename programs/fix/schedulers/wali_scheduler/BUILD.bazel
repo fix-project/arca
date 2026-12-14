@@ -1,0 +1,8 @@
+load("//build:fix.bzl", "fix_program_install")
+
+fix_program_install(
+    name = "install",
+    programs = {"//programs/fix/schedulers:wali_scheduler_elf": "wali-scheduler"},
+    tags = ["manual"],
+    visibility = ["//packages:__pkg__"],
+)

@@ -22,6 +22,43 @@ pass stored handles or labels. For example, `fix plumbing read-blob --u64 VALUE`
 reads a stored integer as decimal. `fix plumbing repository` prints the
 repository path. Use `fix plumbing --help` to list these commands. [Plumbing reference](../runtime/README.md)
 
+`fix flatware add PATH [NAME]` stores a host file or directory as a Flatware
+descriptor, preserving permissions. Use `--file-refs` to store regular-file contents by reference.
+For staged package inputs, `--file-mode 0644` assigns that mode to regular files
+and 0755 to directories.
+`fix flatware export EXPR PATH` writes a descriptor to a new host path.
+
+`fix flatware run -- COMMAND [ARG ...]` runs a command through the adapter
+installed as `wali`. The CLI supplies the adapter name at `argv[0]` and the
+guest command starts at `argv[1]`. The repository label `system` supplies `/` unless
+you pass an explicit root mount. Use `--mount DEST=VALUE` to mount a directory. A value can be a
+repository label, a Fix object name, or a Fix expression that produces a
+directory descriptor or a Tree of directory entries. For example,
+`--mount '/tmp=()'` mounts an empty directory and
+`--mount '.=@file(".")'` snapshots and mounts the current directory.
+The command forwards the guest's stdout and stderr and returns its exit status.
+
+Use `fix flatware run --mount /=base -- ls /` to run against the base
+filesystem. The default `PATH` is `/usr/bin:/bin`. Set variables with
+`--env NAME=VALUE` and override the command's argv[0] with `--argv0 NAME`.
+To run a shell command string, use `fix flatware run -- sh -c 'echo hello'`.
+Input from a pipe is collected through EOF, and output is returned when the
+command finishes. The adapter uses `/bin/ld.wasm` to resolve the program's
+imports from `/lib`.
+
+For WALI guests, `--env PWD=/path` selects the initial working directory
+when that path resolves to a mounted directory.
+
+A Fix script can call a Flatware runner in its shebang. Pass `$0` as the
+stdin descriptor's contents and invoke the shell with `sh -s`. The shebang
+is a shell comment, so the runner can read the entire script unchanged.
+This script uses a `shell` binding for the installed `wali` callable.
+
+```sh
+#! *#($limit $shell ("wali" "sh" "-s") () (("stdin" () $0) ("stdout" () "") ("stderr" () "")) 0u64 0u64)
+echo 'hello from Fix'
+```
+
 `fix label delete NAME` (also `fix label remove NAME`) deletes a local label
 without removing its value or backing data. A missing label is an error.
 

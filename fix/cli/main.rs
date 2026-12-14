@@ -1,13 +1,14 @@
+mod flatware;
 mod repl;
 mod top;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use fix::FailureKind;
-use fixcli::shell::{Blob, Object, Tree};
 use fixcli::{
     Options, Shell as Client, commands,
     configuration::{self, ConfigCommand, Overrides, RemoteCommand, TrustCommand},
     expressions::{Expressions, Value, is_binding_name},
+    shell::{Blob, Object, Tree},
 };
 use std::{
     collections::BTreeMap,
@@ -145,19 +146,13 @@ enum Command {
         /// More values to export.
         expressions: Vec<String>,
     },
-    /// Import or export Flatware filesystem descriptors.
+    /// Write a Flatware tree to PATH.
+    FlatwareExport { expression: String, path: PathBuf },
+    /// Import, run, and export Flatware filesystem trees.
     #[command(subcommand)]
-    Flatware(Flatware),
+    Flatware(flatware::Command),
     #[command(flatten)]
     Storage(commands::StorageCommand),
-}
-
-#[derive(Subcommand)]
-enum Flatware {
-    /// Snapshot a host file, directory, or symlink.
-    Import { path: PathBuf, name: Option<String> },
-    /// Write a Flatware descriptor to a host path.
-    Export { expression: String, path: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -409,6 +404,7 @@ fn run() -> Result<u8> {
                 | Command::Storage(commands::StorageCommand::Plumbing(
                     commands::Plumbing::Think(_)
                 ))
+                | Command::Flatware(flatware::Command::Run(_))
         )
     ) || command.is_none() && expression.is_some();
     let progress = evaluation.then(common::progress::Progress::advised);
@@ -461,7 +457,7 @@ fn run_command(
                 | Command::Push { .. }
                 | Command::Trust(_)
                 | Command::Serve { .. }
-                | Command::Flatware(Flatware::Import { .. })
+                | Command::Flatware(flatware::Command::Add { .. })
         )
     {
         return Err("this command takes no -b bindings".into());
@@ -480,7 +476,8 @@ fn run_command(
                 | Command::Read { .. }
                 | Command::Todo(_)
                 | Command::Export { .. }
-                | Command::Flatware(Flatware::Export { .. })
+                | Command::Flatware(flatware::Command::Export { .. })
+                | Command::FlatwareExport { .. }
                 | Command::Repl
                 | Command::Top
                 | Command::Serve { .. }
@@ -595,17 +592,10 @@ fn run_command(
             commands::visit(&roots, &excluded, true, Some(&archive), &options)?;
             Ok(0)
         }
-        Command::Flatware(Flatware::Import { path, name }) => {
-            commands::flatware_import(&path, name, &global.label, &options)?;
-            Ok(0)
+        Command::FlatwareExport { expression, path } => {
+            flatware::Command::Export { expression, path }.execute(&global, options, bindings)
         }
-        Command::Flatware(Flatware::Export { expression, path }) => {
-            let mut client = global.open(options)?;
-            let mut expressions = Expressions::new(&mut client, bindings);
-            let tree = handles(&mut expressions, &[expression])?.remove(0);
-            commands::flatware_export(&tree, &path)?;
-            Ok(0)
-        }
+        Command::Flatware(command) => command.execute(&global, options, bindings),
         Command::Remote(command) => {
             configuration::remote(command)?;
             Ok(0)

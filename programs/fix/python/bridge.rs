@@ -8,7 +8,7 @@ pub(crate) mod native {
     };
     use rustpython_vm::{
         PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
-        builtins::{PyBaseExceptionRef, PyBytesRef, PyUtf8StrRef},
+        builtins::{PyBaseExceptionRef, PyBytesRef, PyTupleRef, PyUtf8StrRef},
         function::ArgIterable,
         pyclass,
     };
@@ -294,20 +294,21 @@ pub(crate) mod native {
         filetype: u8,
         links: u64,
         size: u64,
-        atime: u64,
-        mtime: u64,
-        ctime: u64,
+        times: PyTupleRef,
+        mode: u64,
         vm: &VirtualMachine,
-    ) -> PyRef<HandleValue> {
+    ) -> PyResult<PyRef<HandleValue>> {
+        let (atim, mtim, ctim) = times.extract_tuple(vm)?;
         let stat = files::write_stat(&Stat {
             dev: device,
             filetype,
             nlink: links,
             size,
-            atim: atime,
-            mtim: mtime,
-            ctim: ctime,
+            atim,
+            mtim,
+            ctim,
+            mode,
         });
-        HandleValue::wrap(Value::from_inner(stat.into_any()), vm)
+        Ok(HandleValue::wrap(Value::from_inner(stat.into_any()), vm))
     }
 }

@@ -458,6 +458,7 @@ pub enum Response {
 pub struct DirectoryEntry {
     pub name: Vec<u8>,
     pub kind: DirectoryEntryKind,
+    pub mode: u32,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

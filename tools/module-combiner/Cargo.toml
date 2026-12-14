@@ -6,6 +6,10 @@ license = "Apache-2.0"
 
 [[bin]]
 name = "wasm-merge"
+path = "main.rs"
+
+[lib]
+name = "wasm_link"
 path = "wasmlink.rs"
 
 [dependencies]

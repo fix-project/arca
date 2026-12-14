@@ -16,8 +16,10 @@ def _blob(value):
     return Blob(value)
 
 
-def stat(filetype, size, *, device=0, links=1, atime=0, mtime=0, ctime=0):
-    return fix._wrap(_stat(device, filetype, links, size, atime, mtime, ctime))
+def stat(filetype, size, *, device=0, links=1, atime=0, mtime=0, ctime=0, mode=None):
+    if mode is None:
+        mode = {3: 0o755, 4: 0o644, 7: 0o777}.get(filetype, 0o666)
+    return fix._wrap(_stat(device, filetype, links, size, (atime, mtime, ctime), mode))
 
 
 def descriptor(name, stat, contents):
@@ -38,12 +40,12 @@ def _size(value):
     return 0 if isinstance(value, _DEFERRED_CONTENTS) else len(value)
 
 
-def file(name, contents=b""):
+def file(name, contents=b"", *, mode=0o644):
     """Build a regular file entry."""
-    return dirent(name, contents, filetype=4)
+    return dirent(name, contents, filetype=4, mode=mode)
 
 
-def dirent(name, contents, *, filetype=None):
+def dirent(name, contents, *, filetype=None, mode=None):
     """Wrap directory or file contents with a name and native metadata."""
     if filetype is None:
         if isinstance(contents, _DEFERRED_CONTENTS):
@@ -62,7 +64,7 @@ def dirent(name, contents, *, filetype=None):
         contents = _file_contents(contents)
     else:
         raise ValueError("expected a directory (3) or regular file (4)")
-    return descriptor(name, stat(filetype, _size(contents)), contents)
+    return descriptor(name, stat(filetype, _size(contents), mode=mode), contents)
 
 
 def _stream(name, contents=b""):
@@ -473,7 +475,7 @@ def _merge(base, branches, path, resolve):
     initial = base[1] if base is not None else stat(3, 0)
     stats = [entry[1] for entry in changed]
     fields = list(initial)
-    for index in (2, 4):
+    for index in (2, 4, 7):
         values = _changes(initial[index], [attributes[index] for attributes in stats])
         if len(values) > 1:
             return conflict()

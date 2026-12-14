@@ -137,7 +137,7 @@ static uint32_t transfer(uint32_t fd, uint32_t pointer, uint32_t count,
                                   state.time, &bytes)
                        : fs_read(&state.fs, fd, total, positioned, offset, &bytes);
   size_t cursor = 0;
-  for (size_t i = 0; !error && i < count; i++) {
+  for (size_t i = 0; !error && bytes.data && i < count; i++) {
     uint32_t pointer = (uint32_t)load_le(vectors_bytes.data + i * 8, 4);
     size_t length = (uint32_t)load_le(vectors_bytes.data + i * 8 + 4, 4);
     if (length > bytes.len - cursor)
@@ -151,7 +151,11 @@ static uint32_t transfer(uint32_t fd, uint32_t pointer, uint32_t count,
   }
   if (!error)
     error = store32(used, (uint32_t)bytes.len);
+  if (bytes.cap)
+    free(bytes.data);
   free(vectors_bytes.data);
+  if (operation == IO_WRITE)
+    flush_log();
   return error;
 }
 WASI(fd_read)(uint32_t fd, uint32_t v, uint32_t n, uint32_t out) {
@@ -175,6 +179,8 @@ WASI(fd_pwrite)(uint32_t fd, uint32_t v, uint32_t n, uint64_t offset,
 WASI(fd_seek)(uint32_t fd, int64_t offset, uint32_t whence, uint32_t out) {
   BEGIN();
   TRY(bounds(out, 8));
+  if (whence > 2)
+    return INVAL;
   uint64_t value;
   TRY(fs_seek(&state.fs, fd, offset, whence, &value));
   return store64(out, value);
@@ -182,28 +188,32 @@ WASI(fd_seek)(uint32_t fd, int64_t offset, uint32_t whence, uint32_t out) {
 WASI(fd_tell)(uint32_t fd, uint32_t out) {
   BEGIN();
   Descriptor *d;
-  TRY(fs_descriptor(&state.fs, fd, 0, &d));
+  TRY(fs_observe_descriptor(&state.fs, fd, 0, &d));
   Node *n = &state.fs.nodes[d->node];
+  if (fs_device(&state.fs, d->node)) {
+    TRY(fs_descriptor(&state.fs, fd, TELL, &d));
+    return store64(out, 0);
+  }
   TRY(node_file(n));
   if (n->stat.filetype == 2)
     return SPIPE;
   TRY(fs_descriptor(&state.fs, fd, TELL, &d));
-  return store64(out, d->offset);
+  return store64(out, fs_observe_file(&state.fs, d->file)->offset);
 }
 WASI(fd_close)(uint32_t fd) {
   BEGIN();
   Descriptor *d;
   TRY(fs_descriptor(&state.fs, fd, 0, &d));
-  d->active = false;
+  fs_close_descriptor(&state.fs, fd);
   return 0;
 }
 WASI(fd_fdstat_get)(uint32_t fd, uint32_t out) {
   BEGIN();
   Descriptor *d;
-  TRY(fs_descriptor(&state.fs, fd, 0, &d));
+  TRY(fs_observe_descriptor(&state.fs, fd, 0, &d));
   uint8_t bytes[24] = {0};
   bytes[0] = state.fs.nodes[d->node].stat.filetype;
-  put_le(bytes + 2, d->flags, 2);
+  put_le(bytes + 2, fs_observe_file(&state.fs, d->file)->flags, 2);
   put_le(bytes + 8, d->rights, 8);
   put_le(bytes + 16, d->inheriting, 8);
   return store(out, bytes, 24);
@@ -224,47 +234,36 @@ WASI(fd_fdstat_set_flags)(uint32_t fd, uint32_t flags) {
 }
 
 static uint32_t node_stat(size_t node, uint32_t out) {
-  Stat stat = state.fs.nodes[node].stat;
-  stat.size = node_size(&state.fs.nodes[node]);
+  TRY(bounds(out, 64));
+  uint64_t size = fs_stat_size(&state.fs, node);
+  Node *target = &state.fs.nodes[node];
+  target->pipe_observed |= target->pipe_shared;
+  Stat stat = target->stat;
+  stat.size = size;
+  stat.ino = fs_inode(&state.fs, node);
   uint8_t bytes[64];
   stat_encode(&stat, bytes);
-  return store(out, bytes, 64);
+  guest_write(out, bytes, sizeof(bytes));
+  return 0;
 }
 WASI(fd_filestat_get)(uint32_t fd, uint32_t out) {
   BEGIN();
   Descriptor *d;
-  TRY(fs_descriptor(&state.fs, fd, RIGHT(21), &d));
+  TRY(fs_observe_descriptor(&state.fs, fd, RIGHT(21), &d));
   return node_stat(d->node, out);
 }
 WASI(fd_filestat_set_size)(uint32_t fd, uint64_t size) {
   BEGIN();
   Descriptor *d;
-  TRY(fs_descriptor(&state.fs, fd, RIGHT(22), &d));
+  TRY(fs_observe_descriptor(&state.fs, fd, RIGHT(22), &d));
   return fs_resize(&state.fs, d->node, size, state.time);
-}
-static uint32_t set_times(size_t node, uint64_t atim, uint64_t mtim,
-                          uint32_t flags) {
-  if ((flags & ~15u) || (flags & 3) == 3 || (flags & 12) == 12)
-    return INVAL;
-  Stat *s = &state.fs.nodes[node].stat;
-  if (flags & 1)
-    s->atim = atim;
-  if (flags & 2)
-    s->atim = state.time;
-  if (flags & 4)
-    s->mtim = mtim;
-  if (flags & 8)
-    s->mtim = state.time;
-  s->ctim = state.time;
-  fs_changed(&state.fs, node, NODE_STAT);
-  return 0;
 }
 WASI(fd_filestat_set_times)(uint32_t fd, uint64_t atim, uint64_t mtim,
                             uint32_t flags) {
   BEGIN();
   Descriptor *d;
-  TRY(fs_descriptor(&state.fs, fd, RIGHT(23), &d));
-  return set_times(d->node, atim, mtim, flags);
+  TRY(fs_observe_descriptor(&state.fs, fd, RIGHT(23), &d));
+  return fs_set_times(&state.fs, d->node, atim, mtim, flags, state.time);
 }
 WASI(fd_prestat_get)(uint32_t fd, uint32_t out) {
   BEGIN();
@@ -296,8 +295,9 @@ WASI(path_open)(uint32_t fd, uint32_t lookup, uint32_t pointer, uint32_t length,
   TRY(bounds(out, 4));
   Bytes path = {0};
   TRY(load(pointer, length, &path));
-  uint32_t opened, error = fs_open(&state.fs, fd, &path, oflags, rights,
-                                   inheriting, flags, state.time, &opened);
+  uint32_t opened;
+  uint32_t error = fs_open(&state.fs, fd, &path, lookup & 1, oflags, rights,
+                           inheriting, flags, 0666, state.time, &opened);
   free(path.data);
   if (error)
     return error;
@@ -311,11 +311,9 @@ static uint32_t resolve_path(uint32_t fd, uint32_t lookup, uint32_t pointer,
   TRY(fs_descriptor(&state.fs, fd, rights, &descriptor));
   Bytes path = {0};
   TRY(load(pointer, length, &path));
-  uint32_t error = fs_resolve(&state.fs, fd, &path, node);
+  uint32_t error = fs_resolve(&state.fs, fd, &path, lookup & 1, node);
   free(path.data);
-  if (error)
-    return error;
-  return (lookup & 1) && state.fs.nodes[*node].stat.filetype == 7 ? NOTSUP : 0;
+  return error;
 }
 WASI(path_filestat_get)(uint32_t fd, uint32_t flags, uint32_t pointer,
                         uint32_t len, uint32_t out) {
@@ -330,13 +328,13 @@ WASI(path_filestat_set_times)(uint32_t fd, uint32_t lookup, uint32_t pointer,
   BEGIN();
   size_t node;
   TRY(resolve_path(fd, lookup, pointer, len, RIGHT(20), &node));
-  return set_times(node, atim, mtim, flags);
+  return fs_set_times(&state.fs, node, atim, mtim, flags, state.time);
 }
 WASI(path_create_directory)(uint32_t fd, uint32_t pointer, uint32_t len) {
   BEGIN();
   Bytes path = {0};
   TRY(load(pointer, len, &path));
-  uint32_t error = fs_mkdir(&state.fs, fd, &path, state.time);
+  uint32_t error = fs_mkdir(&state.fs, fd, &path, 0777, state.time);
   free(path.data);
   return error;
 }
@@ -375,7 +373,7 @@ WASI(fd_readdir)(uint32_t fd, uint32_t out, uint32_t length, uint64_t cookie,
   TRY(bounds(out, length));
   TRY(bounds(used, 4));
   Descriptor *d;
-  TRY(fs_descriptor(&state.fs, fd, RIGHT(14), &d));
+  TRY(fs_observe_descriptor(&state.fs, fd, RIGHT(14), &d));
   TRY(node_directory(&state.fs.nodes[d->node]));
   fs_load(&state.fs, d->node, NODE_CONTENT);
   Node *directory = &state.fs.nodes[d->node];
@@ -385,11 +383,14 @@ WASI(fd_readdir)(uint32_t fd, uint32_t out, uint32_t length, uint64_t cookie,
   for (size_t i = (size_t)cookie;
        i < directory->children.len && cursor < length; i++) {
     size_t child = directory->children.data[i];
+    if (child == NONE)
+      continue;
     fs_load(&state.fs, child, NODE_NAME | NODE_STAT);
     Node *n = &state.fs.nodes[child];
     uint8_t header[24] = {0};
     put_le(header, i + 1, 8);
-    put_le(header + 8, n->stat.ino, 8);
+    if (length - cursor > 8)
+      put_le(header + 8, fs_inode(&state.fs, child), 8);
     put_le(header + 16, n->name.len, 4);
     header[20] = n->stat.filetype;
     size_t count = 24 < length - cursor ? 24 : length - cursor;
@@ -411,16 +412,8 @@ WASI(fd_renumber)(uint32_t from, uint32_t to) {
   Descriptor moved = *source;
   if ((uint64_t)to + 1 > SIZE_MAX / sizeof(Descriptor))
     return OVERFLOW;
-  size_t count = (size_t)to + 1;
-  if (count > fs->descriptor_count) {
-    fs->descriptors = reserve(fs->descriptors, &fs->descriptor_cap, count,
-                              sizeof(Descriptor));
-    memset(fs->descriptors + fs->descriptor_count, 0,
-           (count - fs->descriptor_count) * sizeof(Descriptor));
-    fs->descriptor_count = count;
-  }
-  fs->descriptors[to] = moved;
-  fs->descriptors[from].active = false;
+  fs_set_descriptor(fs, to, moved);
+  fs_close_descriptor(fs, from);
   return 0;
 }
 WASI(fd_sync)(uint32_t fd) {
@@ -443,14 +436,15 @@ WASI(fd_advise)(uint32_t fd, uint64_t offset __attribute__((unused)),
 WASI(fd_allocate)(uint32_t fd, uint64_t offset, uint64_t length) {
   BEGIN();
   Descriptor *d;
-  TRY(fs_descriptor(&state.fs, fd, RIGHT(8), &d));
+  TRY(fs_observe_descriptor(&state.fs, fd, RIGHT(8), &d));
   Node *node = &state.fs.nodes[d->node];
   TRY(node_file(node));
   if (length > UINT64_MAX - offset)
     return OVERFLOW;
   uint64_t end = offset + length;
-  return end > node_size(node) ? fs_resize(&state.fs, d->node, end, state.time)
-                               : 0;
+  return end > fs_size(&state.fs, d->node)
+             ? fs_resize(&state.fs, d->node, end, state.time)
+             : 0;
 }
 WASI(random_get)(uint32_t p, uint32_t len) {
   BEGIN();
@@ -476,6 +470,7 @@ WASI(clock_time_get)(uint32_t clock, uint64_t precision __attribute__((unused)),
 }
 WASI(sched_yield)(void) {
   BEGIN();
+  flatware_yield();
   return 0;
 }
 __attribute__((export_name("proc_exit"), noreturn)) void
@@ -493,12 +488,32 @@ proc_exit(uint32_t status) {
 UNSUPPORTED(path_link, (uint32_t a UNUSED, uint32_t b UNUSED, uint32_t c UNUSED,
                         uint32_t d UNUSED, uint32_t e UNUSED, uint32_t f UNUSED,
                         uint32_t g UNUSED))
-UNSUPPORTED(path_readlink,
-            (uint32_t a UNUSED, uint32_t b UNUSED, uint32_t c UNUSED,
-             uint32_t d UNUSED, uint32_t e UNUSED, uint32_t f UNUSED))
-UNSUPPORTED(path_symlink,
-            (uint32_t a UNUSED, uint32_t b UNUSED, uint32_t c UNUSED,
-             uint32_t d UNUSED, uint32_t e UNUSED))
+WASI(path_readlink)(uint32_t fd, uint32_t pointer, uint32_t len, uint32_t out,
+                    uint32_t capacity, uint32_t used) {
+  BEGIN();
+  TRY(bounds(out, capacity));
+  TRY(bounds(used, 4));
+  Bytes path = {0}, target = {0};
+  TRY(load(pointer, len, &path));
+  uint32_t error = fs_readlink(&state.fs, fd, &path, capacity, &target);
+  free(path.data);
+  if (!error && target.len)
+    error = store(out, target.data, target.len);
+  free(target.data);
+  return error ? error : store32(used, target.len);
+}
+WASI(path_symlink)(uint32_t target_pointer, uint32_t target_len, uint32_t fd,
+                   uint32_t pointer, uint32_t len) {
+  BEGIN();
+  Bytes target = {0}, path = {0};
+  TRY(load(target_pointer, target_len, &target));
+  uint32_t error = load(pointer, len, &path);
+  if (!error)
+    error = fs_symlink(&state.fs, &target, fd, &path, state.time);
+  free(path.data);
+  free(target.data);
+  return error;
+}
 UNSUPPORTED(poll_oneoff, (uint32_t a UNUSED, uint32_t b UNUSED,
                           uint32_t c UNUSED, uint32_t d UNUSED))
 UNSUPPORTED(proc_raise, (uint32_t a UNUSED))

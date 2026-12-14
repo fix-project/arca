@@ -9,6 +9,7 @@ pub struct Stat {
     pub atim: u64,
     pub mtim: u64,
     pub ctim: u64,
+    pub mode: u64,
 }
 
 fn field(
@@ -42,10 +43,10 @@ pub fn make_file<
     crate::tree![name, stat, contents]
 }
 pub fn read_stat(object: &impl Value<Type = Object<Tree>>) -> Result<Stat, Error> {
-    if object.len()? != 7 {
+    if object.len()? != 8 {
         return Err(Error::WrongType);
     }
-    let mut fields = [0u64; 7];
+    let mut fields = [0u64; 8];
     for (index, field) in fields.iter_mut().enumerate() {
         let value = Handle::<Object<Blob>>::try_from(Value::get(object, index))?;
         *field = if index == 1 {
@@ -59,6 +60,9 @@ pub fn read_stat(object: &impl Value<Type = Object<Tree>>) -> Result<Stat, Error
             value.read_u64()?
         };
     }
+    if fields[7] > 0o7777 {
+        return Err(Error::WrongType);
+    }
     Ok(Stat {
         dev: fields[0],
         filetype: fields[1] as u8,
@@ -67,6 +71,7 @@ pub fn read_stat(object: &impl Value<Type = Object<Tree>>) -> Result<Stat, Error
         atim: fields[4],
         mtim: fields[5],
         ctim: fields[6],
+        mode: fields[7],
     })
 }
 pub fn write_stat(stat: &Stat) -> Handle<Object<Tree>> {
@@ -77,6 +82,7 @@ pub fn write_stat(stat: &Stat) -> Handle<Object<Tree>> {
         stat.size,
         stat.atim,
         stat.mtim,
-        stat.ctim
+        stat.ctim,
+        stat.mode
     ]
 }

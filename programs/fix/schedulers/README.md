@@ -10,8 +10,11 @@ All scheduler programs use the `fixscheduler` SDK. Each policy implements `execu
 | `onepass` | Prefers cached results, then maximizes resident input and dependency-output bytes. Ties favor greater parallelism, then the local worker. |
 | `hint` | The default scheduler. Refines OnePass placement. Retains final results and intermediate Apply and Eval coupons for inputs marked with `fix::canonicalize`. |
 | `spacetime` | Uses Hint placement. Retains locally computed coupons when the result descriptor's byte length divided by elapsed evaluation time is below 100 MiB/s. |
+| `wali-scheduler` | Uses Hint placement and prefers to put recognized process attempts from the same WALI wave and process group on one worker when locality, memory, and worker capacity permit. |
 
 Install all tactics with `bazel run //programs/fix/schedulers:install`, or install one with `bazel run //programs/fix/schedulers/spacetime:install` (substitute the tactic name). Select an installed tactic with `fix --config scheduler=spacetime eval …`.
+
+Install the WALI policy with `bazel run //programs/fix/schedulers/wali_scheduler:install` and select it with `fix --config scheduler=wali-scheduler flatware run -- …`.
 
 ## Reading the examples
 

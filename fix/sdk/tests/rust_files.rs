@@ -14,6 +14,7 @@ fn apply(combination: &Handle<Object<Tree>>) -> Result<impl Value, Error> {
         atim: 100,
         mtim: 200,
         ctim: 300,
+        mode: 0o640,
     };
     let metadata = files::write_stat(&stat);
     assert_eq!(files::read_stat(&metadata)?, stat);
@@ -34,6 +35,7 @@ fn apply(combination: &Handle<Object<Tree>>) -> Result<impl Value, Error> {
         stat.size,
         stat.atim,
         stat.mtim,
+        stat.ctim,
         99u32
     ];
     assert_eq!(files::read_stat(&malformed), Err(Error::WrongType));

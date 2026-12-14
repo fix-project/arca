@@ -114,7 +114,9 @@ To pass the script arguments directly to the lifted function, use
 Pass `stdin` and `preopens` as keyword arguments. A directory's contents are a
 Fix Tree of child entries, the same format as a directory imported with
 `@file`. `flatware.dirent(name, contents)` adds a name and metadata.
-`flatware.file(name, contents)` creates a regular file entry. When the
+`flatware.file(name, contents)` creates a regular file entry. Files default
+to mode `0o644` and directories to `0o755`. Both helpers accept a `mode`
+keyword, e.g. `flatware.file("tool", wasm, mode=0o755)`. When the
 contents are a Thunk or Encode, pass `filetype=3` for a directory or
 `filetype=4` for a regular file to `dirent`. File contents and `stdin` can
 use Thunks that yield Blobs. Flatware evaluates deferred contents as needed.

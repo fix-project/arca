@@ -412,10 +412,11 @@ fn expected_git_directory(directory: &Path) -> String {
     let value = |arguments: &[&str]| text(run(directory, arguments, true));
     let zero = value(&["plumbing", "create-blob", "--u64", "0"]);
     let one = value(&["plumbing", "create-blob", "--u64", "1"]);
-    let descriptor = |name: &str, kind: &str, size: usize, contents: &str| {
+    let descriptor = |name: &str, kind: &str, size: usize, mode: u32, contents: &str| {
         let name = value(&["plumbing", "create-blob", "--string", name]);
         let kind = value(&["plumbing", "create-blob", "--u8", kind]);
         let size = value(&["plumbing", "create-blob", "--u64", &size.to_string()]);
+        let mode = value(&["plumbing", "create-blob", "--u64", &mode.to_string()]);
         let stat = value(&[
             "plumbing",
             "create-tree",
@@ -426,6 +427,7 @@ fn expected_git_directory(directory: &Path) -> String {
             &zero,
             &zero,
             &zero,
+            &mode,
         ]);
         value(&["plumbing", "create-tree", &name, &stat, contents])
     };
@@ -436,15 +438,15 @@ fn expected_git_directory(directory: &Path) -> String {
     std::fs::write(&payload_path, payload_bytes).unwrap();
     let payload = value(&["plumbing", "create-blob", payload_path.to_str().unwrap()]);
     let empty = value(&["plumbing", "create-tree", "-"]);
-    let child = descriptor("child", "4", 12, &original);
+    let child = descriptor("child", "4", 12, 0o644, &original);
     let children = value(&["plumbing", "create-tree", &child]);
     let entries = [
-        descriptor("file", "4", 13, &changed),
-        descriptor("link", "7", 12, &original),
-        descriptor("nested", "3", 0, &children),
-        descriptor("nested.c", "4", 12, &original),
-        descriptor("payload", "4", payload_bytes.len(), &payload),
-        descriptor("submodule", "3", 0, &empty),
+        descriptor("file", "4", 13, 0o755, &changed),
+        descriptor("link", "7", 12, 0o777, &original),
+        descriptor("nested", "3", 0, 0o755, &children),
+        descriptor("nested.c", "4", 12, 0o644, &original),
+        descriptor("payload", "4", payload_bytes.len(), 0o644, &payload),
+        descriptor("submodule", "3", 0, 0o755, &empty),
     ];
     let mut arguments = vec!["plumbing", "create-tree"];
     arguments.extend(entries.iter().map(String::as_str));
@@ -490,7 +492,10 @@ fn schedulers_share_git_directory_import_and_normalization() {
 #[test]
 fn directory_contents_agree_across_host_paths_and_file_uris() {
     use std::ffi::OsStr;
-    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    use std::os::unix::{
+        ffi::OsStrExt,
+        fs::{PermissionsExt, symlink},
+    };
 
     let directory = Directory::new("import-directory");
     run(&directory, &["init"], true);
@@ -500,6 +505,16 @@ fn directory_contents_agree_across_host_paths_and_file_uris() {
     std::fs::create_dir(source.join(".fix")).unwrap();
     std::fs::write(source.join(".fix/ignored"), b"repository data").unwrap();
     std::fs::write(source.join("nested/file #%.bin"), [0, 1, 255]).unwrap();
+    std::fs::set_permissions(
+        source.join("nested"),
+        std::fs::Permissions::from_mode(0o710),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        source.join("nested/file #%.bin"),
+        std::fs::Permissions::from_mode(0o751),
+    )
+    .unwrap();
     let name = OsStr::from_bytes(b"raw-\xff");
     std::fs::write(source.join(name), b"raw name").unwrap();
     symlink(name, source.join("link")).unwrap();

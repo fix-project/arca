@@ -473,7 +473,7 @@ fn compiled_imports_compose_with_applications() {
 
 #[test]
 fn flatware_directories_round_trip_through_native_import_and_export() {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     let directory = Directory::new("flatware");
     bootstrap(&directory, &[]);
     let input = directory.join("input");
@@ -488,6 +488,8 @@ fn flatware_directories_round_trip_through_native_import_and_export() {
     std::fs::write(input.join("nested/deeper/z"), b"z").unwrap();
     std::fs::write(input.join("nested/deeper/a"), b"a").unwrap();
     symlink("../binary\nfile\n", input.join("nested/link")).unwrap();
+    std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o751)).unwrap();
+    std::fs::set_permissions(input.join("hard"), std::fs::Permissions::from_mode(0o640)).unwrap();
     let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(123);
     std::fs::File::open(input.join("hard"))
         .unwrap()
@@ -519,6 +521,14 @@ fn flatware_directories_round_trip_through_native_import_and_export() {
         root
     );
     let descriptor = fields(&root);
+    let normalized = value(
+        &directory,
+        &["flatware", "import", "--file-mode", "0644", "input"],
+    );
+    let normalized = fields(&normalized);
+    let normalized_file = fields(&fields(&normalized[2])[0]);
+    assert_eq!(numbers(&normalized[1])[7], "493");
+    assert_eq!(numbers(&normalized_file[1])[7], "420");
     assert_eq!(
         run(
             &directory,
@@ -528,7 +538,10 @@ fn flatware_directories_round_trip_through_native_import_and_export() {
         ),
         b"input"
     );
-    assert_eq!(numbers(&descriptor[1]), ["0", "3", "1", "3", "0", "0", "0"]);
+    assert_eq!(
+        numbers(&descriptor[1]),
+        ["0", "3", "1", "3", "0", "0", "0", "489"]
+    );
     let entries: Vec<_> = fields(&descriptor[2])
         .iter()
         .map(|entry| fields(entry))
@@ -557,7 +570,16 @@ fn flatware_directories_round_trip_through_native_import_and_export() {
     );
     assert_eq!(
         numbers(&entries[1][1]),
-        ["0", "4", "1", &payload.len().to_string(), "0", "0", "0"]
+        [
+            "0",
+            "4",
+            "1",
+            &payload.len().to_string(),
+            "0",
+            "0",
+            "0",
+            "416"
+        ]
     );
     let nested: Vec<_> = fields(&entries[2][2])
         .iter()
@@ -565,6 +587,7 @@ fn flatware_directories_round_trip_through_native_import_and_export() {
         .collect();
     assert_eq!(nested.len(), 2);
     assert_eq!(numbers(&nested[1][1])[1], "7");
+    assert_eq!(numbers(&nested[1][1])[7], "511");
     assert_eq!(
         run(
             &directory,
@@ -598,12 +621,28 @@ fn flatware_directories_round_trip_through_native_import_and_export() {
     );
     assert!(!directory.join("output/.fix").exists());
     assert_eq!(
+        std::fs::metadata(directory.join("output"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o751
+    );
+    assert_eq!(
         std::fs::read(directory.join("output").join(filename)).unwrap(),
         payload
     );
     assert_eq!(
         std::fs::read(directory.join("output/hard")).unwrap(),
         payload
+    );
+    assert_eq!(
+        std::fs::metadata(directory.join("output/hard"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o640
     );
     assert_eq!(
         std::fs::read(directory.join("output/nested/deeper/z")).unwrap(),
@@ -622,6 +661,26 @@ fn flatware_directories_round_trip_through_native_import_and_export() {
         &["flatware", "export", &handle(&root), "output"],
         false,
     );
+    let stat = fields(&descriptor[1]);
+    let mut fields_without_mode = vec!["plumbing", "create-tree"];
+    fields_without_mode.extend(stat[..7].iter().map(String::as_str));
+    let incomplete = value(&directory, &fields_without_mode);
+    let missing_mode = value(
+        &directory,
+        &[
+            "plumbing",
+            "create-tree",
+            &descriptor[0],
+            &incomplete,
+            &descriptor[2],
+        ],
+    );
+    frontend(
+        &directory,
+        &["flatware", "export", &handle(&missing_mode), "without-mode"],
+        false,
+    );
+    assert!(!directory.join("without-mode").exists());
     let bad_name = text(run(
         &directory,
         &["plumbing", "create-blob", "-"],

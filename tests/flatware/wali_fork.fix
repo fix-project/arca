@@ -1,0 +1,16 @@
+directory = (0u64 3u8 1u64 0u64 0u64 0u64 0u64 493u64)
+regular = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 420u64)
+executable = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 493u64)
+compiler = @label("compile")
+wali = *#(536870912u64 compiler @file("wali_adapter.wasm"))
+command = (0u64 wali compiler)
+tools = ("/bin" directory (("fork" executable @file("wali_fork_wasm.wasm"))
+                            ("ld.wasm" executable @file("ld_guest.wasm"))))
+libs = ("/lib" directory (("wali" regular @file("wali.wasm"))))
+result = *#(2147483648u64 command ("wali" "/bin/fork") ()
+  (("stdin" () "abc") ("stdout" () "prefix:") ("stderr" () "") ("/" directory ()) tools libs
+   ("/input" directory (("a" regular "") ("b" regular "") ("c" regular "")) 1u8)) 0u64 0u64)
+descriptors = *[result 0u64]
+stdout = *[descriptors 1u64]
+stderr = *[descriptors 2u64]
+*#(268435456u64 $check_result_native (*[stdout 2u64] *[stderr 2u64] *[result 1u64]) ("prefix:one/two/one/" "one/two/one/" 0u32))

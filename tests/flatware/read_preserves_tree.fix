@@ -1,7 +1,14 @@
 program = $runner_probe_native
-stat = (0u64 4u8 1u64 0u64 17u64 19u64 23u64)
-directory = ("/work" (0u64 3u8 1u64 0u64 17u64 19u64 23u64) (("input.txt" stat "original")))
+stat = (0u64 4u8 1u64 0u64 17u64 19u64 23u64 420u64)
+directory = ("/work" (0u64 3u8 1u64 0u64 17u64 19u64 23u64 493u64) (("input.txt" stat "original")))
 filesystem = (("stdin" () "") ("stdout" () "") ("stderr" () "") directory)
 result = *#(268435456u64 program ("probe" "read") () filesystem 0u64 10000u64)
+lazy_directory = ("/work" (0u64 3u8 1u64 0u64 17u64 19u64 23u64 493u64) (("input.txt" stat [&"original" 0u64 8u64])))
+lazy_filesystem = (("stdin" () "") ("stdout" () "") ("stderr" () "") lazy_directory)
+lazy_result = *#(268435456u64 program ("probe" "read") () lazy_filesystem 0u64 10000u64)
+failure = ("Fix.error" "deferred file failed")
+failed_directory = ("/work" (0u64 3u8 1u64 0u64 17u64 19u64 23u64 493u64) (("input.txt" stat [(failure) 0u64])))
+failed_filesystem = (("stdin" () "") ("stdout" () "") ("stderr" () "") failed_directory)
+failed_result = *#(268435456u64 program ("probe" "read") () failed_filesystem 0u64 10000u64)
 checker = $check_result_native
-*#(268435456u64 checker (*[result 0u64] *[result 1u64]) (filesystem 0u32))
+*#(268435456u64 checker (*[result 0u64] *[result 1u64] *[lazy_result 1u64] failed_result) (filesystem 0u32 0u32 failure))

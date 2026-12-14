@@ -85,6 +85,7 @@ fn directory_contents(
             children.push(descriptor(
                 name,
                 3,
+                0o755,
                 0,
                 Tree::from_iter(core::iter::empty::<u64>()),
             )?);
@@ -104,15 +105,22 @@ fn directory_contents(
             let child = directory_contents(repository, &object, ancestors)?;
             ancestors.pop();
             let Some(child) = child else { return Ok(None) };
-            children.push(descriptor(name, 3, 0, child)?);
+            children.push(descriptor(name, 3, 0o755, 0, child)?);
         } else {
             if object.kind != gix_object::Kind::Blob {
                 return Ok(None);
             }
-            let filetype = if entry.mode.is_link() { 7 } else { 4 };
+            let (filetype, mode) = if entry.mode.is_link() {
+                (7, 0o777)
+            } else if entry.mode.is_executable() {
+                (4, 0o755)
+            } else {
+                (4, 0o644)
+            };
             children.push(descriptor(
                 name,
                 filetype,
+                mode,
                 object.data.len() as u64,
                 Blob::create(object.data),
             )?);

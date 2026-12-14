@@ -1,0 +1,8 @@
+directory = (0u64 3u8 1u64 0u64 0u64 0u64 0u64 493u64)
+regular = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 420u64)
+executable = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 493u64)
+command = (0u64 @compile("wali_adapter.wasm") @label("compile"))
+libs = ("/lib" directory (("wali" regular @file("wali.wasm")) ("flatware_vfork" regular @file("flatware_vfork.wasm"))))
+tools = ("/bin" directory (("ld.wasm" executable @file("ld_guest.wasm")) ("fixture" executable @file("wali_vfork_wasm.wasm")) ("guest" executable @file("flatware_guest_return_native_flatware.wasm"))))
+result = *#(268435456u64 command ("wali" "/bin/fixture" "mask") () (("stdin" () "") ("stdout" () "") ("stderr" () "") tools libs) 0u64 0u64)
+*#(268435456u64 $check_result_native *[result 1u64] 0u32)

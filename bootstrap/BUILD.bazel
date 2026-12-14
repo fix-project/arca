@@ -1,19 +1,21 @@
 load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
 load("@bazel_lib//lib:directory_path.bzl", "directory_path")
 load("@rules_rust//rust:defs.bzl", "rust_binary")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load(":cmake.bzl", "MAPS", "source_build")
-load(":defs.bzl", "promote_seed", "seed_repository")
-load(":files.bzl", "archive_directory", "wasm_tools", "toolchain_files", "mapped_directory")
+load(":cmake.bzl", "source_build")
+load(":defs.bzl", "promote_seed", "seed_coupons", "seed_repository")
+load(":files.bzl", "archive_directory", "mapped_directory", "musl_headers", "wasm_tools", "toolchain_files")
 load(":native.bzl", "COMPILER_UNITS", native_generation = "generation", native_program = "program")
 load(":configuration.bzl", "stage")
-load(":tools.bzl", "COMMANDS")
+load(":tools.bzl", "WALI_GUEST_DRIVER", "WALI_GUEST_TAGS", "WALI_GUEST_TOOLS")
 load("//build:fix.bzl", "fix_run")
+load("//flatware:defs.bzl", "WALI_LIBRARIES")
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["llvm_release.BUILD.bazel", "llvm_rootfs.BUILD.bazel"])
+exports_files(["llvm_host.BUILD.bazel", "llvm_release.BUILD.bazel", "wali_guest.sh"])
 
 rust_binary(
     name = "seed_tool",
@@ -28,22 +30,6 @@ config_setting(name = "debug_enabled", flag_values = {":debug": "true"})
 
 exports_files(["defs.bzl", "files.bzl", "cmake.bzl", "native.bzl", "configuration.bzl", "tools.bzl", "README.md"])
 
-SYSROOT = "$${EXT_BUILD_ROOT}/$(execpath :wasi_sysroot)"
-WASM_FLAGS = MAPS + " -resource-dir=$${EXT_BUILD_ROOT}/$(execpath :wasi_resources)"
-WASI_TARGET = {
-    "CMAKE_SYSTEM_NAME": "Generic",
-    "CMAKE_C_COMPILER_TARGET": "wasm32-unknown-wasip1",
-    "CMAKE_CXX_COMPILER_TARGET": "wasm32-unknown-wasip1",
-    "CMAKE_ASM_COMPILER_TARGET": "wasm32-unknown-wasip1",
-}
-WASI_TOOLS = {
-    "CMAKE_C_COMPILER": "@llvm_sdk//:bin/clang",
-    "CMAKE_CXX_COMPILER": "@llvm_sdk//:bin/clang++",
-    "CMAKE_ASM_COMPILER": "@llvm_sdk//:bin/clang",
-    "CMAKE_AR": "@llvm_sdk//:bin/llvm-ar",
-    "CMAKE_RANLIB": "@llvm_sdk//:bin/llvm-ranlib",
-}
-
 copy_to_directory(
     name = "wabt_sources",
     srcs = ["@wabt_src//:sources"],
@@ -51,9 +37,8 @@ copy_to_directory(
     tags = ["manual"],
 )
 
-archive_directory(name = "wasi_resources", src = "@llvm_sdk//:resources", strip_prefix = "lib/clang/23/", tags = ["manual"])
-archive_directory(name = "wasi_sysroot", src = "@llvm_sdk//:sysroot", strip_prefix = "share/wasi-sysroot/", tags = ["manual"])
-archive_directory(name = "release_rootfs", src = "@llvm_rootfs//:files", tags = ["manual"])
+archive_directory(name = "clang_headers", src = "@llvm_host//:headers", strip_prefix = "lib/clang/23/include/", tags = ["manual"])
+musl_headers(name = "native_headers", src = "@wali_musl_source//file", tags = ["manual"])
 
 source_build(
     name = "host_wasm2c",
@@ -71,35 +56,31 @@ source_build(
     tags = ["manual"],
 )
 
-source_build(
+genrule(
     name = "wasm2c",
-    data = ["@llvm_sdk//:bin/wasm-ld"],
-    resources = ":wasi_resources",
-    tools = WASI_TOOLS,
-    lib_source = ":wabt_sources",
-    working_directory = "wabt_sources",
-    sysroot = ":wasi_sysroot",
-    copies = {
-        "wasm2c": "wasm2c.wasm",
-    },
-    options = WASI_TARGET | {
-        "CMAKE_SYSROOT": SYSROOT,
-        "CMAKE_C_FLAGS": WASM_FLAGS,
-        "CMAKE_CXX_FLAGS": WASM_FLAGS + " -fwasm-exceptions",
-        "CMAKE_CXX_STANDARD_LIBRARIES": "-lunwind",
-        "BUILD_TESTS": "OFF",
-        "BUILD_LIBWASM": "OFF",
-        "BUILD_TOOLS": "ON",
-        "CMAKE_EXE_LINKER_FLAGS": "--no-wasm-opt -fuse-ld=$${EXT_BUILD_ROOT}/$(execpath @llvm_sdk//:bin/wasm-ld) -Wl,-z,stack-size=16777216",
-        "WITH_WASI": "OFF",
-        "WITH_EXCEPTIONS": "OFF",
-    },
-    targets = ["wasm2c"],
-    tags = ["manual"],
+    srcs = [":wabt_sources", ":wali_cxx_sysroot"],
+    outs = ["wasm2c.wasm"],
+    tools = WALI_GUEST_TOOLS + ["@local_tools//:cmake", "@llvm_host//:bin/clang++"],
+    cmd = "bash $(location wali_guest.sh) $@ $(location :wabt_sources) " +
+          "$(location :wali_cxx_sysroot) " + WALI_GUEST_DRIVER + "wasm2c $(execpath @local_tools//:cmake)",
+    tags = WALI_GUEST_TAGS,
 )
 
-wasm_tools(name = "stage0", tags = ["manual"])
+wasm_tools(name = "stage0", clang = ":clang_guest.wasm", linker = ":lld_guest.wasm", tags = ["manual"])
+mapped_directory(name = "wali_libraries", srcs = WALI_LIBRARIES, tags = ["manual"])
+mapped_directory(name = "wali_bin", srcs = {"//flatware:ld_guest": "ld.wasm"}, tags = ["manual"])
+mapped_directory(
+    name = "compiler_bin",
+    srcs = {
+        ":clang_guest.wasm": "clang",
+        ":lld_guest.wasm": "ld.lld",
+        ":wasm2c": "wasm2c",
+    },
+    tags = ["manual"],
+)
 native_generation("stage1")
+native_program(name = "stage1_launcher", src = "//flatware:wali_adapter", directory = "stage1/launcher", partitions = 8)
+native_program(name = "stage1_loader", src = "//flatware:ld_guest", directory = "stage1/loader", partitions = 13)
 native_program(name = "compile", src = "//programs/fix:compile_module", directory = "compile", partitions = COMPILER_UNITS)
 native_program(name = "scheduler", src = "//programs/fix:scheduler_module", directory = "scheduler")
 
@@ -131,15 +112,18 @@ toolchain_files(
     tags = ["manual"],
 )
 
-directory_path(name = "release_rootfs_usr", directory = ":release_rootfs", path = "usr", tags = ["manual"])
-mapped_directory(name = "wasip1_sysroot", srcs = {":release_rootfs_usr": "."}, tags = ["manual"])
-
 seed_repository(
-    name = "seed",
+    name = "seed_base",
     compiler = ":compile_link",
-    wasm2c = ":stage1_wasm2c_link",
-    clang = ":stage1_clang_link",
+    launcher = ":stage1_launcher_link",
     toolchain = ":toolchain_files",
+    bin = ":wali_bin",
+    libraries = ":wali_libraries",
+    tools = ":compiler_bin",
+    startup_names = ["/bin/ld.wasm", "/toolchain/usr/bin/wasm2c", "/toolchain/usr/bin/clang", "/toolchain/usr/bin/ld.lld"],
+    startup_sources = ["//flatware:ld_guest", ":wasm2c", ":clang_guest.wasm", ":lld_guest.wasm"],
+    startup_wasm = ["//flatware:ld_guest", ":stage1_wasm2c_merge", ":stage1_clang_merge", ":stage1_lld_merge"],
+    startup_elf = [":stage1_loader_link", ":stage1_wasm2c_link", ":stage1_clang_link", ":stage1_lld_link"],
     programs = {
         ":scheduler_link": "scheduler",
         "//programs/fix/parser:parser_elf": "fix-parser",
@@ -147,7 +131,18 @@ seed_repository(
     tags = ["manual"],
 )
 
+seed_coupons(name = "seed", seed = ":seed_base", tags = ["manual"])
+
 alias(name = "bootstrap", actual = ":seed", tags = ["manual"])
+
+sh_binary(
+    name = "install",
+    srcs = ["install.sh"],
+    args = ["$(rlocationpath //fix/cli:fix)", "$(rlocationpath :seed)"],
+    data = ["//fix/cli:fix", ":seed"],
+    tags = ["manual"],
+    use_bash_launcher = True,
+)
 
 stage(name = "compile_module", srcs = ["//programs/fix:compile_module"], tags = ["manual"])
 
@@ -205,4 +200,46 @@ sh_test(
     args = ["$(rootpath :stabilized_handle)", "$(rootpath :checked_handle)"],
     data = [":stabilized_handle", ":checked_handle"],
     tags = ["manual", "kvm", "local"],
+)
+
+genrule(
+    name = "wali_sysroot",
+    srcs = ["@wali_llvm_source//file", "@wali_musl_source//file", "@wali_sjlj_source//file"],
+    outs = ["wali_sysroot.tar"],
+    tools = WALI_GUEST_TOOLS + ["wali-clone.c", "@local_tools//:cmake", "@llvm_host//:bin/clang++"],
+    cmd = "bash $(location wali_guest.sh) $@ $(location @wali_llvm_source//file) " +
+          "$(location @wali_musl_source//file) " + WALI_GUEST_DRIVER +
+          "sysroot $(execpath @local_tools//:cmake) $(location @wali_sjlj_source//file) $(location wali-clone.c)",
+    tags = WALI_GUEST_TAGS,
+)
+
+[
+    genrule(
+        name = name,
+        srcs = ["@wali_llvm_source//file", ":wali_sysroot"],
+        outs = [name + ".tar"],
+        tools = WALI_GUEST_TOOLS + ["@local_tools//:cmake", "@llvm_host//:bin/clang++"],
+        cmd = "bash $(location wali_guest.sh) $@ $(location @wali_llvm_source//file) " +
+              "$(location :wali_sysroot) " + WALI_GUEST_DRIVER + "cxx $(execpath @local_tools//:cmake)" + options,
+        tags = WALI_GUEST_TAGS,
+    )
+    for name, options in [("wali_cxx_sysroot", ""), ("wali_cxx_eh_sysroot", " eh")]
+]
+
+genrule(
+    name = "wali_llvm",
+    srcs = ["@wali_llvm_source//file", ":wali_cxx_sysroot"],
+    outs = ["clang_guest.wasm", "lld_guest.wasm", "llvm-ar_guest.wasm", "llvm-nm_guest.wasm"],
+    tools = WALI_GUEST_TOOLS + [
+        "@local_tools//:cmake",
+        "@llvm_host//:bin/clang++",
+        "@llvm_host//:bin/clang-tblgen",
+        "@llvm_host//:bin/llvm-tblgen",
+    ],
+    cmd = "bash $(location wali_guest.sh) $(location clang_guest.wasm) " +
+          "$(location @wali_llvm_source//file) $(location :wali_cxx_sysroot) " + WALI_GUEST_DRIVER +
+          "llvm $(execpath @local_tools//:cmake) $(location lld_guest.wasm) " +
+          "$(location llvm-ar_guest.wasm) $(location llvm-nm_guest.wasm)",
+    tags = WALI_GUEST_TAGS,
+    visibility = ["//packages/base/llvm:__pkg__"],
 )
