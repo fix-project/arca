@@ -32,6 +32,8 @@ pub const PAYLOAD_SIZE: usize = 1 << 32;
 pub const SLOT_SIZE: usize = PAYLOAD_SIZE;
 pub const LOCAL_BASE: usize = REGION_COUNT * SLOT_SIZE;
 pub const HANDLE_BASE: usize = 0x7e00000000;
+/// Shell-private memory. Assumes the shell image and stack end below it, as `memmap.ld` asserts.
+pub const PRIVATE_BASE: usize = 0x7f80000000;
 pub const MAX_PAGES: u64 = (PAYLOAD_SIZE / PAGE_SIZE as usize) as u64;
 pub const MAX_FUNCREF_TABLE_ELEMENTS: u32 = (PAYLOAD_SIZE / FUNCREF_SIZE) as u32;
 

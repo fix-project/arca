@@ -466,3 +466,30 @@ fn interleaved_continuations_preserve_different_address_space_sizes() {
         }
     }
 }
+
+#[test]
+fn unique_writes_are_visible_after_resume() {
+    let (result, mut process) = write_mapping(Entry::RWPage(Page::new(4096)));
+    assert_eq!(result, ExitReason::InvalidInstruction);
+    assert_eq!(process.write_unique(8192, &[0x29]), 1);
+    process.registers_mut()[Register::RIP] = 4096;
+    let (result, process) = run(process);
+    assert_eq!(result, ExitReason::InvalidInstruction);
+    assert_eq!(process.registers()[Register::RAX] & 0xff, 0x29);
+}
+
+#[test]
+fn unique_writes_skip_shared_memory() {
+    let mut page = Page::new(4096);
+    page.write(0, &[0x29]);
+    let mut process = write_program(8192, Entry::ROPage(page));
+    assert_eq!(process.write_unique(8192, &[0x5a]), 0);
+
+    let mut original = write_program(8192, Entry::RWPage(Page::new(4096)));
+    original.share_page_tables();
+    let snapshot = original.clone();
+    assert_eq!(original.write_unique(8192, &[0x5a]), 0);
+    let mut byte = [0];
+    assert_eq!(snapshot.mappings().inner().read(8192, &mut byte), 1);
+    assert_eq!(byte, [0]);
+}

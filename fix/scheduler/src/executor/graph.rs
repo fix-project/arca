@@ -1,7 +1,7 @@
 pub use super::node::Node;
 use super::node::NodeKey;
+use crate::collector::Coupon;
 use crate::progress::{self, GraphPhase};
-use crate::shell::Value;
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, VecDeque},
@@ -23,7 +23,7 @@ const BLOCKED: u64 = 3;
 
 pub enum Claim {
     Owned,
-    Done(Value),
+    Done(Coupon),
     Busy,
 }
 
@@ -45,7 +45,7 @@ impl From<Error> for Failure {
 pub struct Graph {
     nodes: RefCell<BTreeMap<Node, u64>>,
     ready: RefCell<VecDeque<Node>>,
-    completed: RefCell<BTreeMap<NodeKey, Result<Value, Failure>>>,
+    completed: RefCell<BTreeMap<NodeKey, Result<Coupon, Failure>>>,
     failures: RefCell<BTreeMap<Node, Failure>>,
     current: RefCell<Option<Node>>,
     executing: RefCell<Option<Node>>,
@@ -113,7 +113,7 @@ impl Graph {
             && *state == from
         {
             *state = to;
-            progress::graph(node, phase, None);
+            progress::hold(node, phase);
         }
     }
 
@@ -137,8 +137,8 @@ impl Graph {
     pub async fn evaluate(
         &self,
         node: &Node,
-        evaluate: impl Future<Output = Result<Value, Error>>,
-    ) -> Result<Value, Error> {
+        evaluate: impl Future<Output = Result<Coupon, Error>>,
+    ) -> Result<Coupon, Error> {
         if let Some(result) = self.completed(node)? {
             self.dependency(node);
             return Ok(result);
@@ -167,8 +167,8 @@ impl Graph {
     async fn shared(
         &self,
         node: &Node,
-        evaluate: impl Future<Output = Result<Value, Error>>,
-    ) -> Result<Value, Error> {
+        evaluate: impl Future<Output = Result<Coupon, Error>>,
+    ) -> Result<Coupon, Error> {
         let mut completed = Box::pin(self.wait(node));
         let mut evaluating = Box::pin(self.within(node, evaluate));
         poll_fn(|cx| {
@@ -192,13 +192,13 @@ impl Graph {
     }
 
     /// Submit a dependency and await its shared result.
-    pub async fn defer(&self, node: &Node) -> Result<Value, Error> {
+    pub async fn defer(&self, node: &Node) -> Result<Coupon, Error> {
         self.defer_detailed(node)
             .await
             .map_err(|failure| self.propagate(failure))
     }
 
-    pub(crate) async fn defer_detailed(&self, node: &Node) -> Result<Value, Failure> {
+    pub(crate) async fn defer_detailed(&self, node: &Node) -> Result<Coupon, Failure> {
         if let Some(result) = self.completed.borrow().get(&node.key).cloned() {
             self.dependency(node);
             return result;
@@ -267,7 +267,7 @@ impl Graph {
         }
     }
 
-    pub fn completed(&self, request: &Node) -> Result<Option<Value>, Error> {
+    pub fn completed(&self, request: &Node) -> Result<Option<Coupon>, Error> {
         self.completed
             .borrow()
             .get(&request.key)
@@ -290,7 +290,7 @@ impl Graph {
     }
 
     /// Await a previously submitted request, registering the current task's waker.
-    pub async fn wait(&self, request: &Node) -> Result<Value, Error> {
+    pub async fn wait(&self, request: &Node) -> Result<Coupon, Error> {
         self.wait_detailed(request)
             .await
             .map_err(|failure| self.propagate(failure))
@@ -302,7 +302,7 @@ impl Graph {
         }
     }
 
-    async fn wait_detailed(&self, request: &Node) -> Result<Value, Failure> {
+    async fn wait_detailed(&self, request: &Node) -> Result<Coupon, Failure> {
         self.dependency(request);
         let registration = Waiting {
             graph: self,
@@ -324,14 +324,14 @@ impl Graph {
         .await
     }
 
-    pub fn complete(&self, request: &Node, result: &Value) -> Result<(), Error> {
+    pub fn complete(&self, request: &Node, result: &Coupon) -> Result<(), Error> {
         self.complete_result(request, &Ok(result.clone()))
     }
 
     fn complete_result(
         &self,
         request: &Node,
-        result: &Result<Value, Failure>,
+        result: &Result<Coupon, Failure>,
     ) -> Result<(), Error> {
         if result.is_ok() {
             self.failures.borrow_mut().remove(request);

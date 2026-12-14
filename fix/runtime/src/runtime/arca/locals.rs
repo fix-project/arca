@@ -119,7 +119,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
             );
         }
         for slot in slots {
-            let address = handles::HANDLE_BASE + u32::from_le_bytes(*slot) as usize * HANDLE_SIZE;
+            let address = handles::descriptor(slot);
             let handle = handles::resolve(promotion.function, address);
             let promoted = promotion.promote(handle);
             if !handle.same_encoding(&promoted) {

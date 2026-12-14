@@ -1119,6 +1119,28 @@ mod tests {
     }
 
     #[kernel::test]
+    fn clock_is_monotonic_and_privileged() {
+        use fixruntime::arca::EffectAction;
+
+        let runtime = test_runtime();
+        let storage = runtime.storage();
+        let program = test_program(storage, kernel::testing::fixture("FIX_CLOCK"));
+        let limit = Blob::literal(&(2u64 << 30).to_le_bytes()).unwrap().into();
+        let combination = storage.add_tree(&[limit, program.into()]);
+        let elapsed = runtime.execute_privileged(combination).unwrap();
+        let elapsed = storage.get_blob(Blob::try_from(elapsed).unwrap()).unwrap();
+        let elapsed = i64::from_le_bytes(elapsed.as_ref().try_into().unwrap());
+        assert!(elapsed >= 0);
+
+        let result = runtime
+            .execute_with_effects(combination, false, &mut |_| EffectAction::Unhandled)
+            .unwrap();
+        let trap = storage.get_tree(Tree::try_from(result).unwrap()).unwrap();
+        let field = |index: usize| storage.get_blob(Blob::try_from(trap[index]).unwrap());
+        assert_eq!(field(0).unwrap().as_ref(), b"Wasm.trap");
+    }
+
+    #[kernel::test]
     fn blob_reads_preserve_slices_and_snapshots() {
         let runtime = test_runtime();
         let storage = runtime.storage();
@@ -1670,6 +1692,35 @@ mod tests {
             memory.get_blob(result).unwrap().as_ref(),
             &8u64.to_le_bytes()
         );
+    }
+
+    #[kernel::test]
+    fn get_cc_continues_after_capture() {
+        let evaluator = Evaluation::new(test_runtime());
+        let storage = evaluator.storage();
+        let program = test_program(storage, kernel::testing::fixture("FIX_GET_CC"));
+        let limit: Handle = Blob::literal(&(2u64 << 30).to_le_bytes()).unwrap().into();
+        let number = |value: Handle| {
+            let bytes = storage.get_blob(Blob::try_from(value).unwrap()).unwrap();
+            u64::from_le_bytes(bytes.as_ref().try_into().unwrap())
+        };
+        let capture = storage.add_tree(&[
+            limit,
+            program.into(),
+            Blob::literal(&0u64.to_le_bytes()).unwrap().into(),
+        ]);
+        let pair = storage
+            .get_tree(Tree::try_from(apply(evaluator.runtime(), capture)).unwrap())
+            .unwrap();
+        assert_eq!(number(pair[1]), 1);
+        for reply in [41u64, 7, 41] {
+            let resumed = storage.add_tree(&[
+                limit,
+                pair[0],
+                Blob::literal(&reply.to_le_bytes()).unwrap().into(),
+            ]);
+            assert_eq!(number(apply(evaluator.runtime(), resumed)), reply + 1);
+        }
     }
 
     #[kernel::test]

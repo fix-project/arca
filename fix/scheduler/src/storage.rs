@@ -4,15 +4,17 @@ pub use crate::inventory::{Inventory, byte_size, inventory};
 use crate::shell::{Value, capture, child};
 use alloc::{collections::BTreeMap, string::String};
 use core::cell::RefCell;
-use fixwasm::{Blob, Error, Value as AsValue, tree};
+use fixwasm::{Blob, Error, Value as AsValue, ValueType, tree};
 
 struct Identified(RefCell<BTreeMap<[u8; 32], Value>>);
 // A scheduler Wasm instance is accessed by one kernel thread. Successful
-// identification is immutable; misses must be retried after data arrives.
+// identification is immutable until eviction; misses are not cached.
 unsafe impl Sync for Identified {}
 static IDENTIFIED: Identified = Identified(RefCell::new(BTreeMap::new()));
+/// Cached objects hold handles; this bounds how many.
+const IDENTIFIED_CAPACITY: usize = 4096;
 
-pub(crate) fn clear_identified() {
+fn clear_identified() {
     IDENTIFIED.0.borrow_mut().clear();
 }
 
@@ -109,6 +111,42 @@ pub(crate) fn resume_backing(value: &Value) -> Result<Option<Value>, Error> {
     }
 }
 
+pub fn checkpoint_producer(value: &Value) -> Result<Option<Value>, Error> {
+    match coordinate(b"storage_checkpoint_producer", core::slice::from_ref(value))? {
+        (0, producer) => Ok(Some(producer)),
+        (1, _) => Ok(None),
+        _ => Err(Error::WrongType),
+    }
+}
+
+pub fn retire_checkpoint(tag: &Value, apply: &Value, witness: &Value) -> Result<bool, Error> {
+    Ok(coordinated(
+        b"storage_retire_checkpoint",
+        &[tag.clone(), apply.clone(), witness.clone()],
+    )?
+    .read_u64()?
+        != 0)
+}
+
+pub(crate) fn checkpoint_replay(state: &Value) -> Result<Option<(Value, Value)>, Error> {
+    if state.value_type() != ValueType::Ref || state.data_type()? != fixwasm::DataType::Tree {
+        return Ok(None);
+    }
+    match coordinate(b"storage_checkpoint_replay", core::slice::from_ref(state))? {
+        (0, recovery) => Ok(Some((child(&recovery, 0)?, child(&recovery, 1)?))),
+        (1, _) => Ok(None),
+        _ => Err(Error::WrongType),
+    }
+}
+
+pub(crate) fn restore_checkpoint(state: &Value, witness: &Value) -> Result<(), Error> {
+    coordinated(
+        b"storage_restore_checkpoint",
+        &[state.clone(), witness.clone()],
+    )?;
+    Ok(())
+}
+
 /// Construct an opaque canonical Ref without accessing backing data.
 pub fn reference_named(name: [u8; 32]) -> Result<Value, Error> {
     coordinated(b"storage_reference_named", &[capture(Blob::create(name))?])
@@ -129,7 +167,11 @@ pub fn identify(value: &Value) -> Result<Option<Value>, Error> {
     }
     match coordinate(b"storage_identify", core::slice::from_ref(value))? {
         (0, object) => {
-            IDENTIFIED.0.borrow_mut().insert(key, object.clone());
+            let mut identified = IDENTIFIED.0.borrow_mut();
+            if identified.len() >= IDENTIFIED_CAPACITY {
+                identified.clear();
+            }
+            identified.insert(key, object.clone());
             Ok(Some(object))
         }
         (1, _) => Ok(None),

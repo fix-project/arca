@@ -1,12 +1,11 @@
 use core::cell::RefCell;
-use fixscheduler::collector;
+use fixscheduler::collector::{self, Coupon};
 use fixscheduler::executor::Graph;
 use fixscheduler::{
     executor::{Scheduler, graph::Node},
     shell::{Value, ValueType, fields},
     storage,
 };
-use fixwasm::backend::Tree;
 use fixwasm::{Error, Value as AsValue};
 
 pub struct Parallel<'a> {
@@ -20,10 +19,10 @@ impl Scheduler for Parallel<'_> {
     }
 
     /// Reuse an Eval coupon or queue dependency evaluation for any worker.
-    async fn eval(&self, input: &Value) -> Result<Value, Error> {
+    async fn eval(&self, input: &Value) -> Result<Coupon, Error> {
         if let Some(coupon) = collector::claims(1, input)?.into_iter().next() {
             fixscheduler::kernel::cached(1, input)?;
-            return Ok(coupon);
+            return Ok(coupon.into());
         }
         let node = Node::eval(input)?;
         if self.graph.current().is_some_and(|parent| parent.is_eval()) {
@@ -31,41 +30,50 @@ impl Scheduler for Parallel<'_> {
         }
         self.graph
             .evaluate(&node, async {
-                Self::eval_using(self, input, &mut |coupon| storage::cache(coupon).map(drop)).await
+                Self::eval_using(self, input, &mut |coupon| {
+                    storage::cache(&coupon.force()?).map(drop)
+                })
+                .await
             })
             .await
     }
     /// For think, reuse a coupon or evaluate with shared dependencies.
-    async fn think(&self, input: &Value) -> Result<Value, Error> {
+    async fn think(&self, input: &Value) -> Result<Coupon, Error> {
         if let Some(coupon) = collector::claims(4, input)?.into_iter().next() {
             fixscheduler::kernel::cached(4, input)?;
-            return Ok(coupon);
+            return Ok(coupon.into());
         }
         let node = Node::think(input)?;
         self.graph
             .evaluate(&node, async {
-                collector::think(self, input, &mut |coupon| storage::cache(coupon).map(drop)).await
+                collector::think(self, input, &mut |coupon| {
+                    storage::cache(&coupon.force()?).map(drop)
+                })
+                .await
             })
             .await
     }
     /// For force, reuse a coupon or evaluate with shared dependencies.
-    async fn force(&self, input: &Value) -> Result<Value, Error> {
+    async fn force(&self, input: &Value) -> Result<Coupon, Error> {
         if let Some(coupon) = collector::claims(3, input)?.into_iter().next() {
             fixscheduler::kernel::cached(3, input)?;
-            return Ok(coupon);
+            return Ok(coupon.into());
         }
         let node = Node::force(input)?;
         self.graph
             .evaluate(&node, async {
-                collector::force(self, input, &mut |coupon| storage::cache(coupon).map(drop)).await
+                collector::force(self, input, &mut |coupon| {
+                    storage::cache(&coupon.force()?).map(drop)
+                })
+                .await
             })
             .await
     }
     /// For apply, reuse a coupon or queue dependency work.
-    async fn apply(&self, input: Value) -> Result<Value, Error> {
+    async fn apply(&self, input: Value) -> Result<Coupon, Error> {
         if let Some(coupon) = collector::claims(2, &input)?.into_iter().next() {
             fixscheduler::kernel::cached(2, &input)?;
-            return Ok(coupon);
+            return Ok(coupon.into());
         }
         let node = Node::apply(&input)?;
         if self.graph.current().is_some() {
@@ -73,15 +81,18 @@ impl Scheduler for Parallel<'_> {
         }
         self.graph
             .evaluate(&node, async {
-                collector::apply(self, &input, &mut |coupon| storage::cache(coupon).map(drop)).await
+                collector::apply(self, &input, &mut |coupon| {
+                    storage::cache(&coupon.force()?).map(drop)
+                })
+                .await
             })
             .await
     }
     /// For select, reuse a coupon or queue dependency work.
-    async fn select(&self, input: &Value) -> Result<Value, Error> {
+    async fn select(&self, input: &Value) -> Result<Coupon, Error> {
         if let Some(coupon) = collector::claims(6, input)?.into_iter().next() {
             fixscheduler::kernel::cached(6, input)?;
-            return Ok(coupon);
+            return Ok(coupon.into());
         }
         let node = Node::select(input)?;
         if self.graph.current().is_some() {
@@ -89,7 +100,10 @@ impl Scheduler for Parallel<'_> {
         }
         self.graph
             .evaluate(&node, async {
-                collector::select(self, input, &mut |coupon| storage::cache(coupon).map(drop)).await
+                collector::select(self, input, &mut |coupon| {
+                    storage::cache(&coupon.force()?).map(drop)
+                })
+                .await
             })
             .await
     }
@@ -97,6 +111,11 @@ impl Scheduler for Parallel<'_> {
     /// Identify data locally, then try its registered sources in order.
     async fn load(&self, value: &Value) -> Result<Value, Error> {
         if let Some(value) = storage::identify(value)? {
+            return Ok(value);
+        }
+        if let Some(value) =
+            fixscheduler::executor::scheduler::recover_checkpoint(self, value).await?
+        {
             return Ok(value);
         }
         for uri in fields(&storage::sources(value)?)? {
@@ -121,8 +140,8 @@ impl<'a> Parallel<'a> {
     pub async fn eval_using(
         policy: &(impl Scheduler + ?Sized),
         input: &Value,
-        retain: &mut dyn FnMut(&Tree) -> Result<(), Error>,
-    ) -> Result<Value, Error> {
+        retain: collector::Retain<'_>,
+    ) -> Result<Coupon, Error> {
         if input.value_type() == ValueType::Encode || input.is_value()? {
             return alloc::boxed::Box::pin(collector::eval(policy, input, retain)).await;
         }

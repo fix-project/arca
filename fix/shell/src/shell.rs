@@ -1,4 +1,5 @@
 use crate::continuation::receive;
+use crate::continuation::{Operation, operation};
 use arca::{Blob, Entry, Table, Value, Word};
 use arca::{Runtime as _, Tuple};
 use arcane::{
@@ -51,8 +52,8 @@ pub unsafe extern "C" fn fixpoint_attach_blob(
 
     let blob = match crate::locals::local_address(handles::address(handle)) {
         Some(address) => crate::locals::backing(address),
-        None => crate::continuation::operation("get_blob")
-            .blob(&handles::bytes(handle))
+        None => operation(Operation::GetBlob)
+            .reference(handle)
             .call_with_current_continuation(),
     };
     let len = unsafe { fixpoint_len(handle) };
@@ -84,8 +85,8 @@ pub unsafe extern "C" fn fixpoint_attach_tree_bytes(
         return 0;
     }
     crate::locals::lift(&[handle]);
-    let tree: Value<Runtime> = crate::continuation::operation("get_tree")
-        .blob(&handles::bytes(handle))
+    let tree: Value<Runtime> = operation(Operation::GetTree)
+        .reference(handle)
         .call_with_current_continuation();
     unsafe {
         attach_data(
@@ -209,19 +210,65 @@ pub(crate) unsafe fn create_blob_from_memory(
     let mapped = len.next_multiple_of(4096);
     let (data, old_size) = if copy {
         unsafe {
-            crate::rt::map_region(address as *mut u8, mapped, __MODE_read_write)
-                .expect("blob allocation failed");
+            map_local(address as *mut u8, len);
             crate::rt::copy_guest_bytes(data as usize, address, len);
         }
         (address as *const u8, mapped)
     } else {
         (data, 0)
     };
-    let backing = unsafe { snapshot_tree(data, len) };
+    let backing = if copy {
+        unsafe { seal(address as *mut u8, len) }
+    } else {
+        let backing = unsafe { snapshot_tree(data, len) };
+        unsafe { attach_data(backing.clone(), address as *mut u8, old_size, len, mapped) };
+        backing
+    };
     unsafe {
-        attach_data(backing.clone(), address as *mut u8, old_size, len, mapped);
-        crate::locals::create(result, backing, address, len, 0x800f, 0, Default::default());
+        crate::locals::create(result, backing, address, len, 0x800f, 0, 0);
     }
+}
+
+/// Maps zeroed private pages for `len` bytes that the caller will write.
+///
+/// # Safety
+/// `addr` must start an unmapped local-data region.
+pub(crate) unsafe fn map_local(addr: *mut u8, len: usize) {
+    let bytes = len.next_multiple_of(4096);
+    if bytes != 0 {
+        let mode = __MODE_read_write | arcane::__MODE_eager;
+        let mapped = unsafe { arcane::arca_compat_mmap(addr.cast(), bytes, mode) };
+        assert_eq!(mapped, bytes as i64, "local data allocation failed");
+    }
+}
+
+/// # Safety
+/// `addr` must start a local-data region whose first `len` bytes are mapped writable.
+unsafe fn seal(addr: *mut u8, len: usize) -> Value<Runtime> {
+    if len == 0 || len > 4096 {
+        let backing = unsafe { snapshot_tree(addr, len) };
+        let mapped = len.next_multiple_of(4096);
+        unsafe { attach_data(backing.clone(), addr, mapped, len, mapped) };
+        return backing;
+    }
+    let mut entry = arca_entry {
+        mode: arcane::__MODE_none,
+        datatype: arcane::__TYPE_null,
+        data: 4096,
+    };
+    assert_eq!(unsafe { arca_mmap(addr.cast(), &mut entry) }, 0);
+    assert_eq!(entry.datatype, arcane::__TYPE_page);
+    let page =
+        arca::Page::<Runtime>::from_inner(user::Ref::from_raw(u32::try_from(entry.data).unwrap()));
+    let backing = page.clone();
+    entry = arca_entry {
+        mode: __MODE_read_only,
+        datatype: arcane::__TYPE_page,
+        data: page.into_inner().into_raw() as usize,
+    };
+    assert_eq!(unsafe { arca_mmap(addr.cast(), &mut entry) }, 0);
+    assert_eq!(entry.datatype, arcane::__TYPE_null);
+    backing.into()
 }
 
 /// # Safety
@@ -229,11 +276,11 @@ pub(crate) unsafe fn create_blob_from_memory(
 pub unsafe fn fixpoint_create_tree(result: Reference, slice: &[u8]) {
     assert!(slice.len().is_multiple_of(HANDLE_SIZE));
     let mut metadata = 0xa00fu16;
-    let mut children = alloc::collections::BTreeSet::new();
+    let mut children = 0;
     for offset in (0..slice.len()).step_by(HANDLE_SIZE) {
         let cell = slice.as_ptr() as usize + offset;
         if let Some(address) = crate::locals::local_address(cell) {
-            children.insert(address);
+            children |= crate::locals::bit(address);
         }
         if unsafe { handles::query_cell(cell, Query::Comparable) } == 0 {
             metadata &= !4;
@@ -242,16 +289,9 @@ pub unsafe fn fixpoint_create_tree(result: Reference, slice: &[u8]) {
             metadata &= !8;
         }
     }
-    let backing = unsafe { snapshot_tree(slice.as_ptr(), slice.len()) };
     let address = slice.as_ptr() as usize;
+    let backing = unsafe { seal(address as *mut u8, slice.len()) };
     unsafe {
-        attach_data(
-            backing.clone(),
-            address as *mut u8,
-            slice.len().next_multiple_of(4096),
-            slice.len(),
-            slice.len().next_multiple_of(4096),
-        );
         crate::locals::create(
             result,
             backing,
@@ -364,10 +404,7 @@ fn snapshot_tree_entry(source: &mut Entry<Runtime>, len: usize) -> Entry<Runtime
 pub unsafe fn fixpoint_create_tag(result: Reference, tree: Reference) {
     crate::locals::lift(&[tree]);
     assert!(unsafe { fixpoint_len(tree) } != 0, "missing tag author");
-    receive(
-        result,
-        crate::continuation::operation("create_tag").blob(&handles::bytes(tree)),
-    )
+    receive(result, operation(Operation::CreateTag).reference(tree))
 }
 
 /// # Safety
@@ -483,7 +520,7 @@ pub(crate) fn require_privilege() {
     if unsafe { PRIVILEGED } {
         return;
     }
-    let privileged: Word<Runtime> = crate::continuation::operation("is_privileged")
+    let privileged: Word<Runtime> = operation(Operation::IsPrivileged)
         .call_with_current_continuation()
         .try_into()
         .expect("is_privileged: return type is not a word");
@@ -499,7 +536,7 @@ pub unsafe fn fixpoint_unsound_handle_bytes(result: Reference, handle: Reference
     crate::locals::lift(&[handle]);
     receive(
         result,
-        crate::continuation::operation("unsound_handle_bytes").blob(&handles::bytes(handle)),
+        operation(Operation::UnsoundHandleBytes).reference(handle),
     )
 }
 
@@ -512,9 +549,9 @@ pub unsafe extern "C" fn fixpoint_equals(lhs: Reference, rhs: Reference) -> bool
         unsafe { fixpoint_is_comparable(lhs) && fixpoint_is_comparable(rhs) },
         "equals: non-comparable operand"
     );
-    let result: Word<Runtime> = crate::continuation::operation("equals")
-        .blob(&handles::bytes(lhs))
-        .blob(&handles::bytes(rhs))
+    let result: Word<Runtime> = operation(Operation::Equals)
+        .reference(lhs)
+        .reference(rhs)
         .call_with_current_continuation()
         .try_into()
         .expect("equals: return type is not a word");

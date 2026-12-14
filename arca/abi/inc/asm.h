@@ -69,5 +69,6 @@
 #define __MODE_none 0
 #define __MODE_read_only 1
 #define __MODE_read_write 2
+#define __MODE_eager 4
 
 #endif

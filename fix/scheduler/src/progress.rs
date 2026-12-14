@@ -8,6 +8,7 @@ use alloc::{
 };
 use core::cell::{Cell, RefCell};
 use fixwasm::Value as AsValue;
+use fixwasm::{Error, ffi};
 
 use crate::executor::graph::Node;
 
@@ -44,21 +45,205 @@ impl Drop for Scheduling {
     }
 }
 
+struct Held(RefCell<BTreeMap<Node, (GraphPhase, u64)>>);
+// One kernel thread polls this scheduler instance.
+unsafe impl Sync for Held {}
+static HELD: Held = Held(RefCell::new(BTreeMap::new()));
+
+/// Report a graph change after any held change for the same node.
 pub(crate) fn graph(node: &Node, phase: GraphPhase, parent: Option<&Node>) {
-    let _ = (|| -> Result<(), fixwasm::Error> {
-        let parent_input = parent.map_or(node.input(), Node::input);
-        coordinate(
-            b"evaluation_graph",
-            &[
-                node.input().clone(),
-                capture(node.code())?,
-                capture(phase as u64)?,
-                parent_input.clone(),
-                capture(parent.map_or(0, Node::code))?,
-            ],
-        )?;
-        Ok(())
+    let held = HELD.0.borrow_mut().remove(node);
+    if let Some((held, stamp)) = held {
+        send(node, held, None, stamp);
+    }
+    send(node, phase, parent, clock());
+}
+
+/// Hold a change until `release`. A change that undoes the held change for
+/// the same node cancels it; callers alternate changes for a node.
+pub(crate) fn hold(node: &Node, phase: GraphPhase) {
+    let mut held = HELD.0.borrow_mut();
+    if held.remove(node).is_none() {
+        held.insert(node.clone(), (phase, clock()));
+    }
+}
+
+type ProgressMap = BTreeMap<(u64, [u8; 32]), (Value, u64, u64)>;
+
+struct HeldProgress(RefCell<ProgressMap>);
+// One kernel thread polls this scheduler instance.
+unsafe impl Sync for HeldProgress {}
+static PROGRESS: HeldProgress = HeldProgress(RefCell::new(BTreeMap::new()));
+
+/// Record all held graph changes and the latest held progress.
+pub(crate) fn release() {
+    let held = core::mem::take(&mut *HELD.0.borrow_mut());
+    for (node, (phase, stamp)) in held {
+        send(&node, phase, None, stamp);
+    }
+    let progress = core::mem::take(&mut *PROGRESS.0.borrow_mut());
+    for ((operation, _), (input, completed, total)) in progress {
+        send_progress(&input, operation, completed, total);
+    }
+}
+
+fn clock() -> u64 {
+    unsafe { ffi::clock() }
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Graph,
+    Start,
+    Progress,
+    Finish,
+}
+
+const RECORD: usize = 40;
+const NO_PARENT: u32 = u32::MAX;
+/// Records hold their handles until reported; this bounds that set.
+const HANDLES: usize = 1024;
+
+struct Report {
+    records: Vec<u8>,
+    handles: Vec<Value>,
+    indices: BTreeMap<[u8; 32], u32>,
+    deadline: u64,
+}
+
+impl Report {
+    fn index(&mut self, value: &Value) -> Result<u32, Error> {
+        let next = u32::try_from(self.handles.len())?;
+        let index = *self
+            .indices
+            .entry(value.raw_handle_bytes()?)
+            .or_insert(next);
+        if index == next {
+            self.handles.push(value.clone());
+        }
+        Ok(index)
+    }
+}
+
+struct Reports(RefCell<Report>);
+// One kernel thread polls this scheduler instance.
+unsafe impl Sync for Reports {}
+static REPORT: Reports = Reports(RefCell::new(Report {
+    records: Vec::new(),
+    handles: Vec::new(),
+    indices: BTreeMap::new(),
+    deadline: 0,
+}));
+
+fn record(
+    kind: Kind,
+    stamp: u64,
+    input: &Value,
+    operation: u64,
+    code: u8,
+    parent: Option<(&Value, u64)>,
+    values: [u64; 2],
+) {
+    let full = (|| -> Result<bool, Error> {
+        let mut report = REPORT.0.borrow_mut();
+        let input = report.index(input)?;
+        let (parent, parent_operation) = match parent {
+            Some((parent, operation)) => (report.index(parent)?, operation),
+            None => (NO_PARENT, 0),
+        };
+        let mut entry = [0; RECORD];
+        entry[0] = kind as u8;
+        entry[1] = u8::try_from(operation)?;
+        entry[2] = u8::try_from(parent_operation)?;
+        entry[3] = code;
+        entry[4..8].copy_from_slice(&input.to_le_bytes());
+        entry[8..12].copy_from_slice(&parent.to_le_bytes());
+        entry[16..24].copy_from_slice(&stamp.to_le_bytes());
+        entry[24..32].copy_from_slice(&values[0].to_le_bytes());
+        entry[32..40].copy_from_slice(&values[1].to_le_bytes());
+        report.records.extend_from_slice(&entry);
+        Ok(report.handles.len() >= HANDLES)
     })();
+    if full.unwrap_or(false) {
+        flush();
+    }
+}
+
+/// Send recorded changes if the runtime's reporting deadline has passed.
+pub(crate) fn report_due() {
+    if clock() >= REPORT.0.borrow().deadline {
+        flush();
+    }
+}
+
+/// Send all recorded changes.
+pub(crate) fn flush() {
+    let (records, handles) = {
+        let mut report = REPORT.0.borrow_mut();
+        if report.records.is_empty() {
+            return;
+        }
+        report.indices.clear();
+        (
+            core::mem::take(&mut report.records),
+            core::mem::take(&mut report.handles),
+        )
+    };
+    let deadline = (|| -> Result<u64, Error> {
+        let arguments = [
+            capture(fixwasm::Blob::create(&records[..]))?,
+            capture(fixwasm::Tree::from_iter(&handles))?,
+        ];
+        match coordinate(b"evaluation_report", &arguments)? {
+            (0, deadline) => deadline.read_u64(),
+            _ => Err(Error::WrongType),
+        }
+    })();
+    REPORT.0.borrow_mut().deadline = deadline.unwrap_or(0);
+}
+
+fn send_progress(input: &Value, operation: u64, completed: u64, total: u64) {
+    record(
+        Kind::Progress,
+        clock(),
+        input,
+        operation,
+        0,
+        None,
+        [completed, total],
+    );
+}
+
+fn send(node: &Node, phase: GraphPhase, parent: Option<&Node>, stamp: u64) {
+    record(
+        Kind::Graph,
+        stamp,
+        node.input(),
+        node.code(),
+        phase as u8,
+        parent.map(|parent| (parent.input(), parent.code())),
+        [0; 2],
+    );
+}
+
+#[derive(Clone, Copy)]
+enum Outcome {
+    Completed,
+    Failed,
+    Cancelled,
+    Cached,
+}
+
+fn finish(input: &Value, operation: u64, outcome: Outcome) {
+    record(
+        Kind::Finish,
+        clock(),
+        input,
+        operation,
+        outcome as u8,
+        None,
+        [0; 2],
+    );
 }
 
 pub(crate) struct Delegation {
@@ -117,17 +302,16 @@ impl Drop for Evaluation {
             *count -= 1;
             if *count == 0 {
                 active.remove(&(*operation, *name));
-                if let Ok(operation) = capture(*operation) {
-                    let outcome = match self.success {
-                        Some(true) => "completed",
-                        Some(false) => "failed",
-                        None => "cancelled",
-                    };
-                    if let Ok(outcome) = capture(fixwasm::Blob::create(outcome)) {
-                        let _ =
-                            coordinate(b"evaluation_finish", &[input.clone(), operation, outcome]);
-                    }
+                let held = PROGRESS.0.borrow_mut().remove(&(*operation, *name));
+                if let Some((input, completed, total)) = held {
+                    send_progress(&input, *operation, completed, total);
                 }
+                let outcome = match self.success {
+                    Some(true) => Outcome::Completed,
+                    Some(false) => Outcome::Failed,
+                    None => Outcome::Cancelled,
+                };
+                finish(input, *operation, outcome);
             }
         }
     }
@@ -174,12 +358,7 @@ pub(crate) fn operation(operation: u64, input: &Value) -> Evaluation {
         let mut active = ACTIVE.0.borrow_mut();
         let count = active.entry((operation, name)).or_default();
         if *count == 0 {
-            let (status, _) =
-                coordinate(b"evaluation_start", &[input.clone(), capture(operation)?])?;
-            if status != 0 {
-                active.remove(&(operation, name));
-                return Err(fixwasm::Error::WrongType);
-            }
+            record(Kind::Start, clock(), &input, operation, 0, None, [0; 2]);
         }
         *count += 1;
         Ok((input, operation, name))
@@ -212,21 +391,13 @@ pub fn tree(input: &Value, children: usize, executing: bool) -> TreeProgress {
 
 impl TreeProgress {
     fn report(&self) {
-        let Some((input, operation, _)) = &self.evaluation.task else {
+        let Some((input, operation, name)) = &self.evaluation.task else {
             return;
         };
-        let _ = (|| -> Result<(), fixwasm::Error> {
-            coordinate(
-                b"evaluation_progress",
-                &[
-                    input.clone(),
-                    capture(*operation)?,
-                    capture(self.completed.get())?,
-                    capture(self.total)?,
-                ],
-            )?;
-            Ok(())
-        })();
+        PROGRESS.0.borrow_mut().insert(
+            (*operation, *name),
+            (input.clone(), self.completed.get(), self.total),
+        );
     }
 
     pub fn completed(&self) {
@@ -299,13 +470,6 @@ pub(crate) fn load(
 
 /// End a reported operation when its result was reused.
 pub fn cached(operation: u64, input: &Value) -> Result<(), fixwasm::Error> {
-    coordinate(
-        b"evaluation_finish",
-        &[
-            input.clone(),
-            capture(operation)?,
-            capture(fixwasm::Blob::create(b"cached"))?,
-        ],
-    )?;
+    finish(input, operation, Outcome::Cached);
     Ok(())
 }

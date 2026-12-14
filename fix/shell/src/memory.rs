@@ -126,6 +126,33 @@ pub fn descriptor_capacity(previous: usize, next: usize) {
     }
 }
 
+fn private_cost(address: usize, bytes: usize) -> (usize, usize) {
+    (
+        bytes.saturating_add(accounting::mapping_bookkeeping(address, bytes)),
+        accounting::encoded_mapping(address, bytes),
+    )
+}
+
+/// Maps writable shell-private memory outside every accounted slot and charges it to the frame.
+/// Releasing it with `unmap_private` must use the same `address` and `bytes`.
+pub fn map_private(address: usize, bytes: usize) {
+    let mode = arcane::__MODE_read_write;
+    let mapped =
+        unsafe { arcane::arca_compat_mmap(address as *mut core::ffi::c_void, bytes, mode) };
+    assert_eq!(mapped, bytes as i64, "shell memory allocation failed");
+    let (bytes, encoded) = private_cost(address, bytes);
+    add_frame(bytes, encoded);
+}
+
+pub fn unmap_private(address: usize, bytes: usize) {
+    let mode = arcane::__MODE_none;
+    let unmapped =
+        unsafe { arcane::arca_compat_mmap(address as *mut core::ffi::c_void, bytes, mode) };
+    assert_eq!(unmapped, bytes as i64, "shell memory release failed");
+    let (bytes, encoded) = private_cost(address, bytes);
+    remove_frame(bytes, encoded);
+}
+
 pub fn mapped(address: usize) -> usize {
     unsafe { MAPPED[address / crate::rt::SLOT_SIZE] }
 }

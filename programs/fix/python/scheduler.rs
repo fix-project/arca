@@ -1,5 +1,6 @@
 use crate::bridge::native::{HandleValue, fix_error};
 use fixscheduler::{
+    collector::Coupon,
     executor::{self, Scheduler},
     io::Io,
     kernel::{Advice, worker},
@@ -71,17 +72,19 @@ impl PythonScheduler<'_> {
             let operation: PyUtf8StrRef = operation.clone().try_into_value(vm)?;
             let value: PyRef<HandleValue> = value.clone().try_into_value(vm)?;
             let value = &value.0;
-            let mut retain = |coupon: &Tree| self.retain_coupon(coupon, false);
+            let mut retain = |coupon: &Coupon| {
+                self.retain_coupon(&fixscheduler::collector::coupon(coupon.force()?)?, false)
+            };
             let result = match operation.as_str() {
                 "eval" => fixscheduler::collector::eval(self, value, &mut retain).await,
                 "think" => fixscheduler::collector::think(self, value, &mut retain).await,
                 "force" => fixscheduler::collector::force(self, value, &mut retain).await,
                 "apply" => fixscheduler::collector::apply(self, value, &mut retain).await,
                 "select" => fixscheduler::collector::select(self, value, &mut retain).await,
-                "load" => self.default_load(value).await,
+                "load" => self.default_load(value).await.map(Coupon::from),
                 _ => return Err(vm.new_value_error("unknown scheduler operation")),
             };
-            state = match result {
+            state = match result.and_then(|coupon| coupon.force()) {
                 Ok(value) => send.call((HandleValue::wrap(value, vm),), vm),
                 Err(error) => coroutine
                     .get_attr("throw", vm)?
@@ -93,17 +96,23 @@ impl PythonScheduler<'_> {
 
 macro_rules! steps {
     ($($operation:ident),+ $(,)?) => {$(
-        async fn $operation(&self, value: &Value) -> Result<Value, Error> {
+        async fn $operation(&self, value: &Value) -> Result<Coupon, Error> {
             self.report(Box::pin(self.step(stringify!($operation), value)).await)
+                .map(Coupon::from)
         }
     )+};
 }
 
 impl Scheduler for PythonScheduler<'_> {
-    steps!(eval, think, force, select, load);
+    steps!(eval, think, force, select);
 
-    async fn apply(&self, value: Value) -> Result<Value, Error> {
+    async fn apply(&self, value: Value) -> Result<Coupon, Error> {
         self.report(Box::pin(self.step("apply", &value)).await)
+            .map(Coupon::from)
+    }
+
+    async fn load(&self, value: &Value) -> Result<Value, Error> {
+        self.report(Box::pin(self.step("load", value)).await)
     }
 
     fn on_advice(&self, advice: &Advice) -> Result<(), Error> {

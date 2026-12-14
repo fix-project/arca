@@ -13,7 +13,10 @@ fix_procedure(name = "memory_limits_native", wasm = ":memory_limits_wasm")
 wat_module(name = "privileged_wasm", src = "privileged.wat")
 fix_procedure(name = "privileged_native", wasm = ":privileged_wasm")
 
-fix_cc_wasm(name = "linear_effects_wasm", srcs = ["linear_effects.c"], hdrs = ["fixture.h"], memories = 2)
+wat_module(name = "clock_wasm", src = "clock.wat")
+fix_procedure(name = "clock_native", wasm = ":clock_wasm")
+
+fix_cc_wasm(name = "linear_effects_wasm", srcs = ["linear_effects.c"], hdrs = ["fixture.h"], copts = ["-DFIX_PRIVILEGED"], memories = 2)
 fix_procedure(name = "linear_effects_native", wasm = ":linear_effects_wasm")
 
 fix_cc_wasm(name = "selective_lifting_wasm", srcs = ["selective_lifting.c"], hdrs = ["fixture.h"], memories = 2)
@@ -31,7 +34,7 @@ fix_procedure(name = "exception_parameters_native", wasm = ":exception_parameter
 fix_cc_wasm(name = "advice_wasm", srcs = ["advice.c"], hdrs = ["fixture.h"], memories = 2)
 fix_procedure(name = "advice_native", wasm = ":advice_wasm")
 
-fix_cc_wasm(name = "discard_advice_wasm", srcs = ["discard_advice.c"], hdrs = ["fixture.h"], memories = 2)
+fix_cc_wasm(name = "discard_advice_wasm", srcs = ["discard_advice.c"], hdrs = ["fixture.h"], copts = ["-DFIX_PRIVILEGED"], memories = 2)
 fix_procedure(name = "discard_advice_native", wasm = ":discard_advice_wasm")
 
 wat_module(name = "advice_capture_wasm", src = "advice_capture.wat")
@@ -51,6 +54,9 @@ fix_procedure(name = "local_result_native", wasm = ":local_result_wasm")
 
 fix_cc_wasm(name = "continuation_wasm", srcs = ["continuation.c"], hdrs = ["fixture.h"], memories = 2)
 fix_procedure(name = "continuation_native", wasm = ":continuation_wasm")
+
+fix_cc_wasm(name = "get_cc_wasm", srcs = ["get_cc.c"], hdrs = ["fixture.h"], memories = 2)
+fix_procedure(name = "get_cc_native", wasm = ":get_cc_wasm")
 
 fix_cc_wasm(name = "capture_determinism_wasm", srcs = ["capture_determinism.c"], hdrs = ["fixture.h"], memories = 2)
 fix_procedure(name = "capture_determinism_native", wasm = ":capture_determinism_wasm")

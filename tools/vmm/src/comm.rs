@@ -2,7 +2,8 @@ use crate::doorbell::{HostToVMDoorBell, VMToHostDoorBell, new_vm_to_host_door_be
 use crate::pipe::{FilePipe, GuestPipe, ListenerPipe};
 use crate::session::Session;
 use common::BuddyAllocator;
-use common::protocol::control::PipeData;
+use common::buffer::Region;
+use common::protocol::control::{FileMode, FileWithLink, PipeData};
 use kvm_ioctls::VmFd;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -328,14 +329,18 @@ impl Control {
             },
             Request::WriteFile(path, buffer, mode) => {
                 let path = self.directory.read().unwrap().join(path);
-                let create_new = mode.create_new;
-                io_response(open_file(&path, mode).and_then(|mut file| {
-                    let result = file.write_all(unsafe { buffer.as_slice() });
-                    if create_new && result.is_err() {
-                        let _ = std::fs::remove_file(&path);
-                    }
-                    result
-                }))
+                io_response(write_file(&path, unsafe { buffer.as_slice() }, mode))
+            }
+            Request::InstallFilesWithLinks {
+                temporary_directory,
+                files,
+            } => {
+                let directory = self.directory.read().unwrap().clone();
+                io_response(install_files_with_links(
+                    &directory,
+                    &temporary_directory,
+                    files,
+                ))
             }
             Request::Stdio(StandardStream::Stdout) if self.session.captures_output() => {
                 let (p, q) = new_pipe(&self.vm, 1024, &self.next_pipe_idx, &self.doorbell);
@@ -551,6 +556,64 @@ fn open_file(
         .open(path)
 }
 
+fn write_file(path: &Path, bytes: &[u8], mode: FileMode) -> std::io::Result<()> {
+    let create_new = mode.create_new;
+    let mut file = open_file(path, mode)?;
+    let result = file.write_all(bytes);
+    if create_new && result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+fn install_files_with_links(
+    directory: &Path,
+    temporary_directory: &str,
+    files: Vec<FileWithLink<Region>>,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let temporary_directory = directory.join(temporary_directory);
+    for file in files {
+        let destination = directory.join(file.destination);
+        if !std::fs::exists(&destination)? {
+            let bytes = unsafe { file.bytes.as_slice() };
+            let temporary = loop {
+                let index = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+                let temporary = temporary_directory.join(format!(".tmp-{index}"));
+                let mode = FileMode {
+                    write: true,
+                    create_new: true,
+                    ..Default::default()
+                };
+                match write_file(&temporary, bytes, mode) {
+                    Ok(()) => break temporary,
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => (),
+                    Err(error) => return Err(error),
+                }
+            };
+            if let Err(error) = std::fs::rename(&temporary, destination) {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(error);
+            }
+        }
+        let link = directory.join(file.link);
+        if let Err(error) = symlink(&file.target, &link) {
+            if error.kind() != ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+            let target = std::fs::read_link(&link)?;
+            if target.to_str().ok_or(ErrorKind::InvalidData)? != file.target {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_file(path: impl AsRef<Path>) -> std::io::Result<Box<[u8], BuddyAllocator>> {
     let mut file = File::open(path)?;
     let length = usize::try_from(file.metadata()?.len())
@@ -666,6 +729,53 @@ mod tests {
         protocol::file::Request,
         refcnt::RefCnt,
     };
+
+    #[test]
+    fn publication_keeps_the_successful_prefix_and_can_be_retried() {
+        use common::protocol::control::FileWithLink;
+        use std::{fs, io::ErrorKind, os::unix::fs::symlink};
+
+        let directory = std::env::var_os("TEST_TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("publication-{}", std::process::id()));
+        fs::create_dir_all(directory.join("data")).unwrap();
+        fs::create_dir_all(directory.join("objects")).unwrap();
+        symlink("../data/wrong", directory.join("objects/second")).unwrap();
+
+        let bytes = Buffer::from(Box::new_in(*b"object", BuddyAllocator));
+        let files = || {
+            ["first", "second", "third"]
+                .into_iter()
+                .map(|name| FileWithLink {
+                    destination: format!("data/{name}"),
+                    bytes: postcard::from_bytes(&postcard::to_allocvec(&bytes.slice(..)).unwrap())
+                        .unwrap(),
+                    link: format!("objects/{name}"),
+                    target: format!("../data/{name}"),
+                })
+                .collect()
+        };
+
+        let error = super::install_files_with_links(&directory, "data", files()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(directory.join("objects/first")).unwrap(),
+            *b"object"
+        );
+        assert_eq!(fs::read(directory.join("data/second")).unwrap(), *b"object");
+        assert!(!directory.join("data/third").exists());
+
+        fs::remove_file(directory.join("objects/second")).unwrap();
+        super::install_files_with_links(&directory, "data", files()).unwrap();
+        for name in ["first", "second", "third"] {
+            assert_eq!(
+                fs::read(directory.join("objects").join(name)).unwrap(),
+                *b"object",
+            );
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn buffers_lend_unique_and_shared_storage() {

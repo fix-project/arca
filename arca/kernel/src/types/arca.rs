@@ -11,12 +11,24 @@ use super::Value;
 
 use crate::types::internal;
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct Arca {
     page_table: Table,
     register_file: Box<CompleteRegisterFile>,
     descriptors: Descriptors,
+    residency: Option<(usize, u64)>,
+    mappings_changed: bool,
 }
+
+impl PartialEq for Arca {
+    fn eq(&self, other: &Self) -> bool {
+        self.page_table == other.page_table
+            && self.register_file == other.register_file
+            && self.descriptors == other.descriptors
+    }
+}
+
+impl Eq for Arca {}
 
 impl Arca {
     pub fn new() -> Arca {
@@ -28,6 +40,8 @@ impl Arca {
             page_table,
             register_file,
             descriptors,
+            residency: None,
+            mappings_changed: false,
         }
     }
 
@@ -42,12 +56,18 @@ impl Arca {
             page_table,
             register_file: register_file.into(),
             descriptors,
+            residency: None,
+            mappings_changed: false,
         }
     }
 
     pub fn load(self, cpu: &mut Cpu) -> LoadedArca<'_> {
-        cpu.activate_address_space(self.page_table.into_inner());
-        self.register_file.restore();
+        let resident = self.residency == Some(cpu.frame_stamp());
+        cpu.activate_address_space(
+            self.page_table.into_inner(),
+            resident && !self.mappings_changed,
+        );
+        self.register_file.restore(resident);
         LoadedArca {
             register_file: self.register_file,
             descriptors: self.descriptors,
@@ -68,11 +88,18 @@ impl Arca {
     }
 
     pub fn mappings_mut(&mut self) -> &mut Table {
+        self.mappings_changed = true;
         &mut self.page_table
     }
 
+    /// Writes into memory this Arca owns alone without changing its mappings. Returns the
+    /// number of bytes written from the start of `bytes`.
+    pub fn write_unique(&mut self, address: usize, bytes: &[u8]) -> usize {
+        self.page_table.inner_mut().write_unique(address, bytes)
+    }
+
     pub fn share_page_tables(&mut self) {
-        self.page_table.inner_mut().share_subtables();
+        self.mappings_mut().inner_mut().share_subtables();
     }
 
     pub fn descriptors(&self) -> &Descriptors {
@@ -98,6 +125,8 @@ impl Clone for Arca {
             page_table: self.page_table.clone(),
             register_file: self.register_file.clone(),
             descriptors: self.descriptors.clone(),
+            residency: None,
+            mappings_changed: false,
         }
     }
 }
@@ -186,6 +215,8 @@ impl<'a> LoadedArca<'a> {
                 register_file,
                 descriptors: self.descriptors,
                 page_table,
+                residency: Some(self.cpu.frame_stamp()),
+                mappings_changed: false,
             },
             self.cpu,
         )

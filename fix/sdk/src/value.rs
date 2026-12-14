@@ -1,4 +1,4 @@
-use crate::{DataType, EncodeType, Error, ThunkType, ValueType, ffi};
+use crate::{DataType, EncodeType, Error, ValueType, ffi};
 use core::marker::PhantomData;
 mod types;
 pub use types::*;
@@ -151,12 +151,13 @@ pub trait Value {
             },
         )
     }
-    fn unsound_thunk_type(&self) -> Result<ThunkType, Error> {
+    #[cfg(feature = "privileged")]
+    fn unsound_thunk_type(&self) -> Result<crate::ThunkType, Error> {
         Ok(
             match unsafe { ffi::get_thunk_type(self.handle().as_raw()) } {
-                0 => ThunkType::Application,
-                1 => ThunkType::Selection,
-                2 => ThunkType::Identification,
+                0 => crate::ThunkType::Application,
+                1 => crate::ThunkType::Selection,
+                2 => crate::ThunkType::Identification,
                 _ => unreachable!(),
             },
         )
@@ -259,6 +260,7 @@ pub trait Value {
         }
         Ok(unsafe { Handle::from_raw(ffi::create_tag(self.handle().as_raw())) })
     }
+    #[cfg(feature = "privileged")]
     fn tag_unchecked(&self) -> Result<Handle<Object<Tree>>, Error> {
         Ok(unsafe { Handle::from_raw(ffi::create_tag_unchecked(self.handle().as_raw())) })
     }
@@ -274,15 +276,18 @@ pub trait Value {
     fn call_cc(&self) -> Result<Handle<Any>, Error> {
         Ok(unsafe { Handle::from_raw(ffi::call_cc(self.handle().as_raw())) })
     }
+    #[cfg(feature = "privileged")]
     fn unsound_handle_bytes(&self) -> Result<Handle<Object<Blob>>, Error> {
         Ok(unsafe { Handle::from_raw(ffi::unsound_handle_bytes(self.handle().as_raw())) })
     }
+    #[cfg(feature = "privileged")]
     fn raw_handle_bytes(&self) -> Result<[u8; 32], Error> {
         let mut bytes = [0; 32];
         unsafe { ffi::read_handle_bytes(self.handle().as_raw(), bytes.as_mut_ptr() as u32) };
         Ok(bytes)
     }
     /// Compare handle encodings. Requires privilege.
+    #[cfg(feature = "privileged")]
     fn same_handle_bytes(&self, other: &impl Value) -> bool
     where
         Self: Sized,
@@ -394,17 +399,11 @@ impl Blob {
     pub fn create(bytes: impl AsRef<[u8]>) -> Handle<Object<Blob>> {
         let bytes = bytes.as_ref();
         unsafe {
-            let pages = (bytes.len() as u32).div_ceil(65536);
-            let size = memory_size_1();
-            if pages > size {
-                assert_ne!(
-                    memory_grow_1(pages - size),
-                    u32::MAX,
-                    "blob allocation failed"
-                );
-            }
-            memory_copy_0_to_1(0, bytes.as_ptr() as u32, bytes.len() as u32);
-            Handle::from_raw(ffi::create_blob(1, bytes.len() as u32))
+            Handle::from_raw(ffi::create_blob_from_range(
+                0,
+                bytes.as_ptr() as u32,
+                bytes.len() as u32,
+            ))
         }
     }
 }
@@ -436,7 +435,15 @@ macro_rules! scalar {
         impl Value for $ty { type Type=Object<Blob>; fn handle(&self)->RawHandle<'_,Self::Type> { RawHandle::Owned((*self).into()) } }
     )*};
 }
-scalar!(u8, u16, u32, u64, i8, i16, i32, i64, f32, f64);
+scalar!(u8, u16, i8, i16);
+macro_rules! word {
+    ($($ty:ty: $bits:ty, $create:ident),*) => {$(
+        impl From<$ty> for Handle<Object<Blob>> { fn from(value:$ty)->Self { unsafe { Handle::from_raw(ffi::$create(<$bits>::from_le_bytes(value.to_le_bytes()))) } } }
+        impl Value for $ty { type Type=Object<Blob>; fn handle(&self)->RawHandle<'_,Self::Type> { RawHandle::Owned((*self).into()) } }
+    )*};
+}
+word!(u32: u32, create_blob_i32, i32: u32, create_blob_i32, f32: u32, create_blob_i32,
+      u64: u64, create_blob_i64, i64: u64, create_blob_i64, f64: u64, create_blob_i64);
 impl From<bool> for Handle<Object<Blob>> {
     fn from(value: bool) -> Self {
         Blob::create([value as u8])
@@ -461,13 +468,6 @@ impl<const N: usize> From<[u8; N]> for Handle<Object<Blob>> {
 
 #[macro_export]
 macro_rules! tree { ($($child:expr),* $(,)?) => {{ let children: &[$crate::Handle] = &[$($crate::Value::erase(&$child)),*]; $crate::Tree::create(children) }}; }
-
-#[link(wasm_import_module = "__wasm_postprocessor")]
-unsafe extern "C" {
-    fn memory_size_1() -> u32;
-    fn memory_grow_1(pages: u32) -> u32;
-    fn memory_copy_0_to_1(destination: u32, source: u32, length: u32);
-}
 
 pub fn choose<V: Value>(condition: bool, left: V, right: V) -> V {
     if condition { left } else { right }
@@ -504,19 +504,19 @@ impl<T: FixType> TryFrom<&dyn Value<Type = Any>> for Handle<T> {
         value.capture()?.checked()
     }
 }
-impl Handle<Object<Tree>> {
-    pub fn coordinate(&self, name: &[u8]) -> Result<(u64, Handle<Any>), Error> {
-        let mut status = 0u64;
-        let value = unsafe {
-            ffi::coordinate(
-                name.as_ptr() as u32,
-                name.len().try_into()?,
-                self.as_raw(),
-                &mut status as *mut _ as u32,
-            )
-        };
-        Ok((status, unsafe { Handle::from_raw(value) }))
-    }
+#[cfg(feature = "privileged")]
+pub fn coordinate(name: &[u8], arguments: &[Handle]) -> Result<(u64, Handle), Error> {
+    let mut status = 0u64;
+    let value = unsafe {
+        ffi::coordinate(
+            name.as_ptr() as u32,
+            name.len().try_into()?,
+            arguments.as_ptr() as u32,
+            arguments.len().try_into()?,
+            &mut status as *mut _ as u32,
+        )
+    };
+    Ok((status, unsafe { Handle::from_raw(value) }))
 }
 
 impl<T> From<&Handle<T>> for Handle<T> {

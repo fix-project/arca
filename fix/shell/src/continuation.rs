@@ -1,72 +1,106 @@
 use crate::handles::{self, Reference};
-use arca::{Blob, Function, Tuple, Value, Word};
+use arca::{Blob, Function, Value, Word};
+use arcane::arca_build_step;
+use core::mem::MaybeUninit;
 use user::Runtime;
 
-use crate::rt::{HANDLE_BASE, SLOT_SIZE};
+use crate::rt::SLOT_SIZE;
 
-static mut OPERATIONS: alloc::collections::BTreeMap<&'static str, Function<Runtime>> =
-    alloc::collections::BTreeMap::new();
+#[derive(Clone, Copy)]
+pub enum Operation {
+    Advise,
+    CallCc,
+    Capture,
+    Coordinate,
+    CreateTag,
+    CreateTagUnchecked,
+    Effect,
+    Equals,
+    Eval,
+    GetBlob,
+    GetCc,
+    GetTree,
+    GetTreeElement,
+    GetTreeElements,
+    IsPrivileged,
+    IsTrustedTagger,
+    Lift,
+    ReadBlob,
+    Return,
+    ReturnCc,
+    Trap,
+    UnsoundHandleBytes,
+}
 
-fn step(op: u32, value: u64, size: u64) -> arcane::arca_build_step {
-    arcane::arca_build_step {
+impl Operation {
+    const COUNT: usize = Self::UnsoundHandleBytes as usize + 1;
+
+    fn name(self) -> &'static [u8] {
+        match self {
+            Self::Advise => b"advise",
+            Self::CallCc => b"call_cc",
+            Self::Capture => b"capture",
+            Self::Coordinate => b"coordinate",
+            Self::CreateTag => b"create_tag",
+            Self::CreateTagUnchecked => b"create_tag_unchecked",
+            Self::Effect => b"effect",
+            Self::Equals => b"equals",
+            Self::Eval => b"eval",
+            Self::GetBlob => b"get_blob",
+            Self::GetCc => b"get_cc",
+            Self::GetTree => b"get_tree",
+            Self::GetTreeElement => b"get_tree_element",
+            Self::GetTreeElements => b"get_tree_elements",
+            Self::IsPrivileged => b"is_privileged",
+            Self::IsTrustedTagger => b"is_trusted_tagger",
+            Self::Lift => b"lift",
+            Self::ReadBlob => b"read_blob",
+            Self::Return => b"return",
+            Self::ReturnCc => b"return_cc",
+            Self::Trap => b"trap",
+            Self::UnsoundHandleBytes => b"unsound_handle_bytes",
+        }
+    }
+}
+
+static mut OPERATIONS: [Option<Function<Runtime>>; Operation::COUNT] =
+    [const { None }; Operation::COUNT];
+
+/// Bounds the largest request: a capture lists at most one attachment per memory.
+const STEPS: usize = 512;
+const REFERENCES: usize = crate::rt::NUM_MEMORIES + 8;
+
+static mut STEP_BUFFER: [MaybeUninit<arca_build_step>; STEPS] =
+    [const { MaybeUninit::uninit() }; STEPS];
+static mut REFERENCE_BUFFER: [u64; REFERENCES] = [0; REFERENCES];
+static mut BUILDING: bool = false;
+
+fn step(op: u32, value: u64, size: u64) -> arca_build_step {
+    arca_build_step {
         op: op as u64,
         value,
         size,
     }
 }
 
-pub enum Argument {
-    Word(u64),
-    Blob(alloc::vec::Vec<u8>),
-    Value(Value<Runtime>),
-    Tuple(alloc::vec::Vec<Argument>),
-}
-
-impl Argument {
-    fn steps(&self) -> usize {
-        match self {
-            Self::Tuple(fields) => 1 + fields.iter().map(Self::steps).sum::<usize>(),
-            _ => 1,
-        }
-    }
-
-    fn materialize(self) -> Value<Runtime> {
-        if self.steps() > 4096 {
-            let Self::Tuple(fields) = self else {
-                unreachable!()
-            };
-            let mut tuple = Tuple::<Runtime>::new(fields.len());
-            for (index, field) in fields.into_iter().enumerate() {
-                tuple.set(index, field.materialize());
-            }
-            return tuple.into();
-        }
-        let mut request = Request {
-            steps: alloc::vec::Vec::new(),
-            owned: alloc::vec::Vec::new(),
-            blobs: alloc::vec::Vec::new(),
-            bytes: core::marker::PhantomData,
-        };
-        request.push(self);
-        for value in request.owned.drain(..) {
-            value.into_raw();
-        }
-        user::build(&request.steps).unwrap()
-    }
-}
-
+/// A request being built in the shell's step buffer. Only one request exists at a time.
 pub struct Request<'a> {
-    steps: alloc::vec::Vec<arcane::arca_build_step>,
-    owned: alloc::vec::Vec<user::Ref>,
-    blobs: alloc::vec::Vec<alloc::vec::Vec<u8>>,
+    steps: usize,
+    references: usize,
     bytes: core::marker::PhantomData<&'a [u8]>,
 }
 
-pub fn operation<'a>(name: &'static str) -> Request<'a> {
+/// The fields of a tuple argument being added to a request.
+pub struct Fields<'r, 'a> {
+    request: &'r mut Request<'a>,
+    count: u64,
+}
+
+pub fn operation<'a>(operation: Operation) -> Request<'a> {
     let base = unsafe {
-        (&mut *(&raw mut OPERATIONS))
-            .entry(name)
-            .or_insert_with(|| {
+        (*(&raw mut OPERATIONS))[operation as usize]
+            .get_or_insert_with(|| {
+                let name = operation.name();
                 let steps = [
                     step(arcane::ARCA_BUILD_BLOB, b"Symbolic".as_ptr() as u64, 8),
                     step(
@@ -82,103 +116,129 @@ pub fn operation<'a>(name: &'static str) -> Request<'a> {
             .inner()
             .as_raw()
     };
-    Request {
-        steps: alloc::vec![step(arcane::ARCA_BUILD_CLONE, base as u64, 0)],
-        owned: alloc::vec::Vec::new(),
-        blobs: alloc::vec::Vec::new(),
-        bytes: core::marker::PhantomData,
+    unsafe {
+        assert!(!BUILDING, "nested shell request");
+        BUILDING = true;
     }
+    let mut request = Request {
+        steps: 0,
+        references: 0,
+        bytes: core::marker::PhantomData,
+    };
+    request.push(step(arcane::ARCA_BUILD_CLONE, base as u64, 0));
+    request
 }
 
 impl<'a> Request<'a> {
-    fn push(&mut self, argument: Argument) {
-        match argument {
-            Argument::Word(value) => self.steps.push(step(arcane::ARCA_BUILD_WORD, value, 0)),
-            Argument::Blob(bytes) => {
-                self.steps.push(step(
-                    arcane::ARCA_BUILD_BLOB,
-                    bytes.as_ptr() as u64,
-                    bytes.len() as u64,
-                ));
-                self.blobs.push(bytes);
-            }
-            Argument::Value(value) => {
-                use arca::RawValue;
-                let value = match value.into_inner() {
-                    RawValue::Null(x)
-                    | RawValue::Word(x)
-                    | RawValue::Blob(x)
-                    | RawValue::Tuple(x)
-                    | RawValue::Page(x)
-                    | RawValue::Table(x)
-                    | RawValue::Function(x) => x,
-                };
-                self.steps
-                    .push(step(arcane::ARCA_BUILD_TAKE, value.as_raw() as u64, 0));
-                self.owned.push(value);
-            }
-            Argument::Tuple(fields) => {
-                let count = fields.len();
-                for field in fields {
-                    self.push(field);
-                }
-                self.steps
-                    .push(step(arcane::ARCA_BUILD_TUPLE, 0, count as u64));
-            }
-        }
+    fn push(&mut self, step: arca_build_step) {
+        assert!(self.steps < STEPS, "shell request too large");
+        unsafe { (*(&raw mut STEP_BUFFER))[self.steps].write(step) };
+        self.steps += 1;
     }
 
-    fn reserve(&mut self, count: usize) {
-        if self.steps.len() + count + 1 <= 4096 {
-            return;
-        }
-        for value in self.owned.drain(..) {
-            value.into_raw();
-        }
-        let value = user::build(&self.steps).unwrap();
-        self.steps.clear();
-        self.blobs.clear();
-        self.push(Argument::Value(value));
+    fn push_reference(&mut self, value: Reference) {
+        assert!(
+            self.references < REFERENCES,
+            "too many references in a shell request"
+        );
+        let slot = unsafe { &raw mut REFERENCE_BUFFER[self.references] };
+        unsafe { slot.write(handles::address(value) as u64) };
+        self.references += 1;
+        self.push(step(arcane::ARCA_BUILD_BLOB, slot as u64, 8));
     }
 
-    pub fn argument(mut self, argument: Argument) -> Self {
-        let argument = if argument.steps() + 3 > 4096 {
-            Argument::Value(argument.materialize())
-        } else {
-            argument
+    fn push_value(&mut self, value: Value<Runtime>) {
+        use arca::RawValue;
+        let value = match value.into_inner() {
+            RawValue::Null(x)
+            | RawValue::Word(x)
+            | RawValue::Blob(x)
+            | RawValue::Tuple(x)
+            | RawValue::Page(x)
+            | RawValue::Table(x)
+            | RawValue::Function(x) => x,
         };
-        self.reserve(argument.steps() + 1);
-        self.push(argument);
-        self.steps.push(step(arcane::ARCA_BUILD_APPLY, 0, 0));
+        self.push(step(arcane::ARCA_BUILD_TAKE, value.into_raw() as u64, 0));
+    }
+
+    fn apply_last(mut self) -> Self {
+        self.push(step(arcane::ARCA_BUILD_APPLY, 0, 0));
         self
     }
 
     pub fn word(mut self, value: u64) -> Self {
-        self.reserve(2);
-        self.steps.push(step(arcane::ARCA_BUILD_WORD, value, 0));
-        self.steps.push(step(arcane::ARCA_BUILD_APPLY, 0, 0));
-        self
+        self.push(step(arcane::ARCA_BUILD_WORD, value, 0));
+        self.apply_last()
     }
-    pub fn blob(mut self, bytes: &'a [u8]) -> Self {
-        self.reserve(2);
-        self.steps.push(step(
-            arcane::ARCA_BUILD_BLOB,
-            bytes.as_ptr() as u64,
-            bytes.len() as u64,
-        ));
-        self.steps.push(step(arcane::ARCA_BUILD_APPLY, 0, 0));
-        self
+
+    pub fn blob(self, bytes: &'a [u8]) -> Self {
+        self.blob_at(bytes.as_ptr() as usize, bytes.len())
     }
-    pub fn apply(self, value: impl Into<Value<Runtime>>) -> Self {
-        self.argument(Argument::Value(value.into()))
+
+    /// Applies a Blob copied from `length` bytes at `address`, which may be guest memory.
+    pub fn blob_at(mut self, address: usize, length: usize) -> Self {
+        self.push(step(arcane::ARCA_BUILD_BLOB, address as u64, length as u64));
+        self.apply_last()
     }
+
+    /// Applies a Blob holding the address of a handle cell.
+    pub fn reference(mut self, value: Reference) -> Self {
+        self.push_reference(value);
+        self.apply_last()
+    }
+
+    pub fn apply(mut self, value: impl Into<Value<Runtime>>) -> Self {
+        self.push_value(value.into());
+        self.apply_last()
+    }
+
+    pub fn tuple(mut self, fields: impl FnOnce(&mut Fields<'_, 'a>)) -> Self {
+        let mut tuple = Fields {
+            request: &mut self,
+            count: 0,
+        };
+        fields(&mut tuple);
+        let count = tuple.count;
+        self.push(step(arcane::ARCA_BUILD_TUPLE, 0, count));
+        self.apply_last()
+    }
+
     pub fn call_with_current_continuation(mut self) -> Value<Runtime> {
-        self.steps.push(step(arcane::ARCA_BUILD_CALL, 0, 0));
-        for value in self.owned.drain(..) {
-            value.into_raw();
+        self.push(step(arcane::ARCA_BUILD_CALL, 0, 0));
+        unsafe {
+            BUILDING = false;
+            let steps = (&raw const STEP_BUFFER).cast::<arca_build_step>();
+            assert!(arcane::arca_build(steps, self.steps) >= 0);
         }
-        assert!(unsafe { arcane::arca_build(self.steps.as_ptr(), self.steps.len()) } >= 0);
         user::os::argument()
+    }
+}
+
+impl<'a> Fields<'_, 'a> {
+    pub fn word(&mut self, value: u64) {
+        self.request.push(step(arcane::ARCA_BUILD_WORD, value, 0));
+        self.count += 1;
+    }
+
+    pub fn reference(&mut self, value: Reference) {
+        self.request.push_reference(value);
+        self.count += 1;
+    }
+
+    pub fn value(&mut self, value: Value<Runtime>) {
+        self.request.push_value(value);
+        self.count += 1;
+    }
+
+    pub fn tuple(&mut self, fields: impl FnOnce(&mut Fields<'_, 'a>)) {
+        let mut tuple = Fields {
+            request: &mut *self.request,
+            count: 0,
+        };
+        fields(&mut tuple);
+        let count = tuple.count;
+        self.request.push(step(arcane::ARCA_BUILD_TUPLE, 0, count));
+        self.count += 1;
     }
 }
 
@@ -198,22 +258,33 @@ pub fn read_reply(reply: Value<Runtime>) -> Reference {
     u64::from_le_bytes(bytes) as usize as Reference
 }
 
-pub fn transfer(destination: Reference, name: &'static str, value: Reference) {
+pub fn transfer(destination: Reference, name: Operation, value: Reference) {
     let _working = crate::memory::Working::new(fixhandle::accounting::WORKING);
     crate::locals::lift(&[value]);
-    let bytes = handles::bytes(value);
     let result = operation(name)
-        .blob(&bytes)
+        .reference(value)
         .word(handles::address(destination) as u64)
         .call_with_current_continuation();
+    capture(result);
+}
+
+pub fn get(destination: Reference) {
+    let _working = crate::memory::Working::new(fixhandle::accounting::WORKING);
+    let result = operation(Operation::GetCc)
+        .word(handles::address(destination) as u64)
+        .call_with_current_continuation();
+    capture(result);
+}
+
+fn capture(result: Value<Runtime>) {
     let result = if matches!(result, Value::Null(_)) {
         crate::locals::lift_all();
         crate::shell::clear_privilege_cache();
         let arena_bytes = crate::descriptors::prepare_capture();
-        operation("capture")
+        operation(Operation::Capture)
             .word(crate::memory::snapshot() as u64)
             .word(arena_bytes as u64)
-            .argument(attachments())
+            .tuple(attachments)
             .call_with_current_continuation()
     } else {
         result
@@ -221,39 +292,25 @@ pub fn transfer(destination: Reference, name: &'static str, value: Reference) {
     drop(result);
 }
 
-pub fn advise(value: Reference, key: &[u8], payload: &[u8]) {
+/// `key` and `payload` are address and length pairs.
+pub fn advise(value: Reference, key: (usize, usize), payload: (usize, usize)) {
     crate::locals::lift(&[value]);
-    operation("advise")
-        .blob(&handles::bytes(value))
-        .blob(key)
-        .blob(payload)
+    operation(Operation::Advise)
+        .reference(value)
+        .blob_at(key.0, key.1)
+        .blob_at(payload.0, payload.1)
         .call_with_current_continuation();
 }
 
-pub fn coordinate(destination: Reference, name: &[u8], arguments: Reference) -> u64 {
+/// `name` and `arguments` are address and length pairs. `arguments` holds
+/// little-endian descriptor indices.
+pub fn coordinate(destination: Reference, name: (usize, usize), arguments: (usize, usize)) -> u64 {
     crate::locals::lift_all();
     let changes = crate::descriptors::take_changes();
-    let reply = operation("coordinate")
-        .blob(&changes)
-        .blob(name)
-        .blob(&handles::bytes(arguments))
-        .word(handles::address(destination) as u64)
-        .call_with_current_continuation();
-    let reply: Word<Runtime> = reply.try_into().expect("coordination returned no status");
-    reply.read()
-}
-
-pub fn coordinate_handles(destination: Reference, name: &[u8], arguments: &[Reference]) -> u64 {
-    crate::locals::lift_all();
-    let changes = crate::descriptors::take_changes();
-    let bytes = arguments
-        .iter()
-        .flat_map(|arg| handles::bytes(*arg))
-        .collect::<alloc::vec::Vec<_>>();
-    let reply = operation("coordinate_handles")
-        .blob(&changes)
-        .blob(name)
-        .blob(&bytes)
+    let reply = operation(Operation::Coordinate)
+        .blob(changes)
+        .blob_at(name.0, name.1)
+        .blob_at(arguments.0, arguments.1)
         .word(handles::address(destination) as u64)
         .call_with_current_continuation();
     let reply: Word<Runtime> = reply.try_into().expect("coordination returned no status");
@@ -261,7 +318,7 @@ pub fn coordinate_handles(destination: Reference, name: &[u8], arguments: &[Refe
 }
 
 pub fn trap(code: u32) -> ! {
-    operation("trap")
+    operation(Operation::Trap)
         .word(u64::from(code))
         .call_with_current_continuation();
     panic!("resumed a trapped invocation")
@@ -269,32 +326,26 @@ pub fn trap(code: u32) -> ! {
 
 pub fn finish(value: Reference) -> ! {
     crate::locals::lift(&[value]);
-    operation("return")
-        .blob(&handles::bytes(value))
+    operation(Operation::Return)
+        .reference(value)
         .call_with_current_continuation();
     panic!("resumed a completed invocation")
 }
 
-fn attachments() -> Argument {
-    use Argument::{Blob, Tuple, Value, Word};
-    let mut entries = alloc::vec::Vec::new();
+fn attachments(entries: &mut Fields<'_, '_>) {
     unsafe {
         for index in 0..crate::rt::MEMORY_IDX {
             if crate::rt::MEMORY_ATTACHED[index] {
-                entries.push(Tuple(alloc::vec![
-                    Word((index * SLOT_SIZE) as u64),
-                    Blob(
-                        handles::bytes(crate::descriptors::address(
-                            crate::rt::MEMORY_HANDLES[index].unwrap()
-                        ))
-                        .to_vec()
-                    ),
-                    Word((*crate::rt::MEMORIES[index]).size),
-                    Word(0),
-                    Word(0),
-                ]));
+                let handle = crate::descriptors::address(crate::rt::MEMORY_HANDLES[index].unwrap());
+                let size = (*crate::rt::MEMORIES[index]).size;
+                entries.tuple(|entry| {
+                    entry.word((index * SLOT_SIZE) as u64);
+                    entry.reference(handle);
+                    entry.word(size);
+                    entry.word(0);
+                    entry.word(0);
+                });
             }
         }
     }
-    Tuple(entries)
 }

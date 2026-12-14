@@ -34,6 +34,7 @@ pub enum StorageError {
     InvalidValueBit,
     InvalidSelection,
     OpaqueContinuation,
+    Recomputable,
 }
 
 #[derive(Debug)]
@@ -822,6 +823,44 @@ impl Repository {
         Ok(bytes.into_boxed_slice())
     }
 
+    /// Publish backing in the supplied order, with children before their parents.
+    pub fn publish_batch(&self, objects: &[(Object, Box<[u8]>)]) -> Result<(), RepositoryError> {
+        #[cfg(not(target_os = "linux"))]
+        if !objects.is_empty()
+            && objects.iter().all(|(object, _)| {
+                let handle = object.as_handle();
+                handle.as_bytes()[31] & 0x40 == 0
+                    && !handle.is_empty()
+                    && !matches!(handle.name(), Name::Literal(_))
+            })
+        {
+            use common::protocol::control::FileWithLink;
+
+            let files = objects
+                .iter()
+                .map(|(object, bytes)| {
+                    let object = object.as_handle();
+                    let key = Self::data_key(object.as_bytes());
+                    let (target, link) = self.object_link(object, &key);
+                    FileWithLink {
+                        destination: format!("{}/data/{key}", self.path),
+                        bytes: bytes.as_ref(),
+                        link,
+                        target,
+                    }
+                })
+                .collect();
+            if let Some(result) = fs::install_files_with_links(format!("{}/data", self.path), files)
+            {
+                return result.map_err(Into::into);
+            }
+        }
+        for (object, bytes) in objects {
+            self.publish((*object).into(), bytes)?;
+        }
+        Ok(())
+    }
+
     pub fn publish(&self, object: Handle, bytes: &[u8]) -> Result<(), RepositoryError> {
         self.publish_certified(object, bytes, None)?;
         if let Ok(tree) = Tree::try_from(object)
@@ -1085,10 +1124,16 @@ impl Repository {
             .collect()
     }
 
+    fn object_link(&self, object: &Handle, key: &str) -> (String, String) {
+        (
+            format!("../data/{key}"),
+            format!("{}/objects/{object}", self.path),
+        )
+    }
+
     fn publish_link(&self, object: Handle) -> Result<(), RepositoryError> {
         let key = Self::data_key(object.as_bytes());
-        let target = format!("../data/{key}");
-        let record = format!("{}/objects/{object}", self.path);
+        let (target, record) = self.object_link(&object, &key);
         match fs::symlink(&target, &record) {
             Ok(()) => (),
             Err(ErrorKind::AlreadyExists) if fs::read_link(&record)? == target => (),

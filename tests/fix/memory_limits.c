@@ -60,9 +60,9 @@ ENTRY {
     fix_detach_blob(1, 0);
     uint8_t bytes[64] = {0};
     for (uint32_t i = 0; i < count; ++i)
-      fix_close(fix_create_blob_from_range(bytes, sizeof(bytes)));
+      fix_close(fix_create_blob_from_range(0, bytes, sizeof(bytes)));
     if (count) {
-      fix_handle small = fix_create_blob_from_range(bytes, sizeof(bytes));
+      fix_handle small = fix_create_blob_from_range(0, bytes, sizeof(bytes));
       fix_handle parent = tree(&small, 1);
       check(fix_equals(small, small));
       fix_handle child = field(parent, 0);
@@ -102,8 +102,8 @@ ENTRY {
     return fix_create_blob_i64(value);
   }
   if (mode == 16) {
-    check(wasm_memory_grow_1(128) != -1);
     for (uint32_t i = 0; i < count; ++i) {
+      check(wasm_memory_grow_1(128) != -1);
       uint8_t value = i;
       wasm_memory_copy_0_to_1((void *)0, &value, 1);
       fix_handle output = fix_create_blob(1, 128 * 65536);
@@ -144,8 +144,8 @@ ENTRY {
     return fix_create_blob_i64(42);
   }
   if (mode >= 9 && mode <= 13) {
-    check(wasm_memory_grow_1(count) != -1);
     for (uint32_t i = 0; i < 8; ++i) {
+      check(wasm_memory_grow_1(count) != -1);
       uint8_t value = (uint8_t)i;
       for (uint32_t offset = 0; offset < count * 65536; offset += 4096)
         wasm_memory_copy_0_to_1((void *)(uintptr_t)offset, &value, 1);
@@ -157,7 +157,6 @@ ENTRY {
         wasm_memory_copy_1_to_0(&observed, 0, 1);
         check(observed == value);
         fix_detach_blob(1, 0);
-        check(wasm_memory_grow_1(count) != -1);
         continue;
       }
       fix_handle alias = mode == 9 ? fix_clone(object) : tree(&object, 1);
@@ -183,8 +182,8 @@ ENTRY {
     if (mode == 5)
       fix_close(fix_return_cc(fix_create_blob_i64(42)));
   } else if (mode == 1) {
-    check(wasm_memory_grow_1(16) != -1);
     for (uint32_t i = 0; i < count; i++) {
+      check(wasm_memory_grow_1(16) != -1);
       fix_handle object = fix_create_blob(1, 1 << 20);
       check(fix_len(object) == 1 << 20);
     }

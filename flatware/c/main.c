@@ -94,12 +94,7 @@ static uint64_t integer_field(fix_handle parent, uint32_t index,
   return result;
 }
 static fix_handle make_blob(const void *bytes, uint32_t length) {
-  uint32_t pages = (length >> 16) + ((length & 65535) != 0),
-           size = wasm_memory_size_1();
-  if (pages > size)
-    require(wasm_memory_grow_1(pages - size) >= 0);
-  wasm_memory_copy_0_to_1(0, bytes, length);
-  return fix_create_blob(1, length);
+  return fix_create_blob_from_range(0, bytes, length);
 }
 static fix_handle make_tree(fix_handle *values, uint32_t length) {
   fix_handle result = fix_create_tree(values, length);
@@ -244,7 +239,7 @@ static fix_handle write_node(fix_handle input, size_t index) {
   if (!node->changed)
     return original(input, &state.fs, index);
   fix_handle descriptor = node->input_index == NONE
-                              ? fix_create_blob(0, 0)
+                              ? fix_create_blob_from_range(0, NULL, 0)
                               : original(input, &state.fs, index);
   fix_handle name = node->changed & NODE_NAME
                         ? make_blob(node->name.data, node->name.len)

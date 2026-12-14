@@ -12,7 +12,7 @@ use core::{
     pin::Pin,
     task::{Context, Poll, Waker},
 };
-use fixscheduler::collector;
+use fixscheduler::collector::{self, Coupon};
 use fixscheduler::executor::Graph;
 use fixscheduler::{
     executor::{
@@ -31,8 +31,12 @@ pub(crate) trait CouponPolicy {
         Ok(())
     }
 
-    fn retain(&self, coupon: &Value) -> Result<(), Error> {
-        storage::cache(coupon).map(drop)
+    /// Decide whether to save the coupon an operation produced. Saving requires forcing it.
+    fn retain(&self, operation: u64, input: &Value, coupon: &Coupon) -> Result<(), Error> {
+        if saved(operation, input)? {
+            storage::cache(&coupon.force()?)?;
+        }
+        Ok(())
     }
 
     fn linear_continuations(&self) -> bool {
@@ -61,6 +65,11 @@ impl Drop for DurableApply<'_> {
 
 impl CouponPolicy for () {}
 
+/// Whether an operation's coupon is saved by default: every Apply, and every Eval of an input that is not a value.
+pub(crate) fn saved(operation: u64, input: &Value) -> Result<bool, Error> {
+    Ok(operation == 2 || (operation == 1 && !input.is_value()?))
+}
+
 pub(crate) fn advice_subject(value: &Value) -> Result<Option<Value>, Error> {
     match value.value_type() {
         ValueType::Thunk | ValueType::Ref | ValueType::Encode => storage::identify(value),
@@ -83,61 +92,69 @@ impl Scheduler for OnePass<'_> {
     }
 
     /// Resolve eval using this scheduler's evaluation and placement choices.
-    async fn eval(&self, input: &Value) -> Result<Value, Error> {
+    async fn eval(&self, input: &Value) -> Result<Coupon, Error> {
         let node = Node::eval(input)?;
         if self.graph.current().is_none() {
             self.schedule(&node, || async {
-                Parallel::eval_using(self, input, &mut |coupon| self.retain(coupon)).await
+                let coupon = Parallel::eval_using(self, input, &mut |_| Ok(())).await?;
+                self.retain(1, input, &coupon)?;
+                Ok(coupon)
             })
             .await
         } else {
             self.get(&node, || async {
-                Parallel::eval_using(self, input, &mut |coupon| self.retain(coupon)).await
+                let coupon = Parallel::eval_using(self, input, &mut |_| Ok(())).await?;
+                self.retain(1, input, &coupon)?;
+                Ok(coupon)
             })
             .await
         }
     }
     /// Resolve think using this scheduler's evaluation and placement choices.
-    async fn think(&self, input: &Value) -> Result<Value, Error> {
+    async fn think(&self, input: &Value) -> Result<Coupon, Error> {
         let node = Node::think(input)?;
         if self.graph.current().is_none() {
             self.schedule(&node, || async {
-                collector::think(self, input, &mut |coupon| self.retain(coupon)).await
+                collector::think(self, input, &mut |_| Ok(())).await
             })
             .await
         } else {
             self.get(&node, || async {
-                collector::think(self, input, &mut |coupon| self.retain(coupon)).await
+                collector::think(self, input, &mut |_| Ok(())).await
             })
             .await
         }
     }
     /// Resolve force using this scheduler's evaluation and placement choices.
-    async fn force(&self, input: &Value) -> Result<Value, Error> {
+    async fn force(&self, input: &Value) -> Result<Coupon, Error> {
         let node = Node::force(input)?;
         if self.graph.current().is_none() {
             self.schedule(&node, || async {
-                collector::force(self, input, &mut |coupon| self.retain(coupon)).await
+                collector::force(self, input, &mut |_| Ok(())).await
             })
             .await
         } else {
             self.get(&node, || async {
-                collector::force(self, input, &mut |coupon| self.retain(coupon)).await
+                collector::force(self, input, &mut |_| Ok(())).await
             })
             .await
         }
     }
     /// Resolve apply using this scheduler's evaluation and placement choices.
-    async fn apply(&self, input: Value) -> Result<Value, Error> {
+    async fn apply(&self, input: Value) -> Result<Coupon, Error> {
         let node = Node::apply(&input)?;
         if self.graph.current().is_none() {
             self.schedule(&node, || async {
-                collector::apply(self, &input, &mut |coupon| self.retain(coupon)).await
+                let coupon = collector::apply(self, &input, &mut |_| Ok(())).await?;
+                self.retain(2, &input, &coupon)?;
+                Ok(coupon)
             })
             .await
         } else {
             self.get(&node, || async {
-                collector::apply(self, &input, &mut |coupon| self.retain(coupon)).await
+                let coupon = collector::apply(self, &input, &mut |_| Ok(())).await?;
+                self.retain(2, &input, &coupon)?;
+                Ok(coupon)
             })
             .await
         }
@@ -156,16 +173,16 @@ impl Scheduler for OnePass<'_> {
         self.drain_durable_applies().await
     }
     /// Resolve select using this scheduler's evaluation and placement choices.
-    async fn select(&self, input: &Value) -> Result<Value, Error> {
+    async fn select(&self, input: &Value) -> Result<Coupon, Error> {
         let node = Node::select(input)?;
         if self.graph.current().is_none() {
             self.schedule(&node, || async {
-                collector::select(self, input, &mut |coupon| self.retain(coupon)).await
+                collector::select(self, input, &mut |_| Ok(())).await
             })
             .await
         } else {
             self.get(&node, || async {
-                collector::select(self, input, &mut |coupon| self.retain(coupon)).await
+                collector::select(self, input, &mut |_| Ok(())).await
             })
             .await
         }
@@ -512,8 +529,13 @@ impl<'a> OnePass<'a> {
         })
     }
 
-    pub(crate) fn retain(&self, coupon: &Value) -> Result<(), Error> {
-        self.coupons.retain(coupon)
+    pub(crate) fn retain(
+        &self,
+        operation: u64,
+        input: &Value,
+        coupon: &Coupon,
+    ) -> Result<(), Error> {
+        self.coupons.retain(operation, input, coupon)
     }
 
     async fn cluster(&self) -> Result<alloc::rc::Rc<Cluster>, Error> {
@@ -645,7 +667,7 @@ impl<'a> OnePass<'a> {
                         };
                         if let Some(coupon) = coupon {
                             receive(&request, &coupon)?;
-                            self.graph.complete(&request, &coupon)?;
+                            self.graph.complete(&request, &coupon.into())?;
                         } else if reservation.is_some() {
                             self.placed_locally.borrow_mut().insert(request);
                         }
@@ -721,7 +743,7 @@ impl<'a> OnePass<'a> {
     }
 
     /// Ask the evaluator for available dependencies without fetching data or executing application leaves.
-    pub fn discover<F: Future<Output = Result<Value, Error>>>(
+    pub fn discover<F: Future<Output = Result<Coupon, Error>>>(
         &self,
         request: &Node,
         workers: &[Worker],
@@ -792,7 +814,8 @@ impl<'a> OnePass<'a> {
                 Some(coupon) => Some(coupon),
                 None => collector::claims(request.code(), request.input())?
                     .into_iter()
-                    .next(),
+                    .next()
+                    .map(Coupon::from),
             };
             let input = match storage::canonical_value(request.input()) {
                 Ok(portable) => portable.raw_handle_bytes()?,
@@ -813,7 +836,7 @@ impl<'a> OnePass<'a> {
             }
             if let Some(coupon) = coupon {
                 job.cached.insert(0);
-                job.output_bytes = storage::byte_size(&fixscheduler::collector::result(&coupon)?)?;
+                job.output_bytes = storage::byte_size(&coupon.result()?)?;
             } else {
                 let operand = if request.is_select() {
                     match storage::identify(request.input())? {
@@ -898,16 +921,18 @@ impl<'a> OnePass<'a> {
     }
 
     /// Assign the available dependency graph by locality, then delegate selected subgraphs.
-    pub async fn schedule<F: Future<Output = Result<Value, Error>>>(
+    pub async fn schedule<F: Future<Output = Result<Coupon, Error>>>(
         &self,
         request: &Node,
         evaluate: impl Fn() -> F,
-    ) -> Result<Value, Error> {
-        self.schedule_with(request, evaluate, assign, |_, coupon| self.retain(coupon))
-            .await
+    ) -> Result<Coupon, Error> {
+        self.schedule_with(request, evaluate, assign, |request, coupon| {
+            self.retain(request.code(), request.input(), &coupon.clone().into())
+        })
+        .await
     }
 
-    pub async fn schedule_with<F: Future<Output = Result<Value, Error>>>(
+    pub async fn schedule_with<F: Future<Output = Result<Coupon, Error>>>(
         &self,
         request: &Node,
         evaluate: impl Fn() -> F,
@@ -918,7 +943,7 @@ impl<'a> OnePass<'a> {
             &mut BTreeMap<Node, (usize, u64)>,
         ) -> Result<(), Node>,
         receive: impl Fn(&Node, &Value) -> Result<(), Error>,
-    ) -> Result<Value, Error> {
+    ) -> Result<Coupon, Error> {
         let placed = self.placed_locally.borrow_mut().remove(request);
         if let Some(coupon) = self.graph.completed(request)? {
             return Ok(coupon);
@@ -982,11 +1007,11 @@ impl<'a> OnePass<'a> {
         .await
     }
     /// Discover dependencies without fetching or running leaves; use Parallel when executing.
-    pub async fn get<F: Future<Output = Result<Value, Error>>>(
+    pub async fn get<F: Future<Output = Result<Coupon, Error>>>(
         &self,
         request: &Node,
         evaluate: impl Fn() -> F,
-    ) -> Result<Value, Error> {
+    ) -> Result<Coupon, Error> {
         if self.sketch.borrow().is_none() {
             if let Some(coupon) = self.graph.completed(request)? {
                 return Ok(coupon);
@@ -996,6 +1021,7 @@ impl<'a> OnePass<'a> {
                 .next()
             {
                 fixscheduler::kernel::cached(request.code(), request.input())?;
+                let coupon = Coupon::from(coupon);
                 self.graph.complete(request, &coupon)?;
                 return Ok(coupon);
             }
@@ -1040,7 +1066,8 @@ impl<'a> OnePass<'a> {
             Some(coupon) => Some(coupon),
             None => collector::claims(request.code(), request.input())?
                 .into_iter()
-                .next(),
+                .next()
+                .map(Coupon::from),
         };
         if result.is_none()
             && inserted

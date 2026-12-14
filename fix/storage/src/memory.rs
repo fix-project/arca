@@ -223,24 +223,35 @@ enum TreeBacking {
 }
 
 enum DeferredTree {
-    Pending(Option<TreeProducer>),
-    Opaque { _owner: Box<dyn Send> },
+    Pending {
+        producer: Option<TreeProducer>,
+        exposed: bool,
+    },
+    Opaque {
+        _owner: Box<dyn Send>,
+    },
     Ready(ImmutableBytes),
     Failed(StorageError),
+    Retired,
 }
 
 impl core::fmt::Debug for DeferredTree {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Pending(_) => f.write_str("Pending"),
+            Self::Pending { .. } => f.write_str("Pending"),
             Self::Opaque { .. } => f.write_str("Opaque"),
             Self::Ready(data) => f.debug_tuple("Ready").field(data).finish(),
             Self::Failed(error) => f.debug_tuple("Failed").field(error).finish(),
+            Self::Retired => f.write_str("Retired"),
         }
     }
 }
 
 impl TreeBacking {
+    fn is_retired(&self) -> bool {
+        matches!(self, Self::Deferred { state, .. } if matches!(*state.lock(), DeferredTree::Retired))
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Ready(bytes) => bytes.len(),
@@ -259,8 +270,8 @@ impl TreeBacking {
             Self::Deferred { len, state } => (*len, state),
         };
         let mut state = state.lock();
-        if let DeferredTree::Pending(produce) = &mut *state {
-            let bytes = produce.take().expect("recursive tree materialization")(storage);
+        if let DeferredTree::Pending { producer, .. } = &mut *state {
+            let bytes = producer.take().expect("recursive tree materialization")(storage);
             let result = if bytes.len() != len {
                 Err(StorageError::LengthMismatch)
             } else {
@@ -282,7 +293,8 @@ impl TreeBacking {
             DeferredTree::Ready(bytes) => Ok(bytes.clone()),
             DeferredTree::Failed(error) => Err(*error),
             DeferredTree::Opaque { .. } => Err(StorageError::OpaqueContinuation),
-            DeferredTree::Pending(_) => unreachable!(),
+            DeferredTree::Retired => Err(StorageError::Recomputable),
+            DeferredTree::Pending { .. } => unreachable!(),
         }
     }
 }
@@ -364,7 +376,9 @@ impl MemoryStorage {
                 }
                 let bytes = match entry.backing.get(self, entry.comparable, entry.value) {
                     Ok(bytes) => bytes,
-                    Err(StorageError::OpaqueContinuation) => return Ok(false),
+                    Err(StorageError::OpaqueContinuation | StorageError::Recomputable) => {
+                        return Ok(false);
+                    }
                     Err(error) => return Err(error),
                 };
                 pending.extend(bytes.read_handles()?.into_vec());
@@ -471,7 +485,7 @@ impl MemoryStorage {
         };
         if handle.is_tree_data() {
             self.tree_at(index)
-                .is_some_and(TreeEntry::definition_available)
+                .is_some_and(|entry| entry.definition_available() && !entry.backing.is_retired())
         } else {
             self.blob_present(index)
         }
@@ -758,7 +772,10 @@ impl MemoryStorage {
             len: elements
                 .checked_mul(HANDLE_SIZE)
                 .expect("tree length overflow"),
-            state: Arc::new(KMutex::new(DeferredTree::Pending(Some(Box::new(produce))))),
+            state: Arc::new(KMutex::new(DeferredTree::Pending {
+                producer: Some(Box::new(produce)),
+                exposed: false,
+            })),
         };
         Ok(self
             .tree(TreeEntry::new(backing, comparable, value))
@@ -783,6 +800,52 @@ impl MemoryStorage {
             value,
         ))
         .into_ref()
+    }
+
+    /// # Safety
+    /// The caller must hold a verified replay route for the state.
+    pub unsafe fn retire_deferred_tree(&self, state: TreeRef) -> bool {
+        let Ok(entry) = self.tree_entry(state.object_descriptor()) else {
+            return false;
+        };
+        let TreeBacking::Deferred { state, .. } = &entry.backing else {
+            return false;
+        };
+        let mut state = state.lock();
+        if !matches!(
+            *state,
+            DeferredTree::Pending {
+                producer: Some(_),
+                exposed: false
+            }
+        ) || entry.owner().is_some()
+        {
+            return false;
+        }
+        let pending = core::mem::replace(&mut *state, DeferredTree::Retired);
+        drop(state);
+        drop(pending);
+        true
+    }
+
+    /// # Safety
+    /// The caller must verify equivalence between the retired Ref and the backing.
+    pub unsafe fn restore_deferred_tree(&self, target: TreeRef, backing: ImmutableBytes) -> bool {
+        let Ok(entry) = self.tree_entry(target.object_descriptor()) else {
+            return false;
+        };
+        let TreeBacking::Deferred { state, len } = &entry.backing else {
+            return false;
+        };
+        if backing.len() != *len || tree_properties(&backing) != (entry.comparable, entry.value) {
+            return false;
+        }
+        let mut state = state.lock();
+        if !matches!(*state, DeferredTree::Retired) {
+            return false;
+        }
+        *state = DeferredTree::Ready(backing);
+        true
     }
 
     fn tree(&self, entry: TreeEntry) -> Tree {
@@ -1088,7 +1151,10 @@ impl MemoryStorage {
         let mut state = state.lock();
         if !matches!(
             *state,
-            DeferredTree::Pending(Some(_)) | DeferredTree::Opaque { .. }
+            DeferredTree::Pending {
+                producer: Some(_),
+                exposed: false
+            } | DeferredTree::Opaque { .. }
         ) {
             return None;
         }
@@ -1421,8 +1487,16 @@ impl Storage for MemoryStorage {
                 self.pin_blob(blob)?;
                 return Ok(object);
             }
-            if self.contains(object) {
-                self.expose_definition(Object::try_from(object).unwrap())?;
+            if let Ok(tree) = Tree::try_from(object) {
+                let entry = self.tree_entry(tree)?;
+                entry.expose_definition()?;
+                if let TreeBacking::Deferred { state, .. } = &entry.backing {
+                    match &mut *state.lock() {
+                        DeferredTree::Pending { exposed, .. } => *exposed = true,
+                        DeferredTree::Retired => return Err(StorageError::NotFound),
+                        _ => {}
+                    }
+                }
                 return Ok(object);
             }
             return Err(StorageError::NotFound);

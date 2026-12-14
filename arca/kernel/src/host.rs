@@ -662,6 +662,33 @@ pub mod fs {
         result
     }
 
+    pub fn install_files_with_links(
+        temporary_directory: String,
+        files: Vec<control::FileWithLink<&[u8]>>,
+    ) -> Option<Result<(), ErrorKind>> {
+        let files = files
+            .into_iter()
+            .map(|file| {
+                Some(control::FileWithLink {
+                    destination: file.destination,
+                    bytes: crate::allocator::borrow_buffer(file.bytes)?,
+                    link: file.link,
+                    target: file.target,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(
+            match request_serialized(&control::Request::InstallFilesWithLinks {
+                temporary_directory,
+                files,
+            }) {
+                Ok(control::Response::Ack) => Ok(()),
+                Ok(_) => Err(ErrorKind::Other),
+                Err(error) => Err(error),
+            },
+        )
+    }
+
     pub fn read_dir(path: &str) -> Result<Vec<String>, ErrorKind> {
         match request(control::Request::ReadDirectory(path.into()))? {
             control::Response::Names(names) => Ok(names),

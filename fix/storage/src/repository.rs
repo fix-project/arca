@@ -1,8 +1,45 @@
 use super::*;
 use crate::platform::Mutex;
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 use fixrepository::{Repository, RepositoryError};
 use memory::ShardedMap;
+
+#[derive(Default)]
+struct Publication {
+    objects: Vec<(Object, Box<[u8]>)>,
+    bytes: usize,
+}
+
+impl Publication {
+    fn flush(&mut self, repository: &Repository) -> Result<(), RepositoryError> {
+        let result = repository.publish_batch(&self.objects);
+        self.objects.clear();
+        self.bytes = 0;
+        result
+    }
+
+    fn push(
+        &mut self,
+        repository: &Repository,
+        object: Object,
+        bytes: Box<[u8]>,
+    ) -> Result<(), RepositoryError> {
+        const MAX_OBJECTS: usize = 32;
+        const MAX_BYTES: usize = 1 << 20;
+        if self.bytes.saturating_add(bytes.len()) > MAX_BYTES {
+            self.flush(repository)?;
+        }
+        if bytes.len() > MAX_BYTES {
+            return repository.publish_batch(&[(object, bytes)]);
+        }
+        self.bytes += bytes.len();
+        self.objects.push((object, bytes));
+        if self.objects.len() == MAX_OBJECTS {
+            self.flush(repository)?;
+        }
+        Ok(())
+    }
+}
 
 /// None reports the start of a read; Some reports whether the read succeeded.
 pub type LoadObserver = dyn Fn(Object, Option<bool>) + Send + Sync;
@@ -119,7 +156,10 @@ impl RepositoryStorage {
             .canonicalize(handle)
             .map_err(RepositoryError::Storage)?
             .into();
-        self.publish(handle)?;
+        let mut batch = Publication::default();
+        let result = self.publish(handle, &mut batch);
+        batch.flush(&self.repository)?;
+        result?;
         Ok(handle)
     }
 
@@ -139,20 +179,30 @@ impl RepositoryStorage {
         Ok(available)
     }
 
-    fn publish(&self, handle: Handle) -> Result<(), RepositoryError> {
+    fn publish(&self, handle: Handle, batch: &mut Publication) -> Result<(), RepositoryError> {
         self.memory.register_names([*handle.as_bytes()]);
         let object = match handle.view() {
             HandleView::Object(object) => *object,
             HandleView::Ref(reference) => reference.object_descriptor(),
-            HandleView::Thunk(thunk) => return self.publish_thunk(*thunk),
+            HandleView::Thunk(thunk) => return self.publish_thunk(*thunk, batch),
             HandleView::Encode(encode) => {
                 return match encode.view() {
                     EncodeView::Strict(thunk) | EncodeView::Shallow(thunk) => {
-                        self.publish_thunk(thunk)
+                        self.publish_thunk(thunk, batch)
                     }
                 };
             }
         };
+        let is_tag = matches!(object.view(), ObjectView::Tree(tree) if tree.is_tag());
+        if is_tag {
+            batch.flush(&self.repository)?;
+        } else if batch
+            .objects
+            .iter()
+            .any(|(pending, _)| pending.as_handle().same_encoding(object.as_handle()))
+        {
+            return Ok(());
+        }
         if self.repository.has_backing(object).unwrap_or(false) {
             if let Ok(tree) = Tree::try_from(handle)
                 && tree.is_tag()
@@ -175,7 +225,7 @@ impl RepositoryStorage {
             ObjectView::Tree(tree) => {
                 let children = self.get_tree(*tree).map_err(RepositoryError::Storage)?;
                 for child in &children {
-                    self.publish(*child)?;
+                    self.publish(*child, batch)?;
                 }
                 children
                     .iter()
@@ -184,7 +234,12 @@ impl RepositoryStorage {
                     .into_boxed_slice()
             }
         };
-        self.repository.publish(object.into(), &bytes)
+        if is_tag {
+            batch.flush(&self.repository)?;
+            self.repository.publish(object.into(), &bytes)
+        } else {
+            batch.push(&self.repository, object, bytes)
+        }
     }
 
     fn load_object(&self, object: Object) -> bool {
@@ -261,11 +316,12 @@ impl RepositoryStorage {
         value
     }
 
-    fn publish_thunk(&self, thunk: Thunk) -> Result<(), RepositoryError> {
-        self.publish(match thunk.view() {
+    fn publish_thunk(&self, thunk: Thunk, batch: &mut Publication) -> Result<(), RepositoryError> {
+        let backing = match thunk.view() {
             ThunkView::Identification(reference) => reference.into(),
             ThunkView::Application(reference) | ThunkView::Selection(reference) => reference.into(),
-        })
+        };
+        self.publish(backing, batch)
     }
 }
 

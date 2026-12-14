@@ -18,10 +18,11 @@ __attribute__((import_module("fix"), import_name("close"))) void
 fix_close(uint32_t arg0);
 __attribute__((import_module("fix"), import_name("create_blob"))) uint32_t
 fix_create_blob(uint32_t arg0, uint32_t arg1);
-/* Creates an immutable blob from a byte range in memory 0. */
+/* Creates an immutable blob from a byte range in a memory. */
 __attribute__((import_module("fix"),
                import_name("create_blob_from_range"))) fix_handle
-fix_create_blob_from_range(const void *source, uint32_t length);
+fix_create_blob_from_range(uint32_t memory, const void *source,
+                           uint32_t length);
 __attribute__((import_module("fix"), import_name("attach_blob"))) uint32_t
 fix_attach_blob(uint32_t arg0, uint32_t arg1);
 __attribute__((import_module("fix"), import_name("access_blob"))) uint32_t
@@ -65,6 +66,8 @@ __attribute__((import_module("fix"), import_name("get_encode_type"))) uint32_t
 fix_get_encode_type(uint32_t arg0);
 __attribute__((import_module("fix"), import_name("call_cc"))) uint32_t
 fix_call_cc(uint32_t arg0);
+__attribute__((import_module("fix"), import_name("get_cc"))) uint32_t
+fix_get_cc(void);
 __attribute__((import_module("fix"), import_name("return_cc"))) uint32_t
 fix_return_cc(uint32_t arg0);
 __attribute__((import_module("fix"), import_name("eval"))) uint32_t
@@ -75,8 +78,17 @@ __attribute__((import_module("fix"), import_name("is_value"))) uint32_t
 fix_is_value(uint32_t arg0);
 __attribute__((import_module("fix"), import_name("is_tag"))) uint32_t
 fix_is_tag(uint32_t arg0);
-__attribute__((import_module("fix"), import_name("get_thunk_type"))) uint32_t
-fix_get_thunk_type(uint32_t arg0);
+__attribute__((import_module("fix"), import_name("create_blob_i32"))) uint32_t
+fix_create_blob_i32(uint32_t arg0);
+__attribute__((import_module("fix"), import_name("create_blob_i64"))) uint32_t
+fix_create_blob_i64(uint64_t arg0);
+__attribute__((import_module("fix"), import_name("get_tree_element"))) uint32_t
+fix_get_tree_element(uint32_t arg0, uint32_t arg1);
+__attribute__((import_module("fix"), import_name("effect"))) uint32_t
+fix_effect(uint32_t arg0);
+#ifdef FIX_PRIVILEGED
+__attribute__((import_module("fix"), import_name("get_thunk_type")))
+uint32_t fix_get_thunk_type(uint32_t arg0);
 __attribute__((import_module("fix"),
                import_name("unsound_handle_bytes"))) uint32_t
 fix_unsound_handle_bytes(uint32_t arg0);
@@ -84,27 +96,17 @@ __attribute__((import_module("fix"), import_name("read_handle_bytes"))) void
 fix_read_handle_bytes(fix_handle value, void *destination);
 __attribute__((import_module("fix"), import_name("same_handle_bytes"))) uint32_t
 fix_same_handle_bytes(uint32_t arg0, uint32_t arg1);
+__attribute__((import_module("fix"), import_name("clock"))) uint64_t
+fix_clock(void);
 __attribute__((import_module("fix"),
                import_name("create_tag_unchecked"))) uint32_t
 fix_create_tag_unchecked(uint32_t arg0);
-__attribute__((import_module("fix"), import_name("create_blob_i32"))) uint32_t
-fix_create_blob_i32(uint32_t arg0);
-__attribute__((import_module("fix"), import_name("create_blob_i64"))) uint32_t
-fix_create_blob_i64(uint64_t arg0);
-__attribute__((import_module("fix"), import_name("get_tree_element"))) uint32_t
-fix_get_tree_element(uint32_t arg0, uint32_t arg1);
 __attribute__((import_module("fix"), import_name("attach_tree_bytes"))) void
 fix_attach_tree_bytes(uint32_t arg0, uint32_t arg1);
-__attribute__((import_module("fix"), import_name("effect"))) uint32_t
-fix_effect(uint32_t arg0);
-__attribute__((import_module("fix"),
-               import_name("coordinate_handles"))) fix_handle
-fix_coordinate_handles(const uint8_t *name, uint32_t name_length,
-                       const fix_handle *arguments, uint32_t count,
-                       uint64_t *status);
 __attribute__((import_module("fix"), import_name("coordinate"))) fix_handle
-fix_coordinate(const uint8_t *name, uint32_t name_length, fix_handle arguments,
-               uint64_t *status);
+fix_coordinate(const uint8_t *name, uint32_t name_length,
+               const fix_handle *arguments, uint32_t count, uint64_t *status);
+#endif
 __attribute__((import_module("fix"), import_name("advise"))) void
 fix_advise(fix_handle value, const char *key, uint32_t key_length,
            const void *payload, uint32_t payload_length);

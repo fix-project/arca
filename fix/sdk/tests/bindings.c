@@ -12,12 +12,12 @@ static void check_blob_range(void) {
     for (uint32_t i = 0; i < sizeof(source); i++)
         source[i] = (uint8_t)i;
 
-    fix_handle empty = fix_create_blob_from_range(source + 3, 0);
+    fix_handle empty = fix_create_blob_from_range(0, source + 3, 0);
     check(fix_len(empty) == 0);
     fix_close(empty);
 
-    fix_handle literal = fix_create_blob_from_range(source + 3, 30);
-    fix_handle blob = fix_create_blob_from_range(source + 3, sizeof(output));
+    fix_handle literal = fix_create_blob_from_range(0, source + 3, 30);
+    fix_handle blob = fix_create_blob_from_range(0, source + 3, sizeof(output));
     source[3] = source[4099] = source[65538] = 0;
     check(fix_len(literal) == 30);
     check(fix_access_blob(literal, 0, output, 30) == 30 && output[0] == 3);
@@ -77,12 +77,18 @@ __attribute__((export_name("_fix_apply"))) fix_handle apply(fix_handle input) {
     for (uint32_t i = 0; i < 64; i++)
         bytes[i] = i;
     wasm_memory_copy_0_to_1((void *)65520, bytes, 64);
+    fix_handle range = fix_create_blob_from_range(1, (void *)65520, 64);
+    uint8_t copy[64];
+    check(fix_access_blob(range, 0, copy, 64) == 64 && copy[63] == 63);
+    fix_close(range);
     fix_handle original = fix_create_blob(1, 65584);
+    check(wasm_memory_size_1() == 0);
     check(fix_attach_blob(1, original) == 65584);
     fix_detach_blob(1, 1);
     uint8_t changed = 99;
     wasm_memory_copy_0_to_1((void *)65520, &changed, 1);
     fix_handle modified = fix_create_blob(1, 65584);
+    check(wasm_memory_size_1() == 0);
     uint8_t actual;
     check(fix_access_blob(original, 65520, &actual, 1) == 1 && actual == 0);
     check(fix_access_blob(modified, 65520, &actual, 1) == 1 && actual == 99);

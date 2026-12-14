@@ -13,7 +13,7 @@ rust_shared_library(
     deps = [
         "//fix/api:api_alloc",
         "//fix/scheduler:sdk",
-        "//fix/sdk:sdk_import",
+        "//fix/sdk:sdk_import_privileged",
         "@python_crates//:rustpython-vm",
     ],
 )

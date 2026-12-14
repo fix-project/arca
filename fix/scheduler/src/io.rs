@@ -39,6 +39,7 @@ impl Notification {
             .iter()
             .any(|(active, task)| active.get() && task.is_ready());
         if !ready {
+            crate::progress::report_due();
             self.0.wait()?;
         }
         Ok(())
@@ -118,7 +119,6 @@ impl Io {
 
     /// Wake only the futures whose kernel effects have completed.
     pub fn wake_completed(&self) -> Result<(), Error> {
-        crate::storage::clear_identified();
         let (status, completed) = coordinate(b"effect_ready", &[])?;
         if status != 0 {
             return Err(Error::WrongType);
@@ -130,7 +130,6 @@ impl Io {
 
     /// Listen for new events and deliver completed effects before polling futures.
     pub fn listen(&self) -> Result<Notification, Error> {
-        crate::storage::clear_identified();
         let (status, events) = coordinate(b"worker_events", &[])?;
         if status != 0 {
             return Err(Error::WrongType);

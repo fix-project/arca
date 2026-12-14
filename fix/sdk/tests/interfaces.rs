@@ -43,7 +43,7 @@ fn apply(combination: &Tree) -> Result<Value, Error> {
     assert_eq!(u64::from_le_bytes(bytes), 42);
     let mut memory = memory.make_mut();
     memory.write(0, &43u64.to_le_bytes())?;
-    let snapshot = memory.create_blob(8)?;
+    let (snapshot, _) = memory.create_blob(8)?;
     snapshot.read_exact(0, &mut bytes)?;
     assert_eq!(u64::from_le_bytes(bytes), 43);
     child.read_exact(0, &mut bytes)?;

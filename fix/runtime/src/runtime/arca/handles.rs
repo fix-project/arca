@@ -15,6 +15,13 @@ pub(super) fn read_backing(backing: &ImmutableBytes, index: usize) -> Handle {
     unsafe { Handle::parse(bytes) }.expect("invalid stored handle")
 }
 
+/// Returns the address of the handle cell with a little-endian descriptor index.
+pub(super) fn descriptor(index: &[u8; 4]) -> usize {
+    let address = HANDLE_BASE + u32::from_le_bytes(*index) as usize * HANDLE_SIZE;
+    assert!(address < HANDLE_END);
+    address
+}
+
 pub(super) fn reference(bytes: &[u8; 8]) -> usize {
     let address = u64::from_le_bytes(*bytes) as usize;
     assert!((HANDLE_BASE..HANDLE_END).contains(&address));
@@ -38,7 +45,11 @@ pub(super) fn resolve(function: &mut Function, address: usize) -> Handle {
 pub(super) fn insert(function: &mut Function, address: usize, handle: Handle) -> usize {
     assert!((HANDLE_BASE..HANDLE_END).contains(&address));
     assert!(address.is_multiple_of(HANDLE_SIZE));
-    let mappings = function.inner_mut().arca_mut().unwrap().mappings_mut();
+    let arca = function.inner_mut().arca_mut().unwrap();
+    if arca.write_unique(address, handle.as_bytes()) == HANDLE_SIZE {
+        return address;
+    }
+    let mappings = arca.mappings_mut();
     let result = mappings.update(address & !4095, 4096, |entry| {
         let mut page = match entry {
             Entry::ROPage(page) | Entry::RWPage(page) => page,

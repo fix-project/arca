@@ -39,12 +39,28 @@ pub(super) struct Frame {
 struct CaptureEntry {
     state: Captured<Weak<[ObjectOwner]>>,
     issued_clone: bool,
+    producer: Option<Thunk>,
     trace_task: Option<[u8; 32]>,
 }
 
 enum AttachmentBacking {
     Stored(Handle),
     Captured(ImmutableBytes),
+}
+
+struct Recovery {
+    input: Tree,
+    witness: Tree,
+    _owners: [Option<ObjectOwner>; 2],
+}
+
+impl core::fmt::Debug for Recovery {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Recovery")
+            .field("input", &self.input)
+            .field("witness", &self.witness)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -56,6 +72,7 @@ pub(super) struct Store<S> {
     pub(super) images: KMutex<hashbrown::HashMap<[u8; 32], Resident>>,
     pub(super) applications: KMutex<hashbrown::HashMap<ProfileKey, ProfileTiming>>,
     continuations: KMutex<hashbrown::HashMap<[u8; 32], CaptureEntry>>,
+    recoveries: KMutex<hashbrown::HashMap<[u8; 32], Recovery>>,
     captures: AtomicUsize,
     capture_backing: AtomicUsize,
     reclaimed_captures: AtomicUsize,
@@ -96,6 +113,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     .expect("runtime identity exhausted")
             },
             continuations: KMutex::new(hashbrown::HashMap::new()),
+            recoveries: KMutex::new(hashbrown::HashMap::new()),
             captures: AtomicUsize::new(0),
             capture_backing: AtomicUsize::new(0),
             reclaimed_captures: AtomicUsize::new(0),
@@ -231,6 +249,8 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         frame: Frame,
         memory: &mut kernel::memory::Budget,
         private: bool,
+        continuing: bool,
+        producer: Option<Thunk>,
         trace_task: Option<[u8; 32]>,
     ) -> Result<Option<Tree>, StorageError> {
         let Frame {
@@ -303,9 +323,17 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
             records.push((address, backing, length.read(), writable.read()));
         }
         let arena = handles::backing(&mut function, handles::HANDLE_BASE, used);
-        let mut credit = memory
-            .retain(captured_budget.used())
-            .expect("capture has an admission");
+        // A continuing frame keeps its own charge, so its checkpoint needs separate credit.
+        let mut credit = if continuing {
+            match kernel::memory::FreeMemory::new(captured_budget.used()) {
+                Ok(credit) => credit,
+                Err(_) => return Ok(None),
+            }
+        } else {
+            memory
+                .retain(captured_budget.used())
+                .expect("capture has an admission")
+        };
         self.captures.fetch_add(1, Ordering::Relaxed);
         if kernel::memory::ACCOUNTING_ENABLED {
             self.capture_backing.fetch_add(
@@ -470,10 +498,80 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     captured_budget,
                 ),
                 issued_clone: false,
+                producer,
                 trace_task,
             },
         );
         Ok(Some(tree))
+    }
+
+    pub(super) fn checkpoint_producer(&self, continuation: Tree) -> Option<Thunk> {
+        self.continuations
+            .lock()
+            .get(continuation.as_handle().as_bytes())?
+            .producer
+    }
+
+    pub(super) fn retire_checkpoint(
+        &self,
+        continuation: Tree,
+        state: TreeRef,
+        input: Tree,
+        witness: Tree,
+    ) -> Result<bool, StorageError> {
+        let owners = [
+            self.own(input.into())?.owner,
+            self.own(witness.into())?.owner,
+        ];
+        let mut recoveries = self.recoveries.lock();
+        let key = *state.as_handle().as_bytes();
+        if recoveries.contains_key(&key) {
+            return Ok(false);
+        }
+        recoveries.insert(
+            key,
+            Recovery {
+                input,
+                witness,
+                _owners: owners,
+            },
+        );
+        if !unsafe { self.memory().retire_deferred_tree(state) } {
+            recoveries.remove(&key);
+            return Ok(false);
+        }
+        drop(recoveries);
+        let captured = self
+            .continuations
+            .lock()
+            .remove(continuation.as_handle().as_bytes());
+        if captured.is_some() {
+            self.reclaimed_captures.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(captured);
+        Ok(true)
+    }
+
+    pub(super) fn checkpoint_replay(&self, state: TreeRef) -> Option<(Tree, Tree)> {
+        let recoveries = self.recoveries.lock();
+        let recovery = recoveries.get(state.as_handle().as_bytes())?;
+        Some((recovery.input, recovery.witness))
+    }
+
+    pub(super) fn restore_checkpoint(
+        &self,
+        state: TreeRef,
+        replacement: TreeRef,
+    ) -> Result<bool, StorageError> {
+        let Some((_, _)) = self.checkpoint_replay(state) else {
+            return Ok(false);
+        };
+        let backing = self.get_tree_backing(replacement.object_descriptor())?;
+        let restored = unsafe { self.memory().restore_deferred_tree(state, backing) };
+        if restored {
+            self.recoveries.lock().remove(state.as_handle().as_bytes());
+        }
+        Ok(restored)
     }
 
     pub(super) fn continuation(
@@ -521,8 +619,11 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         {
             let payload = payload.object_descriptor();
             owners.extend(self.memory().own(self, payload.into())?);
-            let payload = self.get_tree(payload).map_err(|_| {
-                ExecutionError::InvalidExecution("continuation payload backing is unavailable")
+            let payload = self.get_tree(payload).map_err(|error| match error {
+                StorageError::Recomputable => ExecutionError::CheckpointRetired,
+                _ => {
+                    ExecutionError::InvalidExecution("continuation payload backing is unavailable")
+                }
             })?;
             assert_eq!(payload.len(), 6);
             let memory = if let Some(memory) = memory {

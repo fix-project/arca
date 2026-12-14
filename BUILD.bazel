@@ -61,6 +61,7 @@ test_suite(
         "//fix/runtime:tests",
         "//fix/runtime:descriptor_tests",
         "//fix/scheduler:distributed_test",
+        "//fix/scheduler:recovery_test",
         "//fix/cli:client_tests",
         "//programs/kernel:hello_test",
         "//programs/fix:tests",

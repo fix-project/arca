@@ -319,6 +319,14 @@ pub struct Tagged<T> {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct FileWithLink<B> {
+    pub destination: String,
+    pub bytes: B,
+    pub link: String,
+    pub target: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub enum Request<B = Region> {
     NodeIdentity,
     SessionNext,
@@ -389,6 +397,11 @@ pub enum Request<B = Region> {
     PeerHostname {
         node: [u8; 16],
         hostname: String,
+    },
+    /// Installs each missing file atomically, then creates its link. Stops at the first error.
+    InstallFilesWithLinks {
+        temporary_directory: String,
+        files: Vec<FileWithLink<B>>,
     },
 }
 

@@ -545,19 +545,21 @@ pub fn sys_mprotect(args: [u64; 6], arca: &mut LoadedArca) -> Result<usize> {
 pub fn sys_compat_mmap(args: [u64; 6], arca: &mut LoadedArca) -> Result<usize> {
     let addr = args[0] as usize;
     let len = args[1] as usize;
-    let mode = args[2] as u32;
+    let eager = args[2] as u32 & arcane::__MODE_eager != 0;
+    let mode = args[2] as u32 & !arcane::__MODE_eager;
 
     if !matches!(
         mode,
         arcane::__MODE_none | arcane::__MODE_read_only | arcane::__MODE_read_write
-    ) {
+    ) || (eager && mode != arcane::__MODE_read_write)
+    {
         return Err(SyscallError::BadArgument);
     }
 
     if mode != arcane::__MODE_none {
         return arca
             .cpu_mut()
-            .replace_zero_range(addr, len, mode == arcane::__MODE_read_write)
+            .replace_zero_range(addr, len, mode == arcane::__MODE_read_write, eager)
             .map_err(|_| SyscallError::BadArgument);
     }
 

@@ -26,6 +26,7 @@ pub static CPU: LazyLock<RefCell<Cpu>> = LazyLock::new(|| {
         pml4,
         pdpt: None,
         pd: None,
+        frame_epoch: 0,
     })
 });
 
@@ -34,6 +35,7 @@ pub struct Cpu {
     pml4: UniquePage<AugmentedPageTable<PageTable256TB>>,
     pdpt: Option<UniquePage<AugmentedPageTable<PageTable512GB>>>,
     pd: Option<UniquePage<AugmentedPageTable<PageTable1GB>>>,
+    frame_epoch: u64,
 }
 
 impl !Sync for Cpu {}
@@ -93,8 +95,11 @@ impl CompleteRegisterFile {
         }
     }
 
-    pub(crate) fn restore(&self) {
+    pub(crate) fn restore(&self, bases_resident: bool) {
         self.xstate.restore();
+        if bases_resident {
+            return;
+        }
         unsafe { crate::msr::wrmsr(0xC0000102, self.gsbase) };
         unsafe {
             core::arch::asm!(
@@ -262,8 +267,17 @@ unsafe extern "C" {
 }
 
 impl Cpu {
-    pub fn activate_address_space(&mut self, table: Table) {
-        if self.pml4.entry(0).is_some_and(|entry| entry.present()) {
+    pub(crate) fn frame_stamp(&self) -> (usize, u64) {
+        (core::ptr::from_ref(self) as usize, self.frame_epoch)
+    }
+
+    pub(crate) fn activate_address_space(&mut self, table: Table, translations_resident: bool) {
+        self.frame_epoch = self
+            .frame_epoch
+            .checked_add(1)
+            .expect("Arca frame epoch overflow");
+        let active = self.pml4.entry(0).is_some_and(|entry| entry.present());
+        if active {
             drop(self.deactivate_address_space());
         }
         match table {
@@ -285,12 +299,14 @@ impl Cpu {
                 self.pml4.entry_mut(0).chain_unique(table.unique());
             }
         }
-        unsafe {
-            set_pt(ka2pa(Box::as_ptr(&self.pml4)));
+        if active || !translations_resident {
+            unsafe {
+                set_pt(ka2pa(Box::as_ptr(&self.pml4)));
+            }
         }
     }
 
-    pub fn deactivate_address_space(&mut self) -> Table {
+    pub(crate) fn deactivate_address_space(&mut self) -> Table {
         let AugmentedUnmappedPage::UniqueTable(mut pdpt) = self.pml4.entry_mut(0).unmap() else {
             todo!();
         };
@@ -385,6 +401,7 @@ impl Cpu {
         address: usize,
         length: usize,
         writable: bool,
+        eager: bool,
     ) -> Result<usize, crate::types::Error> {
         if length == 0 {
             return Ok(0);
@@ -401,18 +418,18 @@ impl Cpu {
         }
         let page_table = ka2pa(Box::as_ptr(&self.pml4));
         let mut retired = common::arrayvec::ArrayVec::<crate::paging::RetiredLeaf, 512>::new();
-        let changed = self
-            .pml4
-            .replace_zero_range(address..end, 0, writable, &mut |_, old| {
-                if !matches!(old, AugmentedUnmappedPage::None) {
-                    retired.push(old).unwrap();
-                    if retired.is_full() {
-                        // No user-memory access occurs during this walk.
-                        unsafe { set_pt(page_table) };
-                        retired.empty();
+        let changed =
+            self.pml4
+                .replace_zero_range(address..end, 0, writable, eager, &mut |_, old| {
+                    if !matches!(old, AugmentedUnmappedPage::None) {
+                        retired.push(old).unwrap();
+                        if retired.is_full() {
+                            // No user-memory access occurs during this walk.
+                            unsafe { set_pt(page_table) };
+                            retired.empty();
+                        }
                     }
-                }
-            });
+                });
         if changed {
             self.flush_user_translations();
         } else if !retired.is_empty() {

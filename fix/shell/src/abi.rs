@@ -1,3 +1,4 @@
+use crate::continuation::{Operation, operation};
 use crate::fixpoint::w2c_fix;
 use crate::{descriptors, fixpoint, handles, rt, shell};
 #[unsafe(no_mangle)]
@@ -39,6 +40,12 @@ pub unsafe extern "C" fn w2c_fix_return_cc(fix: *mut w2c_fix, request: u32) -> u
     let request = descriptors::address(request);
     let result = descriptors::allocate();
     unsafe { fixpoint::w2c_fix_return_cc(fix, descriptors::address(result), request) };
+    result
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w2c_fix_get_cc(fix: *mut w2c_fix) -> u32 {
+    let result = descriptors::allocate();
+    unsafe { fixpoint::w2c_fix_get_cc(fix, descriptors::address(result)) };
     result
 }
 #[unsafe(no_mangle)]
@@ -176,6 +183,10 @@ pub unsafe extern "C" fn w2c_fix_read_handle_bytes(
     unsafe { fixpoint::w2c_fix_read_handle_bytes(fix, descriptors::address(handle), destination) }
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn w2c_fix_clock(fix: *mut w2c_fix) -> u64 {
+    fixpoint::w2c_fix_clock(fix)
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_fix_same_handle_bytes(fix: *mut w2c_fix, lhs: u32, rhs: u32) -> u32 {
     unsafe {
         fixpoint::w2c_fix_same_handle_bytes(
@@ -259,12 +270,24 @@ pub unsafe extern "C" fn w2c_fix_attach_blob(fix: *mut w2c_fix, memory: u32, ind
     unsafe { shell::fixpoint_len(descriptors::address(index)) as u32 }
 }
 
-fn memory_range(offset: u32, length: usize, writable: bool) -> usize {
+fn read_index(address: usize) -> u32 {
+    let mut bytes = [0u8; 4];
+    unsafe { rt::copy_guest_bytes(address, bytes.as_mut_ptr() as usize, 4) };
+    u32::from_le_bytes(bytes)
+}
+
+fn write_index(address: usize, index: u32) {
+    unsafe { rt::copy_guest_bytes(index.to_le_bytes().as_ptr() as usize, address, 4) };
+}
+
+pub(crate) fn memory_range(index: u32, offset: u32, length: usize, writable: bool) -> usize {
+    let index = index as usize;
+    assert!(index < rt::NUM_MEMORIES);
     unsafe {
-        let memory = rt::MEMORIES[0];
-        assert!(!memory.is_null(), "memory 0 does not exist");
+        let memory = rt::MEMORIES[index];
+        assert!(!memory.is_null(), "memory does not exist");
         assert!(offset as u64 + length as u64 <= (*memory).size);
-        assert!(!writable || !rt::MEMORY_ATTACHED[0]);
+        assert!(!writable || !rt::MEMORY_ATTACHED[index]);
         (*memory).data as usize + offset as usize
     }
 }
@@ -272,11 +295,12 @@ fn memory_range(offset: u32, length: usize, writable: bool) -> usize {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_fix_create_blob_from_range(
     _: *mut w2c_fix,
+    memory: u32,
     pointer: u32,
     length: u32,
 ) -> u32 {
     let length = length as usize;
-    let source = memory_range(pointer, length, false);
+    let source = memory_range(memory, pointer, length, false);
     let result = descriptors::allocate();
     unsafe {
         shell::create_blob_from_memory(
@@ -296,19 +320,14 @@ pub unsafe extern "C" fn w2c_fix_create_tree(_: *mut w2c_fix, pointer: u32, leng
             length as usize * fixhandle::HANDLE_SIZE,
         ));
     }
-    let source = memory_range(pointer, length as usize * 4, false);
+    let source = memory_range(0, pointer, length as usize * 4, false);
     let bytes = length as usize * fixhandle::HANDLE_SIZE;
     assert!(bytes <= rt::PAYLOAD_SIZE);
     let address = crate::locals::region();
     unsafe {
-        rt::map_region(
-            address as *mut u8,
-            bytes.next_multiple_of(4096),
-            arcane::__MODE_read_write,
-        )
-        .expect("tree allocation failed");
+        shell::map_local(address as *mut u8, bytes);
         for index in 0..length as usize {
-            let descriptor = core::ptr::read_unaligned((source + index * 4) as *const u32);
+            let descriptor = read_index(source + index * 4);
             handles::copy_handle(
                 descriptors::address(descriptor) as usize,
                 address + index * 32,
@@ -338,23 +357,21 @@ pub unsafe extern "C" fn w2c_fix_access_tree(
         let size = shell::fixpoint_len(value);
         assert!(offset as usize <= size);
         let count = (length as usize).min(size - offset as usize);
-        let target = memory_range(pointer, count * 4, true);
+        let target = memory_range(0, pointer, count * 4, true);
         if count <= 1 || crate::locals::local_address(handles::address(value)).is_some() {
             for index in 0..count {
                 let result = w2c_fix_get_tree_element(fix, handle, offset + index as u32);
-                core::ptr::write_unaligned((target + index * 4) as *mut u32, result);
+                write_index(target + index * 4, result);
             }
         } else {
-            let mut destinations = alloc::vec::Vec::with_capacity(count * 8);
             for index in 0..count {
                 let result = descriptors::allocate();
-                core::ptr::write_unaligned((target + index * 4) as *mut u32, result);
-                destinations.extend_from_slice(&handles::bytes(descriptors::address(result)));
+                write_index(target + index * 4, result);
             }
-            crate::continuation::operation("get_tree_elements")
-                .blob(&handles::bytes(value))
+            operation(Operation::GetTreeElements)
+                .reference(value)
                 .word(offset as u64)
-                .blob(&destinations)
+                .blob_at(target, count * 4)
                 .call_with_current_continuation();
         }
         count as u32
@@ -378,50 +395,21 @@ pub unsafe extern "C" fn w2c_fix_coordinate(
     name: u32,
     name_length: u32,
     arguments: u32,
-    status: u32,
-) -> u32 {
-    let status_address = memory_range(status, 8, true);
-    let name = fixpoint::memory_bytes(name, name_length);
-    unsafe {
-        let result = descriptors::allocate();
-        let reply = crate::continuation::coordinate(
-            descriptors::address(result),
-            &name,
-            descriptors::address(arguments),
-        );
-        rt::copy_guest_bytes(reply.to_le_bytes().as_ptr() as usize, status_address, 8);
-        result
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_fix_coordinate_handles(
-    _: *mut w2c_fix,
-    name: u32,
-    name_length: u32,
-    arguments: u32,
     count: u32,
     status: u32,
 ) -> u32 {
-    let arguments_address = memory_range(arguments, count as usize * 4, false);
-    let status_address = memory_range(status, 8, true);
-    let name = fixpoint::memory_bytes(name, name_length);
-    let arguments = (0..count as usize)
-        .map(|index| {
-            let mut bytes = [0; 4];
-            unsafe {
-                rt::copy_guest_bytes(
-                    arguments_address + index * bytes.len(),
-                    bytes.as_mut_ptr() as usize,
-                    bytes.len(),
-                );
-            }
-            descriptors::address(u32::from_le_bytes(bytes))
-        })
-        .collect::<alloc::vec::Vec<_>>();
+    let status_address = memory_range(0, status, 8, true);
+    let name = (
+        memory_range(0, name, name_length as usize, false),
+        name_length as usize,
+    );
+    let length = (count as usize).checked_mul(4).expect("too many arguments");
+    let arguments = (memory_range(0, arguments, length, false), length);
+    for index in 0..count as usize {
+        descriptors::address(read_index(arguments.0 + index * 4));
+    }
     let result = descriptors::allocate();
-    let reply =
-        crate::continuation::coordinate_handles(descriptors::address(result), &name, &arguments);
+    let reply = crate::continuation::coordinate(descriptors::address(result), name, arguments);
     unsafe { rt::copy_guest_bytes(reply.to_le_bytes().as_ptr() as usize, status_address, 8) };
     result
 }
