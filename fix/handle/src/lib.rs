@@ -1,5 +1,5 @@
 #![no_std]
-#![feature(portable_simd)]
+#![feature(const_index, const_trait_impl, const_try, portable_simd)]
 
 pub mod accounting;
 pub mod descriptors;
@@ -165,7 +165,7 @@ impl Handle {
     /// Local addresses must identify live storage in the runtime that resolves
     /// them. Encoding checks do not establish this.
     #[inline]
-    pub unsafe fn parse(bytes: [u8; HANDLE_SIZE]) -> Result<Self, Error> {
+    pub const unsafe fn parse(bytes: [u8; HANDLE_SIZE]) -> Result<Self, Error> {
         Self::validate(&bytes)?;
         Ok(Self(u8x32::from_array(bytes)))
     }
@@ -191,7 +191,7 @@ impl Handle {
     pub fn bytes_view(&self) -> HandleBytes<'_> {
         HandleBytes(self.as_bytes())
     }
-    fn validate(bytes: &[u8; HANDLE_SIZE]) -> Result<(), Error> {
+    const fn validate(bytes: &[u8; HANDLE_SIZE]) -> Result<(), Error> {
         let tag = bytes[31];
         let data = tag & 0xe0;
         if !matches!(data, 0 | 0x80 | 0xa0 | 0xe0) || tag & 3 == 3 {
@@ -212,7 +212,7 @@ impl Handle {
             if len > 30 {
                 return Err(Error::LiteralLength);
             }
-            if bytes[len..30].iter().any(|&b| b != 0) {
+            if !all_zero(&bytes[len..30]) {
                 return Err(Error::LiteralPadding);
             }
         } else {
@@ -226,12 +226,12 @@ impl Handle {
                     }
                 }
                 2 => {
-                    if bytes[16..24].iter().any(|&b| b != 0) {
+                    if !all_zero(&bytes[16..24]) {
                         return Err(Error::ReservedBits);
                     }
                 }
                 3 => {
-                    if bytes[8..24].iter().any(|&b| b != 0) {
+                    if !all_zero(&bytes[8..24]) {
                         return Err(Error::ReservedBits);
                     }
                 }
@@ -460,7 +460,7 @@ impl Blob {
     /// Local addresses must identify live data of the declared size in the
     /// address space where the Handle is used. Encoding checks do not establish this.
     #[inline]
-    pub unsafe fn named(
+    pub const unsafe fn named(
         name: Name<'_>,
         byte_len: u64,
         comparability_bit: bool,
@@ -504,8 +504,17 @@ impl Blob {
 }
 
 impl Tree {
-    pub fn empty() -> Self {
-        Self::canonical(&[]).expect("empty tree")
+    pub const fn empty() -> Self {
+        const EMPTY_HASH: [u8; 24] = [
+            0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc,
+            0xc9, 0x49, 0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7,
+        ];
+        const EMPTY: Tree =
+            match unsafe { Tree::named(Name::Canonical(&EMPTY_HASH), 0, true, true) } {
+                Ok(tree) => tree,
+                Err(_) => panic!("empty tree"),
+            };
+        EMPTY
     }
 
     /// # Safety
@@ -513,7 +522,7 @@ impl Tree {
     /// Local addresses must identify live data of the declared size in the
     /// address space where the Handle is used. Encoding checks do not establish this.
     #[inline]
-    pub unsafe fn named(
+    pub const unsafe fn named(
         name: Name<'_>,
         byte_len: u64,
         comparability_bit: bool,
@@ -691,7 +700,7 @@ impl From<Object> for Ref {
     }
 }
 
-unsafe fn named(
+const unsafe fn named(
     name: Name<'_>,
     len: u64,
     comparability_bit: bool,
@@ -722,11 +731,22 @@ unsafe fn named(
 }
 
 #[inline]
+const fn all_zero(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+#[inline]
 fn read_u64(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes.try_into().expect("fixed integer width"))
 }
 #[inline]
-fn byte_len(bytes: &[u8; HANDLE_SIZE]) -> u64 {
+const fn byte_len(bytes: &[u8; HANDLE_SIZE]) -> u64 {
     if bytes[31] & 0xe0 == 0 {
         return bytes[30] as u64;
     }

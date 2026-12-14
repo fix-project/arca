@@ -1,6 +1,15 @@
 use super::*;
 
 #[test]
+fn empty_tree_is_canonical() {
+    assert!(
+        Tree::empty()
+            .as_handle()
+            .same_encoding(Tree::canonical(&[]).unwrap().as_handle())
+    );
+}
+
+#[test]
 fn machine_fields_and_typed_operations() {
     let blob = unsafe {
         Blob::named(
