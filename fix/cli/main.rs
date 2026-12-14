@@ -1,4 +1,5 @@
 mod repl;
+mod top;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use fix::FailureKind;
@@ -6,7 +7,7 @@ use fixcli::shell::{Blob, Object, Tree};
 use fixcli::{
     Options, Shell as Client, commands,
     configuration::{self, ConfigCommand, Overrides, RemoteCommand, TrustCommand},
-    expressions::{Expressions, Value},
+    expressions::{Expressions, Value, is_binding_name},
 };
 use std::{
     collections::BTreeMap,
@@ -58,6 +59,8 @@ enum Command {
     #[command(hide = true)]
     Worker { lock_fd: i32, listen_fd: i32 },
 
+    /// Monitor cluster load and live work in this repository.
+    Top,
     /// Create an empty repository in the current directory.
     Init,
     /// Install a bootstrap seed and default programs in the user Fix store.
@@ -170,22 +173,11 @@ enum Todo {
 
 fn binding(argument: &str) -> std::result::Result<(String, String), String> {
     let (name, expression) = argument.split_once('=').ok_or("expected NAME=EXPRESSION")?;
-    let mut characters = name.chars();
-    let valid = characters
-        .next()
-        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
-        && characters.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
-    if !valid {
+    if !name.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_') || !is_binding_name(name)
+    {
         return Err(format!("invalid binding name {name:?}"));
     }
     Ok((name.into(), expression.into()))
-}
-
-fn is_command(argument: &str) -> bool {
-    argument.starts_with(|ch: char| ch.is_ascii_lowercase())
-        && argument
-            .chars()
-            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
 }
 
 fn session_id(text: &str) -> std::result::Result<[u8; 16], String> {
@@ -237,6 +229,9 @@ impl Global {
             memory_mib: configuration::memory(&settings["memory"])?,
             session_id,
             join_session: overrides.join,
+            trace_file: overrides.trace_file.map(std::path::absolute).transpose()?,
+            telemetry: overrides.telemetry,
+            trace_invocation: vmm::TRACING_ENABLED.then(trace_invocation),
             ..Options::default()
         })
     }
@@ -344,6 +339,35 @@ fn result_diagnostic(value: &Value) -> Option<String> {
     kind.decode(&detail).map(|failure| failure.to_string())
 }
 
+fn trace_invocation() -> String {
+    let mut title = String::from("fix");
+    let mut args = env::args_os().skip(1);
+    let mut options = true;
+    while let Some(arg) = args.next() {
+        let arg = arg.to_string_lossy();
+        if options && arg == "--config" {
+            args.next();
+            continue;
+        }
+        if options && arg.starts_with("--config=") {
+            continue;
+        }
+        options &= arg != "--";
+        title.push(' ');
+        if !arg.is_empty()
+            && arg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_./:=+@".contains(&b))
+        {
+            title.push_str(&arg);
+        } else {
+            use std::fmt::Write;
+            write!(title, "{arg:?}").unwrap();
+        }
+    }
+    title
+}
+
 fn run() -> Result<u8> {
     let Cli {
         mut global,
@@ -387,14 +411,9 @@ fn run() -> Result<u8> {
                 ))
         )
     ) || command.is_none() && expression.is_some();
-    let progress = evaluation
-        .then(|| common::progress::Progress::advised(global.label.as_deref().unwrap_or_default()));
+    let progress = evaluation.then(common::progress::Progress::advised);
     let result = run_command(global, command, expression, overrides, &settings);
-    if let Some(progress) = progress
-        && matches!(result, Ok(0))
-    {
-        progress.finish();
-    }
+    drop(progress);
     if let Some(perf) = perf {
         perf.finish()?;
     }
@@ -423,9 +442,6 @@ fn run_command(
             Cli::command().print_help()?;
             return Ok(0);
         };
-        if is_command(&expression) {
-            return Err(format!("unknown command {expression:?}; see 'fix --help'").into());
-        }
         let mut client = global.open(options)?;
         let mut expressions = Expressions::new(&mut client, bindings);
         let parsed = expressions.parse(&expression, &env::current_dir()?)?;
@@ -466,6 +482,7 @@ fn run_command(
                 | Command::Export { .. }
                 | Command::Flatware(Flatware::Export { .. })
                 | Command::Repl
+                | Command::Top
                 | Command::Serve { .. }
         )
     {
@@ -477,6 +494,7 @@ fn run_command(
             global.open(options)?.serve(listen.as_deref(), stdio)?;
             Ok(0)
         }
+        Command::Top => top::run(global.open(options)?),
         Command::Repl => repl::run(global.open(options)?, bindings),
         Command::Eval { expression } => {
             let mut client = global.open(options)?;

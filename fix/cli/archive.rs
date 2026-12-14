@@ -71,7 +71,6 @@ pub fn export(
     mut paths: Vec<String>,
     archive: &Path,
 ) -> Result<(), CliError> {
-    let progress = common::progress::Progress::activity(format!("Exporting {}", archive.display()));
     if archive.symlink_metadata().is_ok() {
         return Err(CliError::Backend(format!(
             "destination already exists: {}",
@@ -146,13 +145,11 @@ pub fn export(
             .args(["--null", "--files-from", "-"]),
         Some(&input),
     )?;
-    progress.finish();
     Ok(())
 }
 
 /// Extracts the `.fix` contents of an archive into the repository.
 pub fn import(repository: &Repository, archive: &Path, sign: bool) -> Result<(), CliError> {
-    let progress = common::progress::Progress::activity(format!("Importing {}", archive.display()));
     let listing = Command::new("tar")
         .args(["--list", "--quoting-style=escape", "--file"])
         .arg(archive)
@@ -193,6 +190,5 @@ pub fn import(repository: &Repository, archive: &Path, sign: bool) -> Result<(),
     } else {
         repository.index_trusted_tags()?;
     }
-    progress.finish();
     Ok(())
 }

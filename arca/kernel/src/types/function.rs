@@ -295,7 +295,8 @@ impl Function {
                             )));
                         }
                     }
-                    if arca.registers()[Register::RAX] as u32 == arcane::__NR_memory_adjust {
+                    let number = arca.registers()[Register::RAX];
+                    if number as u32 == arcane::__NR_memory_adjust {
                         let adjustment = arca.registers()[Register::RDI] as i64;
                         let Some(memory) = &mut memory else {
                             arca.registers_mut()[Register::RAX] = 0;

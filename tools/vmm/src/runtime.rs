@@ -200,7 +200,7 @@ fn new_cpu<'scope>(
                 );
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     profiling::record(session.profile.as_ref(), i, signal, |recorder| {
-                        run_cpu(&mut vcpu_fd, elf, &session, recorder)
+                        run_cpu(i, &mut vcpu_fd, elf, &session, recorder)
                     })
                 }))
                 .is_err()
@@ -213,6 +213,7 @@ fn new_cpu<'scope>(
 }
 
 fn run_cpu(
+    #[cfg_attr(not(feature = "tracing"), allow(unused_variables))] i: usize,
     vcpu_fd: &mut VcpuFd,
     elf: &ElfBytes<AnyEndian>,
     session: &Arc<Session>,
@@ -322,6 +323,10 @@ fn run_cpu(
                                     message.1,
                                 );
 
+                                #[cfg(feature = "tracing")]
+                                if let Some(trace) = &session.trace {
+                                    trace.arca_log(i, level, target, message);
+                                }
                                 log::logger().log(
                                     &log::Record::builder()
                                         .level(level)
@@ -331,6 +336,37 @@ fn run_cpu(
                                         .module_path(module_path)
                                         .args(format_args!("{message}"))
                                         .build(),
+                                );
+                            }
+                        }
+                        hypercall::TRACE_ENABLED => {
+                            #[cfg(feature = "tracing")]
+                            {
+                                regs.rax = session.trace.as_ref().map_or(0, |_| 1);
+                            }
+                            #[cfg(not(feature = "tracing"))]
+                            {
+                                regs.rax = 0;
+                            }
+                        }
+                        hypercall::TRACE =>
+                        {
+                            #[cfg(feature = "tracing")]
+                            if let Some(trace) = &session.trace {
+                                let offset = args[1] as usize - MEM_BASE as usize;
+                                let len = (args[2] as usize).min(512);
+                                let bytes = unsafe {
+                                    std::slice::from_raw_parts(
+                                        BuddyAllocator.from_offset::<u8>(offset),
+                                        len,
+                                    )
+                                };
+                                let target = if args[0] == 1 { "fix" } else { "arca" };
+                                trace.arca_log(
+                                    i,
+                                    log::Level::Debug,
+                                    target,
+                                    &String::from_utf8_lossy(bytes),
                                 );
                             }
                         }
@@ -590,16 +626,12 @@ impl Runtime {
     pub(crate) fn run_service(
         &mut self,
         settings: common::protocol::session::Settings,
-        broker: Arc<crate::service::Broker>,
+        session: Arc<Session>,
     ) -> u8 {
         let mut arguments = vec!["fix".into(), "--daemon".into(), settings.scheduler];
         arguments.extend(settings.arguments);
-        self.run_session(
-            arguments,
-            PathBuf::from(settings.repository),
-            Session::with_broker(broker),
-        )
-        .0
+        self.run_session(arguments, PathBuf::from(settings.repository), session)
+            .0
     }
 
     fn run_session(
@@ -624,6 +656,13 @@ impl Runtime {
                     session.stop(1);
                 }
                 session.join();
+                #[cfg(feature = "tracing")]
+                if let Some(trace) = &session.trace {
+                    if let Some(broker) = &session.broker {
+                        broker.close_trace();
+                    }
+                    trace.finish();
+                }
             })
         };
         (session.status(), session.output())

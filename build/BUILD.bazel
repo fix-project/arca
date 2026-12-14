@@ -35,6 +35,11 @@ config_setting(
     define_values = {"fix_user_scheduler": "off"},
 )
 
+config_setting(
+    name = "no_tracing",
+    define_values = {"fix_tracing": "off"},
+)
+
 exports_files([
     "cc.bzl",
     "fix.bzl",

@@ -21,6 +21,7 @@ build:no-machine-names --define=fix_machine_names=off
 build:no-continuation-serialization --define=fix_continuation_serialization=off
 build:no-lazy-serialization --define=fix_lazy_serialization=off
 build:no-user-scheduler --define=fix_user_scheduler=off
+build:no-tracing --define=fix_tracing=off
 build:ci --linkopt=-fuse-ld=lld
 build:ci --host_linkopt=-fuse-ld=lld
 test --test_output=errors

@@ -223,6 +223,16 @@ fn run_passes_positional_fix_expressions_to_scripts_and_shebang_callables() {
         "fixed"
     );
     assert_eq!((arg0, arg1), (number, input));
+    let imported = expression(
+        &directory,
+        &[
+            "-b",
+            binding,
+            "eval",
+            r#"@script("scripts/program" $number @file("input.bin"))"#,
+        ],
+    );
+    assert_eq!(imported, result);
 }
 
 #[test]

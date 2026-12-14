@@ -1,6 +1,7 @@
 //! Fix expressions: Linux preprocessing followed by parsing inside Fix.
 
 use fixpreprocessor as preprocessor;
+pub use preprocessor::is_binding_name;
 
 use crate::shell::{Blob, Encode, Object, Tree};
 use crate::{Error, Shell as Client};
@@ -8,6 +9,7 @@ use fix::ValueType;
 
 pub type Value = fix::Value<Client>;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
@@ -125,15 +127,43 @@ impl Imports {
         })
     }
 
-    fn source(
+    fn invocation(
         &mut self,
-        source: &str,
+        bytes: &[u8],
         base: &Path,
         positionals: &[String],
         bindings: &[(String, String)],
         bindings_base: &Path,
+        limit: u64,
     ) -> Result<String, String> {
-        self.source_with(positionals, bindings, bindings_base, None, |imports| {
+        let (source, input) = match bytes.strip_prefix(b"#!") {
+            Some(header) => (
+                header
+                    .split(|byte| *byte == b'\n')
+                    .next()
+                    .unwrap_or_default(),
+                Some(Blob::new(bytes).into_value()),
+            ),
+            None => (bytes, None),
+        };
+        let source = std::str::from_utf8(source).map_err(|error| error.to_string())?;
+        let limits;
+        let bindings = if input.is_some() && !bindings.iter().any(|(name, _)| name == "limit") {
+            limits = [bindings, &[("limit".to_owned(), format!("{limit}u64"))]].concat();
+            &limits
+        } else {
+            bindings
+        };
+        let source = if input.is_some() {
+            let source = source.trim();
+            if source.is_empty() {
+                return Err("empty shebang expression".into());
+            }
+            source
+        } else {
+            source
+        };
+        self.source_with(positionals, bindings, bindings_base, input, |imports| {
             imports.expand(source, base)
         })
     }
@@ -161,12 +191,7 @@ impl Imports {
             arguments.push(index);
         }
         for (name, expression) in bindings {
-            if name.is_empty()
-                || name.chars().all(|ch| ch.is_ascii_digit())
-                || !name
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
-            {
+            if !preprocessor::is_binding_name(name) {
                 return Err(format!("invalid binding name: {name}"));
             }
             let index = self.key(&preprocessor::Import::Binding(name.clone()), bindings_base);
@@ -203,26 +228,15 @@ impl Imports {
         if self.stack.contains(&path) {
             return Err(format!("recursive script import: {}", path.display()));
         }
-        let source =
-            fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-        self.script_source(&path, &source, positionals, bindings, bindings_base)
-    }
-
-    fn script_source(
-        &mut self,
-        path: &Path,
-        source: &str,
-        positionals: &[String],
-        bindings: &[(String, String)],
-        bindings_base: Option<&Path>,
-    ) -> Result<String, String> {
-        self.in_script(path, |imports, base| {
-            imports.source(
-                source,
+        let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        self.in_script(&path, |imports, base| {
+            imports.invocation(
+                &bytes,
                 base,
                 positionals,
                 bindings,
                 bindings_base.unwrap_or(base),
+                APPLICATION_MEMORY,
             )
         })
     }
@@ -236,20 +250,6 @@ impl Imports {
         let result = body(self, path.parent().unwrap());
         self.stack.pop();
         result
-    }
-
-    fn root_source(
-        &mut self,
-        source: &str,
-        base: &Path,
-        path: Option<&Path>,
-        arguments: &[String],
-    ) -> Result<String, String> {
-        match path {
-            Some(path) => self.script_source(path, source, arguments, &[], Some(base)),
-            None if arguments.is_empty() => self.expand(source, base),
-            None => self.source(source, base, arguments, &[], base),
-        }
     }
 }
 
@@ -353,7 +353,10 @@ impl<'a> Expressions<'a> {
         if let Some(parser) = &self.parser {
             return Ok(parser.clone());
         }
-        let parser = self.client.lookup(&self.client.options().parser.clone())?;
+        let parser = Client::with(|client| {
+            client.lookup_program(&client.options().parser.clone(), "fix-parser")
+        })
+        .map(Value::from_inner)?;
         self.parser = Some(parser.clone());
         Ok(parser)
     }
@@ -395,6 +398,9 @@ impl<'a> Expressions<'a> {
 
     /// Parses `source` relative to `base` without evaluating it.
     pub fn parse(&mut self, source: &str, base: &Path) -> Result<Value, Error> {
+        if let Some(name) = expression_name(source) {
+            return self.client.lookup(name);
+        }
         self.parse_with(source, base, |imports| imports.expand(source, base))
     }
 
@@ -413,8 +419,13 @@ impl<'a> Expressions<'a> {
             scopes: Vec::new(),
             next: 0,
         };
+        let bindings = self
+            .bindings
+            .iter()
+            .map(|(name, source)| (name.clone(), expression_source(source).into_owned()))
+            .collect::<Vec<_>>();
         let expanded = imports
-            .source_with(&[], &self.bindings, base, None, expand)
+            .source_with(&[], &bindings, base, None, expand)
             .map_err(error)?;
         let mut pairs = Vec::new();
         for (index, kind) in &imports.records {
@@ -427,7 +438,15 @@ impl<'a> Expressions<'a> {
         let limits = Blob::new(&APPLICATION_MEMORY.to_le_bytes());
         let parser = self.parser()?;
         let combination = Tree::new(&[limits.into(), parser, text.into(), environment.into()]);
-        let result = self.client.call(&combination.into_value())?;
+        let result = self
+            .client
+            .call(&combination.into_value())
+            .map_err(|cause| {
+                error(format!(
+                    "could not run parser {}: {cause}",
+                    self.client.options().parser
+                ))
+            })?;
         let parser = self.client.options().parser;
         let envelope = Tree::try_from(result.clone()).map_err(|cause| {
             error(format!(
@@ -499,44 +518,20 @@ impl<'a> Expressions<'a> {
                 bytes
             }
         };
-        let decode = |bytes| {
-            std::str::from_utf8(bytes).map_err(|e| match &path {
-                Some(path) => error(format!("{}: {e}", path.display())),
-                None => error(e),
-            })
-        };
-        let Some(header) = bytes.strip_prefix(b"#!") else {
-            let source = decode(&bytes)?;
-            return self
-                .parse_with(source, &cwd, |imports| {
-                    imports.root_source(source, &cwd, path.as_deref(), arguments)
-                })?
-                .eval();
-        };
-        let line = header
-            .split(|byte| *byte == b'\n')
-            .next()
-            .unwrap_or_default();
-        let source = decode(line)?.trim();
-        if source.is_empty() {
-            return Err(error("empty shebang expression"));
-        }
         let limit = limit.unwrap_or(APPLICATION_MEMORY);
-        let bindings = [("limit".to_owned(), format!("{limit}u64"))];
-        let input = Blob::new(&bytes).into_value();
-        self.parse_with(source, &cwd, |imports| {
-            imports.source_with(
-                arguments,
-                &bindings,
-                &cwd,
-                Some(input),
-                |imports| match &path {
-                    Some(path) => {
-                        imports.in_script(path, |imports, base| imports.expand(source, base))
-                    }
-                    None => imports.expand(source, &cwd),
-                },
-            )
+        let location = path.as_deref().unwrap_or(Path::new("-")).display();
+        let arguments = arguments
+            .iter()
+            .map(|source| expression_source(source).into_owned())
+            .collect::<Vec<_>>();
+        self.parse_with(&location.to_string(), &cwd, |imports| {
+            let invoke = |imports: &mut Imports, base: &Path| {
+                imports.invocation(&bytes, base, &arguments, &[], &cwd, limit)
+            };
+            match &path {
+                Some(path) => imports.in_script(path, invoke),
+                None => invoke(imports, &cwd),
+            }
         })?
         .eval()
     }
@@ -552,8 +547,17 @@ impl<'a> Expressions<'a> {
 
     /// Parses and realizes each source, sharing one parse.
     pub fn arguments(&mut self, sources: &[String]) -> Result<Vec<Value>, Error> {
-        let source = format!("({})", sources.join(" "));
-        let tree = self.parse(&source, &std::env::current_dir().map_err(error)?)?;
+        let base = std::env::current_dir().map_err(error)?;
+        if let [source] = sources {
+            let value = self.parse(source, &base)?;
+            return Ok(vec![self.realize(value)?]);
+        }
+        let operands = sources
+            .iter()
+            .map(|source| expression_source(source))
+            .collect::<Vec<_>>();
+        let source = format!("({})", operands.join(" "));
+        let tree = self.parse_with(&source, &base, |imports| imports.expand(&source, &base))?;
         let tree = Tree::try_from(tree)?;
         let count = tree.len();
         if count != sources.len() {
@@ -564,6 +568,24 @@ impl<'a> Expressions<'a> {
             )));
         }
         tree.into_iter().map(|value| self.realize(value?)).collect()
+    }
+}
+
+fn expression_name(source: &str) -> Option<&str> {
+    let name = source.trim();
+    let hex = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let handle = match name.split_once('.') {
+        Some((prefix, kind)) => prefix.len() <= 62 && kind.len() == 2 && hex(prefix) && hex(kind),
+        None => name.len() <= 64 && hex(name),
+    };
+    (handle || Client::with(|client| client.storage.repository().label_name(name).is_ok()))
+        .then_some(name)
+}
+
+fn expression_source(source: &str) -> Cow<'_, str> {
+    match expression_name(source) {
+        Some(name) => Cow::Owned(format!("@handle({})", quote(name))),
+        None => Cow::Borrowed(source),
     }
 }
 

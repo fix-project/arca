@@ -11,19 +11,26 @@ pub extern "C" fn w2c_fix_effect(_: *mut w2c_fix, result: Reference, combination
     crate::continuation::transfer(result, "effect", combination)
 }
 
-pub(crate) fn memory_bytes(offset: u32, length: u32) -> alloc::vec::Vec<u8> {
+fn guest_address(offset: u32, length: usize) -> usize {
     unsafe {
         let memory = crate::rt::MEMORIES[0];
         assert!(!memory.is_null(), "memory 0 does not exist");
         assert!(offset as u64 + length as u64 <= (*memory).size);
-        let mut bytes = alloc::vec![0; length as usize];
-        crate::rt::copy_guest_bytes(
-            (*memory).data as usize + offset as usize,
-            bytes.as_mut_ptr() as usize,
-            bytes.len(),
-        );
-        bytes
+        (*memory).data as usize + offset as usize
     }
+}
+
+pub(crate) fn memory_bytes(offset: u32, length: u32) -> alloc::vec::Vec<u8> {
+    let length = length as usize;
+    let source = guest_address(offset, length);
+    let mut bytes = alloc::vec![0; length];
+    unsafe { crate::rt::copy_guest_bytes(source, bytes.as_mut_ptr() as usize, length) };
+    bytes
+}
+
+pub(crate) fn copy_memory_bytes(offset: u32, bytes: &mut [u8]) {
+    let source = guest_address(offset, bytes.len());
+    unsafe { crate::rt::copy_guest_bytes(source, bytes.as_mut_ptr() as usize, bytes.len()) };
 }
 
 pub unsafe extern "C" fn w2c_fix_advise(

@@ -11,7 +11,7 @@ use super::Value;
 
 use crate::types::internal;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct Arca {
     page_table: Table,
     register_file: Box<CompleteRegisterFile>,
@@ -89,6 +89,16 @@ impl Arca {
             self.page_table,
             Tuple::from_inner(internal::Tuple::new(Vec::from(self.descriptors))),
         )
+    }
+}
+
+impl Clone for Arca {
+    fn clone(&self) -> Self {
+        Self {
+            page_table: self.page_table.clone(),
+            register_file: self.register_file.clone(),
+            descriptors: self.descriptors.clone(),
+        }
     }
 }
 

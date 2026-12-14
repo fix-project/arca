@@ -1,15 +1,15 @@
-use crate::session::Session;
+use crate::{scheduler_spans::SchedulerSpans, session::Session};
 use common::protocol::{
     control::{
-        ActiveEvaluation, EvaluationCounters, EvaluationIdentity, EvaluationMemory,
-        EvaluationOperation, EvaluationPhase, EvaluationSnapshot, EvaluationState, EvaluationStep,
-        EvaluationTask, MachineProgress, RuntimeStats, TopSnapshot,
+        ActiveEvaluation, EvaluationCounters, EvaluationIdentity, EvaluationOperation,
+        EvaluationPhase, EvaluationSnapshot, EvaluationStep, MachineProgress, RuntimeStats,
+        TopSnapshot,
     },
     session::{Command as GuestCommand, Id, Request, Response, Settings},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     net::Shutdown,
@@ -109,6 +109,7 @@ pub enum OpenMode {
 pub struct Client {
     pub settings: Settings,
     pub node_identity: Id,
+    pub trace_invocation: Option<String>,
     connection: Id,
     path: PathBuf,
     stream: UnixStream,
@@ -184,6 +185,7 @@ impl Client {
                         settings,
                         connection,
                         node_identity: node,
+                        trace_invocation: None,
                         path,
                         stream,
                         next: 0,
@@ -301,6 +303,7 @@ impl Client {
                 request,
                 arguments: arguments.to_vec(),
                 stdio,
+                trace_invocation: self.trace_invocation.clone(),
             },
         )?;
         loop {
@@ -311,7 +314,7 @@ impl Client {
                     output,
                 } if id == request => return Ok((status, output)),
                 Response::Progress(snapshot) => common::progress::evaluation_progress(snapshot),
-                Response::Step(step) => common::progress::evaluation_step(step),
+                Response::Step(step) => common::progress::evaluation_step(*step),
                 Response::Diagnostic(bytes) => self.diagnostic.write_all(&bytes)?,
                 Response::Error(error) => return Err(io::Error::other(error)),
                 _ => return Err(io::ErrorKind::InvalidData.into()),
@@ -387,25 +390,19 @@ pub(crate) struct Broker {
     state: Mutex<State>,
     ready: Condvar,
     top: Mutex<TopStatus>,
+    #[cfg(feature = "tracing")]
+    trace_spans: Mutex<SchedulerSpans>,
+    #[cfg(feature = "tracing")]
+    metric_samples: std::sync::OnceLock<crate::trace::MetricSamples>,
     started: Instant,
 }
 
 #[derive(Default)]
 struct TopStatus {
-    latest: TopSnapshot,
-    activity_sample: u64,
-    activities: BTreeMap<[u8; 32], (u64, Option<ActiveEvaluation>)>,
+    machines: Vec<MachineProgress>,
     observed: Option<Instant>,
     counters: Option<usize>,
-    direct: BTreeMap<u64, (Instant, ActiveEvaluation)>,
-    scheduling: BTreeMap<[u8; 32], Scheduling>,
-}
-
-#[derive(Clone)]
-struct Scheduling {
-    task: EvaluationTask,
-    started: Instant,
-    requests: BTreeMap<u64, Option<([u8; 32], EvaluationOperation)>>,
+    spans: SchedulerSpans,
 }
 
 impl Broker {
@@ -421,6 +418,10 @@ impl Broker {
             }),
             ready: Condvar::new(),
             top: Mutex::new(TopStatus::default()),
+            #[cfg(feature = "tracing")]
+            trace_spans: Mutex::new(SchedulerSpans::default()),
+            #[cfg(feature = "tracing")]
+            metric_samples: std::sync::OnceLock::new(),
             started: Instant::now(),
         }
     }
@@ -509,16 +510,33 @@ impl Broker {
                 settings.id
             }
             Request::Compatible(settings) => {
-                if settings.repository != self.settings.repository
-                    || settings.workers != self.settings.workers
-                    || settings.memory != self.settings.memory
-                    || settings.scheduler != self.settings.scheduler
-                    || settings.arguments != self.settings.arguments
-                    || settings.profile != self.settings.profile
-                {
-                    send(&mut socket, &Response::Error(
-                        "running repository runtime has incompatible settings (workers, memory, scheduler, trust, remotes, or profiling)".into(),
-                    ))?;
+                let differences: Vec<_> = [
+                    (
+                        "repository",
+                        settings.repository != self.settings.repository,
+                    ),
+                    ("jobs", settings.workers != self.settings.workers),
+                    ("memory", settings.memory != self.settings.memory),
+                    ("scheduler", settings.scheduler != self.settings.scheduler),
+                    (
+                        "guest options",
+                        settings.arguments != self.settings.arguments,
+                    ),
+                    ("perf", settings.profile != self.settings.profile),
+                    ("trace", settings.trace_file != self.settings.trace_file),
+                    ("telemetry", settings.telemetry != self.settings.telemetry),
+                ]
+                .into_iter()
+                .filter_map(|(name, differs)| differs.then_some(name))
+                .collect();
+                if !differences.is_empty() {
+                    send(
+                        &mut socket,
+                        &Response::Error(format!(
+                            "settings differ from the running repository session: {}",
+                            differences.join(", ")
+                        )),
+                    )?;
                     return Ok(());
                 }
                 self.settings.id
@@ -599,6 +617,7 @@ impl Broker {
                     request,
                     arguments,
                     stdio,
+                    trace_invocation: _trace_invocation,
                 } = request
                 else {
                     return Err(io::ErrorKind::InvalidData.into());
@@ -615,12 +634,20 @@ impl Broker {
                     None
                 };
                 peer.observing.store(true, Ordering::Release);
-                self.state.lock().unwrap().commands.push_back(GuestCommand {
-                    connection,
-                    request,
-                    arguments,
-                    stdio,
-                });
+                #[cfg(feature = "tracing")]
+                if let Some(trace) = &session.trace {
+                    let command = arguments.first().map(String::as_str).unwrap_or("execute");
+                    trace.command(command, _trace_invocation.as_deref(), request);
+                }
+                {
+                    let mut state = self.state.lock().unwrap();
+                    state.commands.push_back(GuestCommand {
+                        connection,
+                        request,
+                        arguments,
+                        stdio,
+                    });
+                }
                 self.ready.notify_one();
             }
         })();
@@ -674,7 +701,8 @@ impl Broker {
         }
     }
     pub(crate) fn reply(&self, connection: Id, request: u64, status: u8, output: Vec<u8>) {
-        if let Some(peer) = self.state.lock().unwrap().peers.get(&connection) {
+        let peer = self.state.lock().unwrap().peers.get(&connection).cloned();
+        if let Some(peer) = peer {
             peer.observing.store(false, Ordering::Release);
             peer.send(Response::Finished {
                 request,
@@ -683,21 +711,54 @@ impl Broker {
             });
         }
     }
+    #[cfg(feature = "tracing")]
+    pub(crate) fn set_trace(&self, trace: &crate::trace::Trace, node: Id, hostname: &str) {
+        if let Some(samples) = trace.metric_samples() {
+            let _ = self.metric_samples.set(samples);
+        }
+        let mut spans = self.trace_spans.lock().unwrap();
+        spans.set_subscriber(trace.subscriber(), trace.root());
+        spans.hostname(node, hostname);
+    }
+    #[cfg(feature = "tracing")]
+    pub(crate) fn trace_hostname(&self, node: Id, hostname: &str) {
+        self.trace_spans.lock().unwrap().hostname(node, hostname);
+    }
+    #[cfg(feature = "tracing")]
+    pub(crate) fn close_trace(&self) {
+        if let Some(samples) = self.metric_samples.get() {
+            samples.update(&self.top_snapshot().machines);
+        }
+        if let Some(counters) = self.counters(self.top.lock().unwrap().counters) {
+            use opentelemetry::KeyValue;
+            self.trace_spans.lock().unwrap().runtime_summary(vec![
+                KeyValue::new(
+                    "intervals",
+                    crate::trace::otlp_int(counters.trace_arca_intervals.load(Ordering::Relaxed)),
+                ),
+                KeyValue::new(
+                    "arca_ns",
+                    crate::trace::otlp_int(counters.trace_arca_ns.load(Ordering::Relaxed)),
+                ),
+                KeyValue::new(
+                    "fix_ns",
+                    crate::trace::otlp_int(counters.trace_fix_ns.load(Ordering::Relaxed)),
+                ),
+            ]);
+        }
+        self.trace_spans.lock().unwrap().close();
+    }
     pub(crate) fn initialize_top(&self, node: Id) {
-        self.top
-            .lock()
-            .unwrap()
-            .latest
-            .machines
-            .push(MachineProgress {
-                node: Some(node),
-                runtime: Some(RuntimeStats {
-                    workers: self.settings.workers as u64,
-                    memory_total: self.settings.memory as u64,
-                    ..RuntimeStats::default()
-                }),
-                ..MachineProgress::default()
-            });
+        let mut top = self.top.lock().unwrap();
+        top.machines.push(MachineProgress {
+            node: Some(node),
+            runtime: Some(RuntimeStats {
+                workers: self.settings.workers as u64,
+                memory_total: self.settings.memory as u64,
+                ..RuntimeStats::default()
+            }),
+            ..MachineProgress::default()
+        });
     }
     pub(crate) fn register_counters(&self, offset: usize) {
         if offset != 0
@@ -724,84 +785,16 @@ impl Broker {
     pub(crate) fn top_snapshot(&self) -> TopSnapshot {
         let mut top = self.top.lock().unwrap();
         top.observed = Some(Instant::now());
-        let mut snapshot = top.latest.clone();
-        let direct_pending = top
-            .direct
-            .values()
-            .filter(|(_, row)| row.state == EvaluationState::Pending)
-            .count() as u64;
-        snapshot
-            .tasks
-            .extend(top.direct.values().map(|(started, row)| ActiveEvaluation {
-                elapsed_ns: started.elapsed().as_nanos() as u64,
-                ..row.clone()
-            }));
-        let scheduling = top.scheduling.values().cloned().collect::<Vec<_>>();
-        let activities = top.activities.clone();
+        let mut snapshot = TopSnapshot {
+            machines: top.machines.clone(),
+            tasks: top.spans.tasks().collect(),
+        };
+        let direct_pending = top.spans.pending_requests();
         let counters = self.counters(top.counters);
         if let Some(counters) = counters {
             counters.observed.store(true, Ordering::Relaxed);
         }
         drop(top);
-        snapshot.tasks.retain_mut(|row| {
-            if row.location.is_empty()
-                && row.task.operation == Some(EvaluationOperation::Apply)
-                && let Some((_, update)) = activities.get(&row.task.id)
-            {
-                let Some(update) = update else {
-                    return false;
-                };
-                row.state = update.state;
-                row.memory = update.memory;
-                row.progress = update.progress;
-                row.task.title.clone_from(&update.task.title);
-                row.anonymous &= update.anonymous;
-            }
-            true
-        });
-        let local_applications: BTreeSet<_> = snapshot
-            .tasks
-            .iter()
-            .filter(|row| {
-                row.location.is_empty() && row.task.operation == Some(EvaluationOperation::Apply)
-            })
-            .map(|row| row.task.id)
-            .collect();
-        snapshot
-            .tasks
-            .extend(activities.into_values().filter_map(|(_, task)| {
-                task.filter(|task| !local_applications.contains(&task.task.id))
-            }));
-        if let Some(node) = snapshot.machines.first().and_then(|machine| machine.node) {
-            for activity in scheduling {
-                let parent = EvaluationIdentity {
-                    node,
-                    id: activity.task.id,
-                    operation: EvaluationOperation::Schedule,
-                };
-                let roots: BTreeSet<_> = activity.requests.values().flatten().copied().collect();
-                for row in &mut snapshot.tasks {
-                    if row.node == node
-                        && let Some(operation) = row.task.operation
-                        && roots.contains(&(row.task.id, operation))
-                        && !row.parents.contains(&parent)
-                    {
-                        row.parents.push(parent);
-                    }
-                }
-                snapshot.tasks.push(ActiveEvaluation {
-                    node,
-                    location: Vec::new(),
-                    task: activity.task,
-                    elapsed_ns: activity.started.elapsed().as_nanos() as u64,
-                    state: EvaluationState::Running,
-                    parents: Vec::new(),
-                    progress: None,
-                    anonymous: false,
-                    memory: None,
-                });
-            }
-        }
         if let Some(local) = snapshot
             .machines
             .iter_mut()
@@ -826,25 +819,33 @@ impl Broker {
         }
         snapshot
     }
-    pub(crate) fn activity(&self, sample_ns: u64, id: [u8; 32], task: Option<ActiveEvaluation>) {
-        let Ok(mut top) = self.top.try_lock() else {
-            return;
-        };
-        if top.activity_sample >= sample_ns {
-            return;
-        }
+    pub(crate) fn activity(
+        &self,
+        identity: EvaluationIdentity,
+        sample_ns: u64,
+        task: Option<ActiveEvaluation>,
+    ) {
         let capacity = self.settings.workers.max(1).saturating_mul(2);
-        if !top.activities.contains_key(&id)
-            && top.activities.len() >= capacity
-            && let Some(oldest) = top
-                .activities
-                .iter()
-                .min_by_key(|(_, (sample, _))| *sample)
-                .map(|(id, _)| *id)
-        {
-            top.activities.remove(&oldest);
+        if let Ok(mut top) = self.top.try_lock() {
+            top.spans
+                .activity(identity, sample_ns, task, None, false, capacity);
         }
-        top.activities.insert(id, (sample_ns, task));
+    }
+
+    #[cfg(feature = "tracing")]
+    pub(crate) fn trace_activity(
+        &self,
+        identity: EvaluationIdentity,
+        sample_ns: u64,
+        task: Option<ActiveEvaluation>,
+        cause: Option<EvaluationIdentity>,
+        graph: bool,
+    ) {
+        let capacity = self.settings.workers.max(1).saturating_mul(2);
+        self.trace_spans
+            .lock()
+            .unwrap()
+            .activity(identity, sample_ns, task, cause, graph, capacity);
     }
     pub(crate) fn progress(&self, mut snapshot: EvaluationSnapshot) {
         {
@@ -859,23 +860,24 @@ impl Broker {
             let observed = top
                 .observed
                 .is_some_and(|time| time.elapsed() < Duration::from_secs(5));
-            if time(&snapshot.machines) >= time(&top.latest.machines) {
-                top.latest.machines = snapshot.machines.clone();
+            if time(&snapshot.machines) >= time(&top.machines) {
+                top.machines = snapshot.machines.clone();
+                #[cfg(feature = "tracing")]
+                if let Some(samples) = self.metric_samples.get() {
+                    samples.update(&snapshot.machines);
+                }
                 if let Some(mut tasks) = snapshot.tasks.take() {
                     let sample = time(&snapshot.machines);
-                    top.activity_sample = sample;
-                    top.activities.retain(|_, (updated, _)| *updated > sample);
-                    let local = top.latest.machines.first().and_then(|node| node.node);
+                    let local = top.machines.first().and_then(|node| node.node);
                     tasks.retain(|row| {
                         Some(row.node) != local
                             || row.task.operation != Some(EvaluationOperation::Schedule)
                     });
-                    top.latest.tasks = tasks;
+                    top.spans.replace(sample, tasks);
                 }
             }
             if !observed {
-                top.latest.tasks.clear();
-                top.activities.clear();
+                top.spans.clear_sampled();
                 if let Some(counters) = self.counters(top.counters) {
                     counters.observed.store(false, Ordering::Relaxed);
                 }
@@ -888,83 +890,82 @@ impl Broker {
             }
         }
     }
-    pub(crate) fn step(&self, step: EvaluationStep) {
-        if step.node.is_none() && step.task.operation == Some(EvaluationOperation::Schedule) {
-            let mut top = self.top.lock().unwrap();
-            let id = step.task.id;
-            match step.phase {
-                EvaluationPhase::ScheduleStarted { root } => {
-                    top.scheduling
-                        .entry(id)
-                        .or_insert_with(|| Scheduling {
-                            task: step.task,
-                            started: Instant::now(),
-                            requests: BTreeMap::new(),
-                        })
-                        .requests
-                        .insert(step.sequence, root);
-                }
-                EvaluationPhase::Finished { .. } => {
-                    if let Some(activity) = top.scheduling.get_mut(&id) {
-                        activity.requests.remove(&step.sequence);
-                        if activity.requests.is_empty() {
-                            top.scheduling.remove(&id);
-                        }
-                    }
-                }
-                _ => (),
-            }
-            return;
+    #[cfg(feature = "tracing")]
+    pub(crate) fn trace_delegation(
+        &self,
+        remote: EvaluationIdentity,
+        parent: EvaluationIdentity,
+        started: bool,
+    ) {
+        self.trace_spans
+            .lock()
+            .unwrap()
+            .delegation(remote, parent, started);
+    }
+    #[cfg(feature = "tracing")]
+    pub(crate) fn trace_evaluation_request(
+        &self,
+        node: Id,
+        input: [u8; 32],
+        application: [u8; 32],
+    ) {
+        self.trace_spans
+            .lock()
+            .unwrap()
+            .evaluation_request(node, input, application);
+    }
+    #[cfg(feature = "tracing")]
+    pub(crate) fn trace_dependency(&self, parent: EvaluationIdentity, child: EvaluationIdentity) {
+        self.trace_spans.lock().unwrap().dependency(parent, child);
+    }
+
+    pub(crate) fn step(&self, step: EvaluationStep, _session: &Session) {
+        let request = step.node.is_none()
+            && matches!(
+                step.task.operation,
+                Some(EvaluationOperation::Schedule | EvaluationOperation::Apply)
+            );
+        #[cfg(feature = "tracing")]
+        let trace = _session.trace.as_ref();
+        if request {
+            self.top
+                .lock()
+                .unwrap()
+                .spans
+                .step(_session.node_identity, &step, true);
         }
-        if step.node.is_none() && step.task.operation == Some(EvaluationOperation::Apply) {
-            let mut top = self.top.lock().unwrap();
-            if matches!(step.phase, EvaluationPhase::Finished { .. }) {
-                top.direct.remove(&step.sequence);
-            } else if let Some(node) = top.latest.machines.first().and_then(|machine| machine.node)
-            {
-                let (_, row) = top.direct.entry(step.sequence).or_insert_with(|| {
-                    (
-                        Instant::now(),
-                        ActiveEvaluation {
-                            node,
-                            location: Vec::new(),
-                            task: step.task.clone(),
-                            elapsed_ns: 0,
-                            state: EvaluationState::Running,
-                            parents: Vec::new(),
-                            progress: None,
-                            anonymous: true,
-                            memory: None,
-                        },
-                    )
-                });
-                row.task = step.task;
-                row.anonymous = row.task.name.is_empty()
-                    && row.task.title.is_empty()
-                    && row
-                        .task
-                        .callable
-                        .as_ref()
-                        .is_none_or(|(_, label)| label.is_empty());
-                match step.phase {
-                    EvaluationPhase::Progress { completed, total } => {
-                        row.progress = Some((completed, total));
+        #[cfg(feature = "tracing")]
+        if let Some(trace) = trace {
+            let span =
+                self.trace_spans
+                    .lock()
+                    .unwrap()
+                    .step(_session.node_identity, &step, request);
+            if let Some((span, end)) = span.filter(|(span, _)| !span.is_disabled()) {
+                span.in_scope(|| trace.evaluation(&step));
+                if let EvaluationPhase::Finished { outcome, .. } = step.phase {
+                    use opentelemetry::trace::TraceContextExt;
+                    use tracing_opentelemetry::OpenTelemetrySpanExt;
+                    if matches!(
+                        outcome,
+                        common::protocol::control::EvaluationOutcome::Failed
+                    ) {
+                        span.set_status(opentelemetry::trace::Status::error("evaluation failed"));
                     }
-                    EvaluationPhase::Memory(memory) => {
-                        row.memory = Some(memory);
-                        row.state = match memory {
-                            EvaluationMemory::Pending { .. } => EvaluationState::Pending,
-                            EvaluationMemory::Admitted { .. } => EvaluationState::Running,
-                        };
+                    if end {
+                        span.context().span().end();
                     }
-                    _ => (),
                 }
+            } else if matches!(step.phase, EvaluationPhase::Log(_)) {
+                trace.evaluation(&step);
             }
+        }
+        if !matches!(step.phase, EvaluationPhase::Log(_)) {
             return;
         }
         for peer in self.state.lock().unwrap().peers.values() {
             if peer.observing.load(Ordering::Acquire) {
-                peer.send(Response::Step(step.clone()));
+                peer.send(Response::Step(Box::new(step.clone())));
             }
         }
     }
@@ -1002,8 +1003,15 @@ pub unsafe fn run_owner(kernel: Arc<[u8]>, lock_fd: i32, listen_fd: i32) -> io::
     let settings: Settings = receive(&mut std::io::stdin())?;
     let broker = Arc::new(Broker::new(settings.clone(), listener));
     crate::profiling::set_output(settings.profile.as_ref().map(PathBuf::from));
+    let session = match crate::session::Session::with_broker(broker) {
+        Ok(session) => session,
+        Err(error) => {
+            send(&mut std::io::stdout(), &Response::Error(error.to_string()))?;
+            return Err(error);
+        }
+    };
     let mut runtime =
         crate::runtime::Runtime::new(settings.workers.max(1), settings.memory, kernel);
     send(&mut std::io::stdout(), &Response::Attached)?;
-    Ok(runtime.run_service(settings, broker))
+    Ok(runtime.run_service(settings, session))
 }

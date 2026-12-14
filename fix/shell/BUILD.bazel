@@ -43,5 +43,6 @@ rust_static_library(
         "//arca/user",
         "//fix/handle",
         "//fix/api:types",
+        "//lib/common",
     ],
 )

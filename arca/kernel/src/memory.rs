@@ -102,7 +102,7 @@ fn release_page(bytes: usize) {
     wake_admissions(manager);
 }
 
-fn retain_backing(values: &[crate::prelude::Value], credit: &mut FreeMemory) {
+fn retain_backing(values: &[crate::prelude::Value], credit: &mut FreeMemory) -> bool {
     let mut pages = HashMap::new();
     crate::types::internal::Function::visit_page_allocations(values, &mut |address, size| {
         pages.insert(address, size).is_none()
@@ -118,7 +118,7 @@ fn retain_backing(values: &[crate::prelude::Value], credit: &mut FreeMemory) {
         })
         .collect();
     if pending.is_empty() {
-        return;
+        return true;
     }
 
     let _manager = MANAGER.lock();
@@ -131,13 +131,14 @@ fn retain_backing(values: &[crate::prelude::Value], credit: &mut FreeMemory) {
         bytes += size;
         true
     });
-    credit.0 = credit
-        .0
-        .checked_sub(bytes)
-        .expect("insufficient backing credit");
+    let Some(unused) = credit.0.checked_sub(bytes) else {
+        return false;
+    };
+    credit.0 = unused;
     for &(word, bit, _) in &pending {
         assert_eq!(word.fetch_or(bit, Ordering::Release) & bit, 0);
     }
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -341,7 +342,7 @@ impl Drop for Admission {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct FreeMemory(usize);
 
 impl FreeMemory {
@@ -371,8 +372,15 @@ impl FreeMemory {
     #[inline]
     pub fn transfer_backing(&mut self, value: &crate::prelude::Value) {
         if ACCOUNTING_ENABLED {
-            retain_backing(core::slice::from_ref(value), self);
+            assert!(
+                self.try_transfer_backing(value),
+                "insufficient backing credit"
+            );
         }
+    }
+
+    pub fn try_transfer_backing(&mut self, value: &crate::prelude::Value) -> bool {
+        !ACCOUNTING_ENABLED || retain_backing(core::slice::from_ref(value), self)
     }
 }
 

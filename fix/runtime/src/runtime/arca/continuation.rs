@@ -17,7 +17,15 @@ pub(super) struct CapturedFrame {
     function: Function,
     credit: kernel::memory::FreeMemory,
 }
-type Resumable = (Function, usize, Tree, kernel::memory::Budget);
+type Resumable = (
+    Function,
+    usize,
+    Tree,
+    kernel::memory::Budget,
+    Option<[u8; 32]>,
+);
+
+type ResumedCapture = (Function, Arc<kernel::memory::Admission>, Option<[u8; 32]>);
 
 pub(super) struct Frame {
     pub function: Function,
@@ -31,6 +39,7 @@ pub(super) struct Frame {
 struct CaptureEntry {
     state: Captured<Weak<[ObjectOwner]>>,
     issued_clone: bool,
+    trace_task: Option<[u8; 32]>,
 }
 
 enum AttachmentBacking {
@@ -49,6 +58,7 @@ pub(super) struct Store<S> {
     continuations: KMutex<hashbrown::HashMap<[u8; 32], CaptureEntry>>,
     captures: AtomicUsize,
     capture_backing: AtomicUsize,
+    reclaimed_captures: AtomicUsize,
     elf_loads: AtomicUsize,
     elf_load_ns: core::sync::atomic::AtomicU64,
     kernel_calls: AtomicUsize,
@@ -88,6 +98,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
             continuations: KMutex::new(hashbrown::HashMap::new()),
             captures: AtomicUsize::new(0),
             capture_backing: AtomicUsize::new(0),
+            reclaimed_captures: AtomicUsize::new(0),
             elf_loads: AtomicUsize::new(0),
             elf_load_ns: core::sync::atomic::AtomicU64::new(0),
             kernel_calls: AtomicUsize::new(0),
@@ -107,10 +118,11 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         }
     }
 
-    pub(super) fn capture_profile(&self) -> (usize, usize) {
+    pub(super) fn capture_profile(&self) -> (usize, usize, usize) {
         (
             self.captures.load(Ordering::Relaxed),
             self.capture_backing.load(Ordering::Relaxed),
+            self.reclaimed_captures.load(Ordering::Relaxed),
         )
     }
 
@@ -219,6 +231,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         frame: Frame,
         memory: &mut kernel::memory::Budget,
         private: bool,
+        trace_task: Option<[u8; 32]>,
     ) -> Result<Option<Tree>, StorageError> {
         let Frame {
             mut function,
@@ -229,8 +242,6 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         } = frame;
         #[cfg(not(feature = "no_continuation_serialization"))]
         use fixhandle::accounting::{BUDGET, tree_encoding};
-        #[cfg(feature = "no_continuation_serialization")]
-        let _ = private;
 
         let mut captured_budget = memory.checkpoint();
         captured_budget.release(INVOCATION_COST);
@@ -292,7 +303,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
             records.push((address, backing, length.read(), writable.read()));
         }
         let arena = handles::backing(&mut function, handles::HANDLE_BASE, used);
-        let credit = memory
+        let mut credit = memory
             .retain(captured_budget.used())
             .expect("capture has an admission");
         self.captures.fetch_add(1, Ordering::Relaxed);
@@ -301,6 +312,16 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                 captured_budget.used().saturating_add(metadata_bytes),
                 Ordering::Relaxed,
             );
+            if !private {
+                let checkpoint = Value::Function(function);
+                if credit.try_transfer_backing(&checkpoint) {
+                    credit = kernel::memory::FreeMemory::default();
+                }
+                let Value::Function(checkpoint) = checkpoint else {
+                    unreachable!()
+                };
+                function = checkpoint;
+            }
         }
         #[cfg(not(feature = "no_continuation_serialization"))]
         addresses.push(handles::HANDLE_BASE);
@@ -449,6 +470,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     captured_budget,
                 ),
                 issued_clone: false,
+                trace_task,
             },
         );
         Ok(Some(tree))
@@ -484,6 +506,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                         *reply,
                         *combination,
                         memory.take().unwrap(),
+                        entry.trace_task,
                     )));
                 }
                 captures.remove(key);
@@ -557,6 +580,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                 self.integer(payload[3]) as usize,
                 Tree::try_from(payload[4]).unwrap(),
                 memory,
+                None,
             )))
         }
     }
@@ -582,8 +606,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         tree: Tree,
         resident: &Arc<KMutex<Option<CapturedFrame>>>,
         memory: &mut kernel::memory::Budget,
-    ) -> Result<Option<(Function, Arc<kernel::memory::Admission>)>, kernel::memory::AdmissionError>
-    {
+    ) -> Result<Option<ResumedCapture>, kernel::memory::AdmissionError> {
         let mut captures = self.continuations.lock();
         let key = tree.as_handle().as_bytes();
         let Some(entry) = captures.get(key) else {
@@ -598,8 +621,9 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         };
         let admission = memory.resume_retained(&mut frame.credit)?;
         let frame = resident.take().unwrap();
+        let trace_task = entry.trace_task;
         captures.remove(key);
-        Ok(Some((frame.function, admission)))
+        Ok(Some((frame.function, admission, trace_task)))
     }
 
     pub(super) fn continuation_payload(

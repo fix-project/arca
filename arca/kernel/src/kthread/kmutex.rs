@@ -55,12 +55,15 @@ impl<T: ?Sized> KMutex<T> {
     }
 
     pub fn lock(&self) -> KMutexGuard<'_, T> {
+        if let Some(guard) = self.try_lock() {
+            return guard;
+        }
         loop {
-            if let Some(guard) = self.try_lock() {
-                return guard;
-            }
             if !self.spin() {
                 super::wait_for_mutex(&self.lock, &self.waiters);
+            }
+            if let Some(guard) = self.try_lock() {
+                return guard;
             }
         }
     }

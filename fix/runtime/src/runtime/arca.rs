@@ -28,6 +28,7 @@ mod continuation;
 mod handles;
 mod images;
 mod locals;
+mod trace;
 use continuation::Store;
 use core::sync::atomic::{AtomicUsize, Ordering};
 pub use fixtrust as trust;
@@ -78,6 +79,20 @@ pub struct Advice {
 }
 
 impl Advice {
+    pub(crate) fn trace(&self, events: &mut Vec<common::protocol::control::AdviceEvent>) {
+        if kernel::host::trace_enabled()
+            && events.len() < 128
+            && !self.key.is_empty()
+            && self.key.len() <= 128
+        {
+            events.push(common::protocol::control::AdviceEvent {
+                timestamp_ns: kernel::kvmclock::now().unix_timestamp_nanos() as u64,
+                target: *self.target.as_bytes(),
+                key: self.key.to_vec(),
+                payload: self.payload[..self.payload.len().min(512)].to_vec(),
+            });
+        }
+    }
     pub fn title(&self) -> Option<&str> {
         if self.key != b"fix::title" {
             return None;
@@ -146,8 +161,10 @@ pub(crate) type OwnedExecution = Execution<OwnedValue>;
 pub(crate) fn report_advice_log(key: &[u8], payload: &[u8]) {
     if key == b"fix::log" && !payload.is_empty() {
         kernel::host::os::evaluation_step(EvaluationStep {
+            cause: None,
             node: None,
             sequence: 0,
+            parents: alloc::vec::Vec::new(),
             location: alloc::vec::Vec::new(),
             task: Default::default(),
             phase: EvaluationPhase::Log(
@@ -173,11 +190,15 @@ impl Suspended {
     }
 }
 
+type ApplicationObserver<'a> =
+    dyn FnMut(Option<Tree>, Option<[u8; 32]>, &Arc<kernel::memory::Admission>) + 'a;
+
 struct Invocation {
     runtime_id: usize,
     function: Function,
     combination: Tree,
     application: Option<Thunk>,
+    trace_task: Option<[u8; 32]>,
     privileged: bool,
     pending: Option<(ArcaBlob, usize, Handle)>,
     profiles: Vec<([u8; 32], usize)>,
@@ -225,7 +246,6 @@ pub struct FixOnArca<S = MemoryStorage> {
 const WASM_TRAP_UNREACHABLE: u32 = 5;
 
 type Coordinator<'a> = dyn FnMut(&[u8], &[Handle]) -> CoordinationAction + 'a;
-type ApplicationObserver<'a> = dyn FnMut(Option<Tree>, &Arc<kernel::memory::Admission>) + 'a;
 
 #[derive(Clone, Copy)]
 struct InvokeFlags {
@@ -328,7 +348,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
             .collect()
     }
 
-    pub(crate) fn capture_profile(&self) -> (usize, usize) {
+    pub(crate) fn capture_profile(&self) -> (usize, usize, usize) {
         self.storage.capture_profile()
     }
 
@@ -511,7 +531,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
     pub(crate) fn call_observed(
         &self,
         combination: Tree,
-        on_start: &mut dyn FnMut(Option<Tree>, &Arc<kernel::memory::Admission>),
+        on_start: &mut ApplicationObserver<'_>,
     ) -> Result<Execution, ExecutionError> {
         let owner = self
             .storage
@@ -722,7 +742,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         recovery: Tree,
         evaluated_reply: Tree,
     ) -> Result<Option<Execution<OwnedValue>>, ExecutionError> {
-        self.resume_private_observed(thunk, recovery, evaluated_reply, None)
+        self.resume_private_observed(thunk, recovery, evaluated_reply, None, None)
     }
 
     pub(crate) fn resume_private_observed(
@@ -730,6 +750,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         thunk: Thunk,
         recovery: Tree,
         evaluated_reply: Tree,
+        trace_task: Option<[u8; 32]>,
         on_start: Option<&mut ApplicationObserver<'_>>,
     ) -> Result<Option<OwnedExecution>, ExecutionError> {
         let Some((replay, [limit, continuation, expression])) =
@@ -797,7 +818,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         if let Some(error) = admission_error {
             return Err(ExecutionError::Admission(error));
         }
-        let Some((mut function, admission)) = resumed else {
+        let Some((mut function, admission, resumed_from)) = resumed else {
             return Ok(None);
         };
         memory
@@ -806,7 +827,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         let mut descriptors = DescriptorOwners::default();
         let address = descriptors.write(&mut function, address, reply);
         if let Some(on_start) = on_start {
-            on_start(Some(author), &admission);
+            on_start(Some(author), resumed_from, &admission);
         }
         let execution = self.storage.resume(
             Invocation {
@@ -814,6 +835,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
                 function: function.apply(pack_reference(address)),
                 combination: author,
                 application: Some(replay),
+                trace_task,
                 privileged: false,
                 pending: None,
                 profiles: Vec::new(),
@@ -834,9 +856,10 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         thunk: Thunk,
         recovery: Tree,
         evaluated_reply: Tree,
+        trace_task: Option<[u8; 32]>,
         on_start: Option<&mut ApplicationObserver<'_>>,
     ) -> Result<Option<OwnedExecution>, ExecutionError> {
-        self.resume_private_observed(thunk, recovery, evaluated_reply, on_start)?
+        self.resume_private_observed(thunk, recovery, evaluated_reply, trace_task, on_start)?
             .map(|execution| self.complete_observed(execution, Some(Certification::Think(thunk))))
             .transpose()
     }
@@ -1008,6 +1031,8 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         } = flags;
         let input_combination = combination;
         let application = Some(combination.into_ref().application());
+        let trace_task = (on_start.is_some() && kernel::host::trace_enabled())
+            .then(|| *combination.as_handle().as_bytes());
         let contents = self
             .get_tree(combination)
             .map_err(|_| ExecutionError::InvalidApplication)?;
@@ -1018,7 +1043,9 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
             kernel::memory::Admission::new(limit).map_err(ExecutionError::Admission)?
         });
         let mut owners: Vec<_> = owner.into_iter().collect();
-        let (function, combination, profiles, memory) = match self.callable_target(&contents)? {
+        let (function, combination, profiles, memory, resumed_from) = match self
+            .callable_target(&contents)?
+        {
             CallableTarget::Continuation(tag, payload) => {
                 let prepared = self.continuation(tag, payload, &mut owners, |memory| {
                     memory.enforce(!privileged);
@@ -1033,7 +1060,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     }
                     Ok(true)
                 })?;
-                let Some((mut function, address, author, memory)) = prepared else {
+                let Some((mut function, address, author, memory, resumed_from)) = prepared else {
                     return Ok(self.memory_failure(limit));
                 };
                 let reply = handles::insert(&mut function, address, contents[2]);
@@ -1047,6 +1074,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     author,
                     profiles,
                     memory,
+                    resumed_from,
                 )
             }
             CallableTarget::Runnable(tag, arguments) => {
@@ -1071,6 +1099,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     combination,
                     profiles,
                     memory,
+                    None,
                 )
             }
             CallableTarget::Error(tag) => {
@@ -1085,7 +1114,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                 .as_handle()
                 .same_encoding(input_combination.as_handle()))
             .then_some(combination);
-            on_start(origin, &admission);
+            on_start(origin, resumed_from, &admission);
         }
         self.resume(
             Invocation {
@@ -1093,6 +1122,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                 function,
                 combination,
                 application,
+                trace_task,
                 privileged,
                 pending: None,
                 profiles,
@@ -1232,6 +1262,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
             function: mut f,
             combination,
             application,
+            trace_task,
             privileged,
             mut pending,
             profiles,
@@ -1241,12 +1272,19 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
             mut descriptors,
         } = invocation;
         let profile = self.profile.load(Ordering::Relaxed);
+        let mut execution_trace = trace::Execution::start();
         loop {
             let started = profile.then(kernel::tsc::read);
+            let active = execution_trace
+                .as_ref()
+                .map(|_| kernel::tsc::read().as_nanos() as u64);
             let value = match f.into_inner().force_with_memory(&mut memory) {
                 Ok(value) => value,
                 Err(_) => return self.allocation_failure(&memory),
             };
+            if let Some(active) = active {
+                execution_trace.as_mut().unwrap().add_active(active);
+            }
             self.record_force(started);
             let Value::Function(g) = value else {
                 return Err(ExecutionError::InvalidExecution(
@@ -1407,6 +1445,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                                     function,
                                     combination,
                                     application,
+                                    trace_task,
                                     privileged,
                                     pending,
                                     profiles,
@@ -1488,11 +1527,20 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                         },
                         &mut memory,
                         &*effect == b"eval",
+                        trace_task,
                     )?
                     else {
                         return self.allocation_failure(&memory);
                     };
                     if &*effect == b"eval" {
+                        if kernel::host::trace_enabled() {
+                            kernel::host::os::report_scheduler_trace(
+                                common::protocol::control::EvaluationStatus::EvaluationRequested {
+                                    input: *value.as_bytes(),
+                                    application: *combination.as_handle().as_bytes(),
+                                },
+                            );
+                        }
                         let metadata = Blob::literal(&(memory.limit() as u64).to_le_bytes())
                             .unwrap()
                             .into();

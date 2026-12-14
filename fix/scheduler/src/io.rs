@@ -14,6 +14,18 @@ use core::{
 };
 use fixwasm::{Blob, Error, Value as AsValue, tree};
 
+struct CurrentOperation(Cell<Option<(u64, [u8; 32])>>);
+// The scheduler instance is polled by one kernel thread.
+unsafe impl Sync for CurrentOperation {}
+static CURRENT_OPERATION: CurrentOperation = CurrentOperation(Cell::new(None));
+
+pub(crate) fn with_operation<T>(operation: (u64, [u8; 32]), poll: impl FnOnce() -> T) -> T {
+    let previous = CURRENT_OPERATION.0.replace(Some(operation));
+    let result = poll();
+    CURRENT_OPERATION.0.set(previous);
+    result
+}
+
 /// Access this scheduler instance’s completion registrations.
 #[derive(Default)]
 pub struct Io;
@@ -181,7 +193,19 @@ impl Io {
         on_advice: &mut dyn FnMut(&Advice) -> Result<(), Error>,
     ) -> Result<(u64, Value), Error> {
         let (status, token) = if operation == b"application_start_live" {
-            coordinate(operation, &[capture(effect)?])?
+            let effect = capture(effect)?;
+            if let Some((parent_operation, parent_input)) = CURRENT_OPERATION.0.get() {
+                coordinate(
+                    operation,
+                    &[
+                        effect,
+                        capture(parent_operation)?,
+                        capture(Blob::create(parent_input))?,
+                    ],
+                )?
+            } else {
+                coordinate(operation, &[effect])?
+            }
         } else {
             request(tree![Blob::create(operation), effect])?
         };

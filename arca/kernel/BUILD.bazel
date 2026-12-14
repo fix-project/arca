@@ -3,9 +3,12 @@ load("//build:defs.bzl", "GUEST_ONLY", "kernel_test", "native_archive")
 
 package(default_visibility = ["//visibility:private"])
 
-ACCOUNTING_FEATURES = select({
+KERNEL_FEATURES = select({
         "//build:no_memory_accounting": ["no_memory_accounting"],
         "//conditions:default": [],
+    }) + select({
+        "//build:no_tracing": [],
+        "//conditions:default": ["tracing"],
     })
 
 DEPS = [
@@ -41,7 +44,7 @@ rust_library(
     name = "kernel",
     visibility = ["//visibility:public"],
     srcs = glob(["src/**/*.rs"]),
-    crate_features = ACCOUNTING_FEATURES,
+    crate_features = KERNEL_FEATURES,
     link_deps = [":assembly"],
     proc_macro_deps = PROC_MACROS,
     target_compatible_with = GUEST_ONLY,
@@ -54,7 +57,7 @@ kernel_test(
     image_visibility = ["//tests:__pkg__"],
     image_name = "test_image",
     srcs = glob(["src/**/*.rs"]),
-    crate_features = ACCOUNTING_FEATURES,
+    crate_features = KERNEL_FEATURES,
     crate_name = "kernel",
     crate_root = "src/lib.rs",
     link_deps = [":assembly"],

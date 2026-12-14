@@ -51,6 +51,30 @@ impl log::Log for HostLogger {
 
 pub static HOST: HostLogger = HostLogger;
 
+#[cfg(feature = "tracing")]
+pub fn trace_enabled() -> bool {
+    static ENABLED: common::util::initcell::OnceLock<bool> =
+        common::util::initcell::OnceLock::new();
+    *ENABLED.get_or_init(|| unsafe { crate::io::hypercall0(hypercall::TRACE_ENABLED) != 0 })
+}
+
+#[cfg(not(feature = "tracing"))]
+pub const fn trace_enabled() -> bool {
+    false
+}
+
+#[cfg(feature = "tracing")]
+pub fn trace(source: u64, bytes: &[u8]) {
+    crate::interrupts::critical(|| unsafe {
+        crate::io::hypercall3(
+            hypercall::TRACE,
+            source,
+            crate::vm::ka2pa(bytes.as_ptr()) as u64,
+            bytes.len() as u64,
+        );
+    });
+}
+
 pub fn symname(addr: *const ()) -> Option<(String, usize)> {
     unsafe {
         let mut buffer: Box<[u8]> = Box::new_uninit_slice(1024).assume_init();
@@ -102,6 +126,17 @@ pub mod os {
         Option<KMutex<crate::pipe::HostPipe>>,
     > = common::util::initcell::OnceLock::new();
 
+    static EVALUATION_TRACE: common::util::initcell::OnceLock<
+        Option<KMutex<crate::pipe::HostPipe>>,
+    > = common::util::initcell::OnceLock::new();
+
+    fn evaluation_pipe(request: control::Request) -> Option<KMutex<crate::pipe::HostPipe>> {
+        match crate::pipe::HOST.get().unwrap().request(&request) {
+            control::Response::Pipe(pipe) => Some(KMutex::new(unsafe { super::get_pipe(pipe) })),
+            _ => None,
+        }
+    }
+
     pub fn initialize_evaluation_counters() {
         EVALUATION_COUNTERS.get_or_init(|| {
             use common::protocol::control::Request;
@@ -116,18 +151,10 @@ pub mod os {
                 .request(&Request::EvaluationCounters { offset });
             counters
         });
-        EVALUATION_STATUS.get_or_init(|| {
-            match crate::pipe::HOST
-                .get()
-                .unwrap()
-                .request(&control::Request::EvaluationStatusPipe)
-            {
-                control::Response::Pipe(pipe) => {
-                    Some(KMutex::new(unsafe { super::get_pipe(pipe) }))
-                }
-                _ => None,
-            }
-        });
+        EVALUATION_STATUS.get_or_init(|| evaluation_pipe(control::Request::EvaluationStatusPipe));
+        if super::trace_enabled() {
+            EVALUATION_TRACE.get_or_init(|| evaluation_pipe(control::Request::EvaluationTracePipe));
+        }
     }
 
     pub fn evaluation_counters() -> Option<&'static EvaluationCounters> {
@@ -135,13 +162,36 @@ pub mod os {
     }
 
     pub fn node_identity() -> [u8; 16] {
-        match crate::pipe::HOST
-            .get()
-            .unwrap()
-            .request(&common::protocol::control::Request::NodeIdentity)
-        {
-            common::protocol::control::Response::NodeIdentity(value) => value,
-            _ => panic!("invalid runtime identity response"),
+        runtime_identity().0
+    }
+
+    pub fn hostname() -> &'static str {
+        &runtime_identity().1
+    }
+
+    fn runtime_identity() -> &'static ([u8; 16], alloc::string::String) {
+        static IDENTITY: common::util::initcell::OnceLock<([u8; 16], alloc::string::String)> =
+            common::util::initcell::OnceLock::new();
+        IDENTITY.get_or_init(|| {
+            match crate::pipe::HOST
+                .get()
+                .unwrap()
+                .request(&common::protocol::control::Request::NodeIdentity)
+            {
+                common::protocol::control::Response::NodeIdentity(node, hostname) => {
+                    (node, hostname)
+                }
+                _ => panic!("invalid runtime identity response"),
+            }
+        })
+    }
+
+    pub fn report_peer_hostname(node: [u8; 16], hostname: alloc::string::String) {
+        if super::trace_enabled() {
+            let _ = crate::pipe::HOST
+                .get()
+                .unwrap()
+                .request(&common::protocol::control::Request::PeerHostname { node, hostname });
         }
     }
     pub fn cpu_time() -> Option<u64> {
@@ -197,16 +247,51 @@ pub mod os {
     pub fn report_activity(
         sample_ns: u64,
         id: [u8; 32],
+        operation: control::EvaluationOperation,
+        cause: Option<control::EvaluationIdentity>,
+        graph: bool,
         task: Option<common::protocol::control::ActiveEvaluation>,
     ) {
-        if let Some(Some(pipe)) = EVALUATION_STATUS.get()
+        let message = control::EvaluationStatus::Activity {
+            sample_ns,
+            id,
+            operation,
+            cause,
+            graph,
+            task: task.map(Box::new),
+        };
+        if let Some(Some(pipe)) = EVALUATION_TRACE.get()
             && let Some(mut pipe) = pipe.try_lock()
         {
-            pipe.try_send(&control::EvaluationStatus::Activity {
-                sample_ns,
-                id,
-                task: task.map(Box::new),
-            });
+            pipe.try_send(&message);
+        }
+        if !graph
+            && evaluation_counters()
+                .is_some_and(|c| c.observed.load(core::sync::atomic::Ordering::Relaxed))
+            && let Some(Some(pipe)) = EVALUATION_STATUS.get()
+            && let Some(mut pipe) = pipe.try_lock()
+        {
+            pipe.try_send(&message);
+        }
+    }
+
+    pub fn report_trace_delegation(
+        remote: control::EvaluationIdentity,
+        parent: control::EvaluationIdentity,
+        started: bool,
+    ) {
+        report_scheduler_trace(control::EvaluationStatus::TraceDelegation {
+            remote,
+            parent,
+            started,
+        });
+    }
+
+    pub fn report_scheduler_trace(record: control::EvaluationStatus) {
+        if let Some(Some(pipe)) = EVALUATION_TRACE.get()
+            && let Some(mut pipe) = pipe.try_lock()
+        {
+            pipe.try_send(&record);
         }
     }
 

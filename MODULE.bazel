@@ -98,6 +98,14 @@ crate.from_cargo(
 )
 use_repo(crate, "crates")
 
+crate.from_cargo(
+    name = "tui_crates",
+    cargo_lockfile = "//third_party/rust/tui:Cargo.lock",
+    manifests = ["//third_party/rust/tui:Cargo.toml"],
+    supported_platform_triples = ["x86_64-unknown-linux-gnu"],
+)
+use_repo(crate, "tui_crates")
+
 # Keep RustPython's std features out of the freestanding Fix dependencies.
 crate.annotation_select(
     crate = "getrandom",

@@ -516,6 +516,7 @@ impl Saver {
 #[derive(Clone, Copy)]
 struct ApplicationRequest {
     id: usize,
+    cause: Option<EvaluationIdentity>,
     live_advice: bool,
     enqueued: Duration,
     requested: Option<u64>,
@@ -603,6 +604,7 @@ type TaskKey = ([u8; 32], Option<EvaluationOperation>);
 #[derive(Clone)]
 struct ActiveTask {
     progress: EvaluationTask,
+    cause: Option<EvaluationIdentity>,
     started: Duration,
     announced: bool,
     named: bool,
@@ -610,6 +612,7 @@ struct ActiveTask {
     memory: Option<EvaluationMemory>,
     admission: Option<alloc::sync::Weak<kernel::memory::Admission>>,
     application: Option<Tree>,
+    issued_advice: Vec<common::protocol::control::AdviceEvent>,
 }
 
 #[derive(Clone)]
@@ -626,6 +629,7 @@ impl ActiveTask {
     fn new(progress: EvaluationTask) -> Self {
         Self {
             progress,
+            cause: None,
             started: kernel::tsc::read(),
             announced: false,
             named: false,
@@ -633,13 +637,14 @@ impl ActiveTask {
             memory: None,
             admission: None,
             application: None,
+            issued_advice: Vec::new(),
         }
     }
 
     fn announce(&mut self, shared: &Shared) {
         self.announced = true;
         self.started = kernel::tsc::read();
-        shared.task_event(self.progress.clone(), EvaluationPhase::Started);
+        shared.task_event(self.progress.clone(), EvaluationPhase::Started, self.cause);
     }
 }
 
@@ -747,6 +752,25 @@ struct EffectStats {
 }
 
 impl Shared {
+    fn delegation_parents(
+        delegations: &BTreeMap<EvaluationIdentity, BTreeMap<EvaluationIdentity, usize>>,
+        node: [u8; 16],
+        task: &EvaluationTask,
+        parents: &mut Vec<EvaluationIdentity>,
+    ) {
+        if let Some(operation) = task.operation
+            && let Some(delegated) = delegations.get(&EvaluationIdentity {
+                node,
+                id: task.id,
+                operation,
+            })
+        {
+            parents.extend(delegated.keys().copied());
+            parents.sort_unstable();
+            parents.dedup();
+        }
+    }
+
     fn label(&self, mut name: [u8; 32]) -> Option<&str> {
         name[31] &= 0xe0;
         self.labels.iter().find_map(|&(mut label, ref text)| {
@@ -771,14 +795,31 @@ impl Shared {
         kernel::host::os::evaluation_step(step);
     }
 
-    fn task_event(&self, task: EvaluationTask, phase: EvaluationPhase) {
+    fn task_event(
+        &self,
+        task: EvaluationTask,
+        phase: EvaluationPhase,
+        cause: Option<EvaluationIdentity>,
+    ) {
         self.record_step(EvaluationStep {
             node: None,
             sequence: 0,
+            cause,
+            parents: Vec::new(),
             location: Vec::new(),
             task,
             phase,
         });
+    }
+
+    fn report_checkpoint_profile(&self, (captures, backing, reclaimed): (usize, usize, usize)) {
+        self.task_event(
+            EvaluationTask::default(),
+            EvaluationPhase::Log(alloc::format!(
+                "profile continuations: {captures} session captures, {backing} backing bytes transferred, {reclaimed} reclaimed"
+            )),
+            None,
+        );
     }
 
     fn start_task(&self, task: EvaluationTask, named: bool) {
@@ -809,9 +850,12 @@ impl Shared {
             })
         });
         if task.progress.title != title {
-            self.end_task(task.clone(), EvaluationOutcome::Completed, None);
             task.progress.title = title.into();
-            task.announce(self);
+            if task.announced {
+                self.task_event(task.progress.clone(), EvaluationPhase::Started, task.cause);
+            } else {
+                task.announce(self);
+            }
         }
     }
 
@@ -823,6 +867,15 @@ impl Shared {
             .cloned();
         if let Some(title) = title {
             self.application_title(input, &title);
+            if kernel::host::trace_enabled() {
+                self.update_task(input, EvaluationOperation::Apply, |task| {
+                    task.progress.record_advice(
+                        b"fix::title",
+                        title.as_bytes(),
+                        *origin.as_handle().as_bytes(),
+                    );
+                });
+            }
         }
     }
 
@@ -849,8 +902,28 @@ impl Shared {
         update(task);
     }
 
-    fn report_application(&self, input: Handle) {
-        if !Self::observing_top() {
+    fn describe_application(
+        &self,
+        runtime: &FixOnArca<impl Storage + AsRef<MemoryStorage>>,
+        active: &ActiveTask,
+    ) -> EvaluationTask {
+        let mut task = active.progress.clone();
+        task.callable = active
+            .application
+            .and_then(|application| runtime.application_callable(application))
+            .map(|callable| {
+                let id = *callable.as_bytes();
+                (id, self.label(id).unwrap_or_default().into())
+            });
+        task
+    }
+
+    fn report_application(
+        &self,
+        runtime: &FixOnArca<impl Storage + AsRef<MemoryStorage>>,
+        input: Handle,
+    ) {
+        if !Self::observing_top() && !kernel::host::trace_enabled() {
             return;
         }
         let id = *input.as_bytes();
@@ -864,11 +937,14 @@ impl Shared {
             kernel::host::os::report_activity(
                 now.as_nanos() as u64,
                 id,
+                EvaluationOperation::Apply,
+                task.cause,
+                false,
                 Some(ActiveEvaluation {
                     node: self.node_identity,
                     location: Vec::new(),
                     anonymous: !task.named && task.progress.title.is_empty(),
-                    task: task.progress,
+                    task: self.describe_application(runtime, &task),
                     elapsed_ns: now.saturating_sub(task.started).as_nanos() as u64,
                     state: EvaluationState::Running,
                     parents: Vec::new(),
@@ -898,8 +974,9 @@ impl Shared {
         }
     }
 
-    fn end_task(&self, task: ActiveTask, outcome: EvaluationOutcome, bytes: Option<u64>) {
-        if task.announced {
+    fn end_task(&self, mut task: ActiveTask, outcome: EvaluationOutcome, bytes: Option<u64>) {
+        if task.announced || !task.progress.advice.is_empty() || !task.issued_advice.is_empty() {
+            task.progress.issued_advice = task.issued_advice;
             self.task_event(
                 task.progress,
                 EvaluationPhase::Finished {
@@ -907,6 +984,7 @@ impl Shared {
                     outcome,
                     bytes,
                 },
+                task.cause,
             );
         }
     }
@@ -914,14 +992,20 @@ impl Shared {
     fn finish_task(&self, key: TaskKey, outcome: EvaluationOutcome) {
         let task = self.advised.lock().remove(&key);
         if let Some(task) = task {
-            if task.admission.is_some() && Self::observing_top() {
+            let report = key.1.filter(|_| {
+                task.admission.is_some() && (Self::observing_top() || kernel::host::trace_enabled())
+            });
+            self.end_task(task, outcome, None);
+            if let Some(operation) = report {
                 kernel::host::os::report_activity(
                     kernel::tsc::read().as_nanos() as u64,
                     key.0,
+                    operation,
+                    None,
+                    false,
                     None,
                 );
             }
-            self.end_task(task, outcome, None);
         }
     }
 
@@ -931,17 +1015,7 @@ impl Shared {
         now: Duration,
     ) -> Vec<ActiveEvaluation> {
         let elapsed = |since| now.saturating_sub(since).as_nanos() as u64;
-        let describe = |active: &ActiveTask| {
-            let mut task = active.progress.clone();
-            task.callable = active
-                .application
-                .and_then(|application| runtime.application_callable(application))
-                .map(|callable| {
-                    let id = *callable.as_bytes();
-                    (id, self.label(id).unwrap_or_default().into())
-                });
-            task
-        };
+        let describe = |active: &ActiveTask| self.describe_application(runtime, active);
         let active = |task: EvaluationTask, since, state, parents, units, named: bool, memory| {
             ActiveEvaluation {
                 node: self.node_identity,
@@ -1182,17 +1256,12 @@ impl Shared {
                         .filter(|task| task.node == node)
                         .cloned()
                         .map(|mut row| {
-                            if let Some(operation) = row.task.operation
-                                && let Some(parents) = delegations.get(&EvaluationIdentity {
-                                    node,
-                                    id: row.task.id,
-                                    operation,
-                                })
-                            {
-                                row.parents.extend(parents.keys().copied());
-                                row.parents.sort_unstable();
-                                row.parents.dedup();
-                            }
+                            Self::delegation_parents(
+                                &delegations,
+                                node,
+                                &row.task,
+                                &mut row.parents,
+                            );
                             row
                         }),
                 );
@@ -1216,19 +1285,26 @@ impl Shared {
 
     fn application_started(
         &self,
+        runtime: &FixOnArca<impl Storage + AsRef<MemoryStorage>>,
         input: Handle,
         origin: Option<Tree>,
+        resumed_from: Option<[u8; 32]>,
         admission: &Arc<kernel::memory::Admission>,
+        cause: Option<EvaluationIdentity>,
     ) {
-        if let Some(origin) = origin {
-            self.resume_title(input, origin);
-        }
         self.update_task(input, EvaluationOperation::Apply, |task| {
+            task.cause = cause.filter(|cause| {
+                cause.operation != EvaluationOperation::Apply || &cause.id != input.as_bytes()
+            });
             task.memory = Some(admitted_memory(admission.usage()));
             task.admission = Some(Arc::downgrade(admission));
             task.application = origin.or_else(|| Tree::try_from(input).ok());
+            task.progress.resumed_from = resumed_from;
         });
-        self.report_application(input);
+        if let Some(origin) = origin {
+            self.resume_title(input, origin);
+        }
+        self.report_application(runtime, input);
     }
     // needed to signal this whole run is completed
     fn stopped(&self) -> bool {
@@ -1581,12 +1657,13 @@ fn start_with_session<
         let profile = profile.lock();
         let total: u64 = profile.values().map(|entry| entry.calls).sum();
         let claims = profile.get(b"storage_claims".as_slice());
-        let (captures, capture_backing) = runtime.capture_profile();
-        let (initial_captures, initial_backing) = initial_captures.unwrap();
+        let (captures, capture_backing, reclaimed) = runtime.capture_profile();
+        let (initial_captures, initial_backing, initial_reclaimed) = initial_captures.unwrap();
         kernel::println!(
-            "profile continuations: {} captures, {} backing bytes transferred",
+            "profile continuations: {} captures, {} backing bytes transferred, {} reclaimed",
             captures - initial_captures,
             capture_backing - initial_backing,
+            reclaimed - initial_reclaimed,
         );
         let (loads, load_ns) = runtime.elf_loads();
         let (initial_loads, initial_ns) = initial_elf_loads.unwrap();
@@ -1774,7 +1851,7 @@ fn handle_async_task<
 ) -> Result<(u64, OwnedValue), &'static str> {
     let storage = runtime.storage();
     Ok(match (name, args) {
-        (name @ (b"application_start" | b"application_start_live"), [effect]) => {
+        (name @ (b"application_start" | b"application_start_live"), [effect, parent @ ..]) => {
             if shared.executed.is_empty() {
                 return Err(
                     "local application execution is disabled (jobs=0); configure a reachable execution remote and a distributed scheduler",
@@ -1796,6 +1873,26 @@ fn handle_async_task<
                 b"callable_think_private" => b"callable_think_private",
                 _ => return Err("invalid invocation operation"),
             };
+            let cause = match parent {
+                [] => None,
+                [operation, input] => {
+                    let operation = evaluation_operation(storage, *operation)
+                        .map_err(|_| "invalid invocation parent operation")?;
+                    let input = Blob::try_from(*input).map_err(|_| "invalid invocation parent")?;
+                    let input = storage
+                        .get_blob(input)
+                        .map_err(|_| "missing invocation parent")?;
+                    Some(EvaluationIdentity {
+                        node: shared.node_identity,
+                        id: input
+                            .as_ref()
+                            .try_into()
+                            .map_err(|_| "invalid invocation parent name")?,
+                        operation,
+                    })
+                }
+                _ => return Err("invalid invocation parent"),
+            };
             let argument = runtime
                 .own(*argument)
                 .map_err(|_| "missing application data")?;
@@ -1804,6 +1901,7 @@ fn handle_async_task<
             shared.applications.push(
                 ApplicationRequest {
                     id,
+                    cause,
                     live_advice: name == b"application_start_live",
                     enqueued: kernel::tsc::read(),
                     requested: application_limit(storage, argument.handle()),
@@ -1968,9 +2066,18 @@ fn handle_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
         (operation @ (b"callable_run" | b"callable_apply"), [value]) => {
             let certify = operation == b"callable_apply";
             let combination = value_combination(*value)?;
-            let mut on_start = |origin, admission: &Arc<kernel::memory::Admission>| {
-                shared.application_started(*value, origin, admission)
-            };
+            let cause = request.as_ref().and_then(|(request, _)| request.cause);
+            let mut on_start =
+                |origin, resumed_from, admission: &Arc<kernel::memory::Admission>| {
+                    shared.application_started(
+                        runtime,
+                        *value,
+                        origin,
+                        resumed_from,
+                        admission,
+                        cause,
+                    )
+                };
             let report = |execution, request| {
                 observed_reply(runtime, shared, worker, *value, execution, request)
                     .map_err(Into::into)
@@ -1999,13 +2106,35 @@ fn handle_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
             let thunk = Thunk::try_from(*thunk).map_err(|_| Error::Invalid)?;
             let recovery = Tree::try_from(*recovery).map_err(|_| Error::Invalid)?;
             let reply = Tree::try_from(*reply).map_err(|_| Error::Invalid)?;
-            let mut on_start = |origin, admission: &Arc<kernel::memory::Admission>| {
-                shared.application_started(*arguments, origin, admission)
-            };
+            let cause = request.as_ref().and_then(|(request, _)| request.cause);
+            let mut on_start =
+                |origin, resumed_from, admission: &Arc<kernel::memory::Admission>| {
+                    shared.application_started(
+                        runtime,
+                        *arguments,
+                        origin,
+                        resumed_from,
+                        admission,
+                        cause,
+                    )
+                };
+            let trace_task = kernel::host::trace_enabled().then(|| *arguments.as_bytes());
             let execution = if operation == b"callable_think_private" {
-                runtime.think_private_application(thunk, recovery, reply, Some(&mut on_start))
+                runtime.think_private_application(
+                    thunk,
+                    recovery,
+                    reply,
+                    trace_task,
+                    Some(&mut on_start),
+                )
             } else {
-                runtime.resume_private_observed(thunk, recovery, reply, Some(&mut on_start))
+                runtime.resume_private_observed(
+                    thunk,
+                    recovery,
+                    reply,
+                    trace_task,
+                    Some(&mut on_start),
+                )
             };
             let execution = match execution {
                 Ok(Some(execution)) => Ok(execution),
@@ -2165,6 +2294,7 @@ fn observed_reply<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                 }
                 shared.update_task(task, EvaluationOperation::Apply, |task| {
                     task.memory = Some(admitted_memory(suspended.admission_usage()));
+                    event.trace(&mut task.issued_advice);
                 });
                 if event.key == b"fix::log" && !event.payload.is_empty() {
                     shared.task_event(
@@ -2172,6 +2302,7 @@ fn observed_reply<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                         EvaluationPhase::Log(
                             alloc::string::String::from_utf8_lossy(&event.payload).into_owned(),
                         ),
+                        None,
                     );
                 }
                 if matches!(event.key.as_slice(), b"fix::title" | b"fix::progress")
@@ -2188,7 +2319,7 @@ fn observed_reply<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                             task.units = Some(units);
                         });
                     }
-                    shared.report_application(task);
+                    shared.report_application(runtime, task);
                 }
                 if let Some(request) = request.filter(|request| request.live_advice) {
                     let pending = shared.pending_effects.lock();
@@ -2217,13 +2348,7 @@ fn observed_reply<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                     EvaluationOutcome::Stopped,
                 );
                 if shared.profile.is_some() {
-                    let (captures, backing) = runtime.capture_profile();
-                    shared.task_event(
-                        EvaluationTask::default(),
-                        EvaluationPhase::Log(alloc::format!(
-                            "profile continuations: {captures} session captures, {backing} backing bytes transferred"
-                        )),
-                    );
+                    shared.report_checkpoint_profile(runtime.capture_profile());
                 }
                 let required = storage.add_blob(&(error.required as u64).to_le_bytes());
                 let available = storage.add_blob(&(error.available as u64).to_le_bytes());
@@ -2445,6 +2570,7 @@ fn execute_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
         (b"evaluation_graph", [input, operation, phase, parent, parent_operation]) => {
             let id = *input.as_bytes();
             let operation = evaluation_operation(storage, *operation)?;
+            let trace = kernel::host::trace_enabled();
             let parent = if unsigned(storage, *parent_operation)? == 0 {
                 None
             } else {
@@ -2456,14 +2582,24 @@ fn execute_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
             };
             let mut graph = shared.graph.lock();
             let key = (id, operation);
-            let was_pending = graph
-                .get(&key)
-                .is_some_and(|row| row.state == EvaluationState::Pending);
+            let previous = graph.get(&key).map(|row| row.state);
+            let was_pending = previous == Some(EvaluationState::Pending);
             let state = match unsigned(storage, *phase)? {
                 0 => {
-                    graph.remove(&key);
+                    let removed = graph.remove(&key).is_some();
                     if was_pending {
                         update_queue_counter(1, false);
+                    }
+                    drop(graph);
+                    if trace && removed {
+                        kernel::host::os::report_activity(
+                            kernel::tsc::read().as_nanos() as u64,
+                            id,
+                            operation,
+                            None,
+                            true,
+                            None,
+                        );
                     }
                     return Ok(OwnedValue::literal(&0u64.to_le_bytes()));
                 }
@@ -2502,10 +2638,50 @@ fn execute_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
             } else {
                 graph.get_mut(&key)
             };
-            if let Some((row, parent)) = row.zip(parent)
-                && (parent.id, parent.operation) != key
-            {
-                row.parents.insert(parent);
+            if let Some(row) = row {
+                let new_parent = parent.is_some_and(|parent| {
+                    (parent.id, parent.operation) != key && row.parents.insert(parent)
+                });
+                let queue_changed = was_pending != (row.state == EvaluationState::Pending);
+                if trace && (previous.is_none() || new_parent || queue_changed) {
+                    let now = kernel::tsc::read();
+                    let activity = ActiveEvaluation {
+                        node: shared.node_identity,
+                        location: Vec::new(),
+                        task: row.task.clone(),
+                        elapsed_ns: now.saturating_sub(row.since).as_nanos() as u64,
+                        state: row.state,
+                        parents: row.parents.iter().copied().collect(),
+                        progress: None,
+                        anonymous: !row.named,
+                        memory: row
+                            .requested
+                            .filter(|_| row.state == EvaluationState::Pending)
+                            .map(|requested| EvaluationMemory::Pending { requested }),
+                    };
+                    drop(graph);
+                    let cause = parent.filter(|_| previous.is_none());
+                    kernel::host::os::report_activity(
+                        now.as_nanos() as u64,
+                        id,
+                        operation,
+                        cause,
+                        true,
+                        Some(activity),
+                    );
+                }
+            } else if trace && let Some(parent) = parent {
+                drop(graph);
+                kernel::host::os::report_scheduler_trace(
+                    common::protocol::control::EvaluationStatus::EvaluationDependency {
+                        parent,
+                        child: EvaluationIdentity {
+                            node: shared.node_identity,
+                            id,
+                            operation,
+                        },
+                    },
+                );
             }
             Ok(number(0))
         }
@@ -2534,22 +2710,32 @@ fn execute_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                 operation,
             };
             let mut delegations = shared.delegations.lock();
-            if name == b"evaluation_delegate" {
-                *delegations
+            let change = if name == b"evaluation_delegate" {
+                let count = delegations
                     .entry(remote)
                     .or_default()
                     .entry(parent)
-                    .or_default() += 1;
+                    .or_default();
+                *count += 1;
+                (*count == 1).then_some(true)
             } else if let Some(parents) = delegations.get_mut(&remote)
                 && let Some(count) = parents.get_mut(&parent)
             {
                 *count -= 1;
-                if *count == 0 {
+                let finished = *count == 0;
+                if finished {
                     parents.remove(&parent);
                 }
                 if parents.is_empty() {
                     delegations.remove(&remote);
                 }
+                finished.then_some(false)
+            } else {
+                None
+            };
+            drop(delegations);
+            if let Some(started) = change {
+                kernel::host::os::report_trace_delegation(remote, parent, started);
             }
             Ok(number(0))
         }
@@ -2715,6 +2901,14 @@ fn execute_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                     core::iter::once(location.as_str())
                         .chain(step.location.iter().map(alloc::string::String::as_str)),
                 );
+                if let Some(node) = step.node {
+                    Shared::delegation_parents(
+                        &shared.delegations.lock(),
+                        node,
+                        &step.task,
+                        &mut step.parents,
+                    );
+                }
                 shared.record_step(step);
             }
             {
@@ -2836,11 +3030,20 @@ fn execute_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                 .information(0, 0)
                 .map_err(TaskError::Message)?;
             let inventory = fixremote::protocol::Inventory {
+                hostname: kernel::host::os::hostname().into(),
                 data: information.data,
                 results: information.results,
             };
             let bytes = postcard::to_allocvec(&inventory).map_err(|_| Error::Invalid)?;
             Ok(storage.add_blob(&bytes).into())
+        }
+        (b"remote_hostname", [node, hostname]) => {
+            let node = storage
+                .get_blob(Blob::try_from(*node).map_err(|_| Error::Invalid)?)
+                .map_err(|_| Error::Invalid)?;
+            let node = node.as_ref().try_into().map_err(|_| Error::Invalid)?;
+            kernel::host::os::report_peer_hostname(node, text(storage, *hostname)?);
+            Ok(number(0))
         }
         (b"remote_coupon", [request]) => {
             use fixremote::protocol::{CouponOffer, Task};
@@ -3121,6 +3324,9 @@ fn execute_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                 )),
             };
             let id = integer(storage, *id)?;
+            if shared.profile.is_some() {
+                shared.report_checkpoint_profile(runtime.capture_profile());
+            }
             let checkpoint = shared.saver.checkpoint();
             let session = session.clone();
             let saver = shared.saver.clone();

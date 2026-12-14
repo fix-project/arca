@@ -125,6 +125,7 @@ pub mod advice {
     pub const PROGRESS: &str = "fix::progress";
     pub const CANONICALIZE: &str = "fix::canonicalize";
     pub const LOG: &str = "fix::log";
+    pub const TRACE: &str = "fix::trace";
 }
 
 /// Completes the invocation with `value` without running destructors.

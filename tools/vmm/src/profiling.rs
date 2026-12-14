@@ -133,7 +133,7 @@ pub(crate) struct Recorder {
     dropped: usize,
 }
 
-fn clock() -> u64 {
+pub(crate) fn clock() -> u64 {
     let mut value: libc::timespec = unsafe { core::mem::zeroed() };
     assert_eq!(
         unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut value) },

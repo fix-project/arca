@@ -1,5 +1,5 @@
 extern crate alloc;
-use alloc::{string::String, vec::Vec};
+use alloc::{boxed::Box, string::String, vec::Vec};
 use serde::{Deserialize, Serialize};
 
 pub type Id = [u8; 16];
@@ -13,6 +13,14 @@ pub struct Settings {
     pub scheduler: String,
     pub arguments: Vec<String>,
     pub profile: Option<String>,
+    pub trace_file: Option<String>,
+    pub telemetry: Option<String>,
+}
+
+impl Settings {
+    pub fn recording_trace(&self) -> bool {
+        self.trace_file.is_some() || self.telemetry.is_some()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -28,6 +36,7 @@ pub enum Request {
         request: u64,
         arguments: Vec<String>,
         stdio: bool,
+        trace_invocation: Option<String>,
     },
     Compatible(Settings),
     Status,
@@ -51,7 +60,7 @@ pub enum Response {
         output: Vec<u8>,
     },
     Progress(super::control::EvaluationSnapshot),
-    Step(super::control::EvaluationStep),
+    Step(Box<super::control::EvaluationStep>),
     Diagnostic(Vec<u8>),
     Status(super::control::TopSnapshot),
 }

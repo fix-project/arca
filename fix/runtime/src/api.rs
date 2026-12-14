@@ -30,6 +30,7 @@ pub struct Backend {
     remotes: Arc<fixremote::Config>,
     session: Option<Arc<crate::session::Scheduler>>,
     stdio: Option<u64>,
+    command: Option<(common::protocol::session::Id, u64)>,
 }
 
 impl Backend {
@@ -42,6 +43,7 @@ impl Backend {
             remotes: Arc::new(fixremote::Config::default()),
             session: None,
             stdio: None,
+            command: None,
         }
     }
 
@@ -49,9 +51,11 @@ impl Backend {
         mut self,
         session: Option<Arc<crate::session::Scheduler>>,
         stdio: Option<u64>,
+        command: Option<(common::protocol::session::Id, u64)>,
     ) -> Self {
         self.session = session;
         self.stdio = stdio;
+        self.command = command;
         self
     }
 
@@ -184,8 +188,10 @@ impl Backend {
         };
         let report = |task: &EvaluationTask, phase| {
             kernel::host::os::evaluation_step(EvaluationStep {
+                cause: None,
                 node: None,
                 sequence,
+                parents: Vec::new(),
                 location: Vec::new(),
                 task: task.clone(),
                 phase,
@@ -201,35 +207,38 @@ impl Backend {
         }
         let counters = kernel::host::os::evaluation_counters();
         let mut memory = None;
-        let mut execution = self
-            .runtime
-            .call_observed(combination, &mut |origin, admission| {
-                if let Some(counters) = counters {
-                    counters.busy.fetch_add(1, Ordering::Relaxed);
-                }
-                task.callable = self
-                    .runtime
-                    .application_callable(origin.unwrap_or(combination))
-                    .map(|callable| {
-                        let id = *callable.as_bytes();
-                        let label = labels
-                            .iter()
-                            .find_map(|(name, label)| {
-                                (name[..31] == id[..31] && name[31] & 0xe0 == id[31] & 0xe0)
-                                    .then(|| label.clone())
-                            })
-                            .unwrap_or_default();
-                        (id, label)
-                    });
-                let admitted = admitted_memory(admission.usage());
-                memory = Some(admitted);
-                report(&task, EvaluationPhase::Memory(admitted));
-            });
+        let mut execution =
+            self.runtime
+                .call_observed(combination, &mut |origin, resumed_from, admission| {
+                    if let Some(counters) = counters {
+                        counters.busy.fetch_add(1, Ordering::Relaxed);
+                    }
+                    task.callable = self
+                        .runtime
+                        .application_callable(origin.unwrap_or(combination))
+                        .map(|callable| {
+                            let id = *callable.as_bytes();
+                            let label = labels
+                                .iter()
+                                .find_map(|(name, label)| {
+                                    (name[..31] == id[..31] && name[31] & 0xe0 == id[31] & 0xe0)
+                                        .then(|| label.clone())
+                                })
+                                .unwrap_or_default();
+                            (id, label)
+                        });
+                    task.resumed_from = resumed_from;
+                    let admitted = admitted_memory(admission.usage());
+                    memory = Some(admitted);
+                    report(&task, EvaluationPhase::Memory(admitted));
+                });
+        let mut issued_advice = Vec::new();
         let result = loop {
             match execution {
                 Ok(Execution::Complete(value)) => break Ok(value),
                 Err(error) => break Err(error),
                 Ok(Execution::Advice { event, suspended }) => {
+                    event.trace(&mut issued_advice);
                     let admitted = admitted_memory(suspended.admission_usage());
                     if memory != Some(admitted) {
                         memory = Some(admitted);
@@ -262,6 +271,7 @@ impl Backend {
         {
             counters.busy.fetch_sub(1, Ordering::Relaxed);
         }
+        task.issued_advice = issued_advice;
         report(
             &task,
             EvaluationPhase::Finished {
@@ -301,8 +311,11 @@ impl Backend {
                     todos,
                     remotes: self.remotes.clone(),
                 },
-                self.profile,
-                self.stdio,
+                crate::session::ExecuteOptions {
+                    profile: self.profile,
+                    stdio: self.stdio,
+                    command: self.command,
+                },
             );
         }
         let report = crate::user_scheduler_driver::start_profiled(

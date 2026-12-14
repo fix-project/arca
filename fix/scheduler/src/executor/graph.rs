@@ -123,7 +123,7 @@ impl Graph {
         poll_fn(|cx| {
             self.poll_state(node, BLOCKED, RUNNING, GraphPhase::Running);
             let previous = self.current.replace(Some(node.clone()));
-            let result = future.as_mut().poll(cx);
+            let result = crate::io::with_operation(node.key, || future.as_mut().poll(cx));
             self.current.replace(previous);
             if result.is_pending() {
                 self.poll_state(node, RUNNING, BLOCKED, GraphPhase::Blocked);
@@ -140,6 +140,7 @@ impl Graph {
         evaluate: impl Future<Output = Result<Value, Error>>,
     ) -> Result<Value, Error> {
         if let Some(result) = self.completed(node)? {
+            self.dependency(node);
             return Ok(result);
         }
         if self.executing.borrow().as_ref() == Some(node) {
@@ -199,6 +200,7 @@ impl Graph {
 
     pub(crate) async fn defer_detailed(&self, node: &Node) -> Result<Value, Failure> {
         if let Some(result) = self.completed.borrow().get(&node.key).cloned() {
+            self.dependency(node);
             return result;
         }
         self.submit(node)?;
@@ -221,7 +223,7 @@ impl Graph {
             poll_fn(|cx| {
                 self.poll_state(&node, BLOCKED, RUNNING, GraphPhase::Running);
                 let previous = self.executing.replace(Some(node.clone()));
-                let result = future.as_mut().poll(cx);
+                let result = crate::io::with_operation(node.key, || future.as_mut().poll(cx));
                 self.executing.replace(previous);
                 if result.is_pending() {
                     self.poll_state(&node, RUNNING, BLOCKED, GraphPhase::Blocked);
@@ -294,10 +296,14 @@ impl Graph {
             .map_err(|failure| self.propagate(failure))
     }
 
-    async fn wait_detailed(&self, request: &Node) -> Result<Value, Failure> {
+    fn dependency(&self, request: &Node) {
         if let Some(parent) = self.dependency_parent(request) {
             progress::graph(request, GraphPhase::Dependency, Some(&parent));
         }
+    }
+
+    async fn wait_detailed(&self, request: &Node) -> Result<Value, Failure> {
+        self.dependency(request);
         let registration = Waiting {
             graph: self,
             node: request.clone(),

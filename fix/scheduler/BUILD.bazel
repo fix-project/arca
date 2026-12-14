@@ -17,7 +17,7 @@ rust_test(
     name = "distributed_test",
     srcs = ["tests/distributed.rs"],
     edition = "2024",
-    deps = ["//fix/handle", "//fix/repository", "//fix/remote", "//fix/remote:testing", "//fix/certificates", "//lib/common", "//tools/vmm:lib", "@crates//:hex"],
+    deps = ["//fix/handle", "//fix/repository", "//fix/remote", "//fix/remote:testing", "//fix/certificates", "//lib/common", "//tools/vmm:lib", "@crates//:hex", "@crates//:serde_json"],
     data = ["//programs/fix/schedulers:parallel_elf", "//programs/fix/schedulers:distributed_elf", "//programs/fix/schedulers:serial_elf", "//programs/fix/schedulers:onepass_elf", "//programs/fix/schedulers:hint_elf", "//programs/fix/schedulers:advisor_elf", "//bootstrap:seed_tool", "//fix/cli:fix", "//programs/fix:compile_elf", "//programs/fix:addblob_elf", "//tests/fix:continuation_native", ":fanout_elf", ":work_elf"],
     rustc_env = {
         "DISTRIBUTED": "$(rootpath //programs/fix/schedulers:distributed_elf)",

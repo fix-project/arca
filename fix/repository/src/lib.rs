@@ -476,14 +476,7 @@ impl Repository {
             return Ok(bytes.into());
         }
         let bytes = self.read_data(blob.into())?;
-        #[cfg(target_os = "linux")]
-        let progress = (bytes.len() >= 1024 * 1024)
-            .then(|| common::progress::Progress::activity("Verifying repository Blob data"));
         blob.verify(&bytes)?;
-        #[cfg(target_os = "linux")]
-        if let Some(progress) = progress {
-            progress.finish();
-        }
         Ok(bytes)
     }
 
@@ -493,18 +486,10 @@ impl Repository {
         }
         self.lookup(tree.as_handle().as_bytes())?;
         let bytes = self.read_data(tree.into())?;
-        #[cfg(target_os = "linux")]
-        let progress = (bytes.len() >= 1024 * 1024).then(|| {
-            common::progress::Progress::activity("Verifying and decoding repository Tree data")
-        });
         tree.verify_bytes(&bytes)?;
         let mut children = Vec::with_capacity(tree.len());
         for child in bytes.as_chunks::<32>().0 {
             children.push(self.lookup(child)?);
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(progress) = progress {
-            progress.finish();
         }
         Ok(children.into_boxed_slice())
     }

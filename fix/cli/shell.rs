@@ -49,6 +49,9 @@ impl Shell {
     ) -> Result<(), Box<dyn std::error::Error>> {
         Self::with(|client| crate::serve::run(client, listen, stdio))
     }
+    pub fn status(&mut self) -> Result<common::protocol::control::TopSnapshot, Error> {
+        Self::with(Client::status)
+    }
     pub fn set_profile(&mut self, enabled: bool) {
         Self::with(|client| client.set_profile(enabled))
     }

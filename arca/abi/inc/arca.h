@@ -84,5 +84,6 @@ arcad arca_get_continuation(void);
 int64_t arca_debug_log(const uint8_t *message, size_t len);
 int64_t arca_debug_log_int(const uint8_t *message, size_t len, uint64_t value);
 int64_t arca_debug_show(const uint8_t *message, size_t len, arcad value);
+int64_t arca_debug_trace(const uint8_t *message, size_t len, uint64_t source);
 
 #endif

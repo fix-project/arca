@@ -193,7 +193,23 @@ impl Control {
                 }
                 Response::Ack
             }
-            Request::NodeIdentity => Response::NodeIdentity(self.session.node_identity),
+            Request::NodeIdentity => {
+                Response::NodeIdentity(self.session.node_identity, self.session.hostname.clone())
+            }
+            Request::PeerHostname { node, hostname } => {
+                #[cfg(feature = "tracing")]
+                if let Some(broker) = self
+                    .session
+                    .broker
+                    .as_ref()
+                    .filter(|_| self.session.trace.is_some())
+                {
+                    broker.trace_hostname(node, &hostname);
+                }
+                #[cfg(not(feature = "tracing"))]
+                let _ = (node, hostname);
+                Response::Ack
+            }
             Request::GetArgs => Response::Args(self.argv.clone()),
             Request::CpuTime => Response::CpuTime(cpu_time()),
             Request::SystemCpuTime => Response::SystemCpuTime(system_cpu_time()),
@@ -203,11 +219,14 @@ impl Control {
                 }
                 Response::Ack
             }
-            Request::EvaluationStatusPipe => {
+            Request::EvaluationStatusPipe | Request::EvaluationTracePipe => {
+                let tracing = matches!(request, Request::EvaluationTracePipe);
                 let Some(broker) = self.session.broker.clone() else {
                     return Response::Err(std::io::ErrorKind::Unsupported.into());
                 };
-                let (p, q) = new_pipe(&self.vm, 8192, &self.next_pipe_idx, &self.doorbell);
+                let capacity = if tracing { 256 << 10 } else { 8192 };
+                let (p, q) = new_pipe(&self.vm, capacity, &self.next_pipe_idx, &self.doorbell);
+                let node = self.session.node_identity;
                 self.session.spawn(move || {
                     let (mut reader, _writer) = q.split();
                     while let Ok(message) = reader.recv::<EvaluationStatus>() {
@@ -216,9 +235,45 @@ impl Control {
                             EvaluationStatus::Activity {
                                 sample_ns,
                                 id,
+                                operation,
+                                cause,
+                                graph,
                                 task,
                             } => {
-                                broker.activity(sample_ns, id, task.map(|task| *task));
+                                let task = task.map(|task| *task);
+                                let identity = common::protocol::control::EvaluationIdentity {
+                                    node,
+                                    id,
+                                    operation,
+                                };
+                                if tracing {
+                                    #[cfg(feature = "tracing")]
+                                    broker.trace_activity(identity, sample_ns, task, cause, graph);
+                                } else {
+                                    broker.activity(identity, sample_ns, task);
+                                }
+                            }
+                            EvaluationStatus::TraceDelegation {
+                                remote,
+                                parent,
+                                started,
+                            } => {
+                                #[cfg(feature = "tracing")]
+                                broker.trace_delegation(remote, parent, started);
+                                #[cfg(not(feature = "tracing"))]
+                                let _ = (remote, parent, started);
+                            }
+                            EvaluationStatus::EvaluationRequested { input, application } => {
+                                #[cfg(feature = "tracing")]
+                                broker.trace_evaluation_request(node, input, application);
+                                #[cfg(not(feature = "tracing"))]
+                                let _ = (input, application);
+                            }
+                            EvaluationStatus::EvaluationDependency { parent, child } => {
+                                #[cfg(feature = "tracing")]
+                                broker.trace_dependency(parent, child);
+                                #[cfg(not(feature = "tracing"))]
+                                let _ = (parent, child);
                             }
                         }
                     }
@@ -227,7 +282,7 @@ impl Control {
             }
             Request::EvaluationStep(step) => {
                 if let Some(broker) = &self.session.broker {
-                    broker.step(*step);
+                    broker.step(*step, &self.session);
                 } else {
                     common::progress::evaluation_step(*step);
                 }

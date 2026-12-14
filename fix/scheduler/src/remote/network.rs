@@ -297,6 +297,20 @@ impl Network {
         };
         information.data.sort_unstable();
         information.results.sort_unstable_by_key(task_key);
+        if from.is_some() && !information.hostname.is_empty() && information.hostname.len() <= 255 {
+            let _ = (|| -> Result<(), Error> {
+                effect(
+                    b"remote_hostname",
+                    &[
+                        crate::shell::capture(fixwasm::Blob::create(node))?,
+                        crate::shell::capture(fixwasm::Blob::create(
+                            information.hostname.as_bytes(),
+                        ))?,
+                    ],
+                )?;
+                Ok(())
+            })();
+        }
         let information = entry.insert(Rc::new(information)).clone();
         state.transfers.entry(node).or_default();
         for link in state.links.values().filter(|link| Some(link.id) != from) {
