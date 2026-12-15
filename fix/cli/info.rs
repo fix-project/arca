@@ -10,7 +10,7 @@ const COUPON_OPERATIONS: &[(u64, &str, &str, [&str; 2])] = &[
     (2, "Apply", "Apply", ["Combination", "Result"]),
     (3, "Force", "Force", ["Thunk", "Data"]),
     (4, "Think", "Think", ["Thunk", "Next"]),
-    (6, "Select", "Select", ["Request", "Result"]),
+    (5, "Select", "Select", ["Request", "Result"]),
 ];
 
 pub struct ClaimFormat {

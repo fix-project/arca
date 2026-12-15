@@ -245,7 +245,7 @@ impl Names {
                     2 => "Apply",
                     3 => "Force",
                     4 => "Think",
-                    6 => "Select",
+                    5 => "Select",
                     _ => return None,
                 };
                 let input = self.named(claim[1], labels, read, Style::Progress { coupons: false });

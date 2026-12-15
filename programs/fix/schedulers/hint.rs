@@ -65,13 +65,17 @@ impl CanonicalizationHints {
                 let Some((replay, witness)) = storage::application_recovery(&thunk)? else {
                     return self.keep_local(coupon);
                 };
-                let (encode, portable) = if input.is_strict()? {
-                    (Exchange::EqEncodeStrict, capture(replay.strict())?)
+                let portable = if input.is_strict()? {
+                    capture(replay.strict())?
                 } else {
-                    (Exchange::EqEncodeShallow, capture(replay.shallow())?)
+                    capture(replay.shallow())?
                 };
-                let equivalent =
-                    collector::exchange(encode, &portable, &input, &[collector::coupon(witness)?])?;
+                let equivalent = collector::exchange(
+                    Exchange::Congruence,
+                    &portable,
+                    &input,
+                    &[collector::coupon(witness)?],
+                )?;
                 let reverse = collector::exchange(
                     Exchange::Symmetry,
                     &input,
@@ -498,7 +502,7 @@ impl Hint<'_> {
             2 => collector::apply(self, input, retain).await,
             3 => collector::force(self, input, retain).await,
             4 => collector::think(self, input, retain).await,
-            6 => collector::select(self, input, retain).await,
+            5 => collector::select(self, input, retain).await,
             _ => unreachable!(),
         }?;
         if !discover {

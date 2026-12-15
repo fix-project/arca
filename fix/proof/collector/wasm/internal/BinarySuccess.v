@@ -127,7 +127,7 @@ Local Open Scope list_scope.
     get_tree_raw claim = [G.E.H.H.HBlobObj code; G.E.H.H.HTreeObj argument; ready] -> decode_u64 (get_blob_data code) = Some 1 ->
     get_tree_raw bundle2 = [G.E.H.H.HTreeObj tag2; G.E.H.H.HTreeObj claim2] ->
     get_tree_raw tag2 = [author2; G.E.H.H.HTreeRef claim2] -> tree_tag tag2 = true ->
-    get_tree_raw claim2 = [G.E.H.H.HBlobObj code2; ready; rhs] -> decode_u64 (get_blob_data code2) = Some (if application then 2 else 6) ->
+    get_tree_raw claim2 = [G.E.H.H.HBlobObj code2; ready; rhs] -> decode_u64 (get_blob_data code2) = Some (if application then 2 else 5) ->
     observed_same state (G.E.H.H.HTreeRef claim) (G.E.H.H.HTreeRef claim) ->
     observed_same (at_observation state 2) (Thunk (if application then G.E.H.H.Application argument else G.E.H.H.Selection argument))
       (Thunk (if application then G.E.H.H.Application argument else G.E.H.H.Selection argument)) ->
@@ -209,7 +209,7 @@ Local Open Scope list_scope.
       change (G.E.H.observations fourth + 2 = G.E.H.observations state + 12).
       rewrite Obs4, Obs3; change (G.E.H.observations second + 2 + 4 + 2 + 2 = G.E.H.observations state + 12); rewrite Obs2, Obs1; lia. }
     destruct (Acceptance.Witnesses.collector_premise_executes fourth intermediate inside (wasm_nat q) (wasm_nat b) rhs_index
-      claim2 code2 (if application then 2 else 6) ready rhs FunctionsIntermediate Typed3 Capacity3 QLive B4 Rhs4 Claim2 Decoded2 ObservedB4 ObservedRhs4
+      claim2 code2 (if application then 2 else 5) ready rhs FunctionsIntermediate Typed3 Capacity3 QLive B4 Rhs4 Claim2 Decoded2 ObservedB4 ObservedRhs4
       ltac:(let Count := fresh "Count" in pose proof (proj2 Scope04) as Count; cbn [List.length] in Count; lia))
       as [fifth [updated [Premise2 [Scope5 [Obs5 [Functions5 [Typed5 Capacity5]]]]]]].
     unfold Acceptance.Witnesses.Support.word, Acceptance.Witnesses.Support.descriptor in Premise2.
@@ -230,7 +230,7 @@ Local Open Scope list_scope.
     all: execute Compare.
     all: do 3 scratch_pure; execute Premise1.
     all: scratch_pure; first [execute_under [VAL_num (VAL_int64 (wasm_nat64 2))] Reopen
-      | execute_under [VAL_num (VAL_int64 (wasm_nat64 6))] Reopen].
+      | execute_under [VAL_num (VAL_int64 (wasm_nat64 5))] Reopen].
     all: scratch_pure; do 2 scratch_pure; execute Premise2; apply rt_refl.
   Qed.
 End WasmBinarySuccess.

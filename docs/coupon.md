@@ -22,9 +22,8 @@ are 6 coupon `kind`s:
 | `2u64` | Apply      |
 | `3u64` | Force      |
 | `4u64` | Think      |
-| `6u64` | Select     |
+| `5u64` | Select     |
 
-Claim 5 is obsolete.
 
 ## Coupon Exchanges
 
@@ -34,7 +33,9 @@ the Fix semantics in Rocq, and embedded in the Fix kernel.
 
 It receives requests in the form:
 ```
-[rule, lhs, rhs, witnesses...]
+request = [rule, lhs, rhs, witnesses]
+witnesses = [witness...]
+witness = [coupon, claim]
 ```
 and, if the requested exchange is valid, produces coupons.
 
@@ -48,10 +49,9 @@ The rules are:
 | `2u64`                    | Think                                  |
 | `3u64`                    | ThinkToForce                           |
 | `5u64`                    | Eval                                   |
-| `7u64`                    | ForceToEncode                          |
-| `8u64`, `24u64`           | EvalEq, ForceEq                        |
-| `10u64`, `11u64`, `12u64` | Symmetry, Transitivity, Reflexivity    |
-| `13u64`, `14u64`, `15u64` | ThunkEq, ThunkStrictEq, ThunkShallowEq |
-| `20u64`                   | EvalResultEq                           |
+| `6u64`                    | ForceToEncode                          |
+| `7u64`, `8u64`            | EvalEq, ForceEq                        |
+| `9u64`, `10u64`, `11u64`  | Symmetry, Transitivity, Reflexivity    |
+| `12u64`, `13u64`, `14u64` | ThunkEq, ThunkStrictEq, ThunkShallowEq |
+| `15u64`                   | EvalResultEq                           |
 
-Rules 9 and 19 are obsolete and rejected.

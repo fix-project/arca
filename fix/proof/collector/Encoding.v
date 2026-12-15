@@ -13,13 +13,13 @@ Module CouponEncoding (S : STORAGE).
 
   Definition statement_code kind := match kind with
     | Equivalent => Some 0 | Eval => Some 1 | Apply => Some 2
-    | Force => Some 3 | Think => Some 4 | Select => Some 6
+    | Force => Some 3 | Think => Some 4 | Select => Some 5
     end.
 
   Definition statement_kind code := match code with
     | 0 => Some Equivalent | 1 => Some Eval | 2 => Some Apply
     | 3 => Some Force | 4 => Some Think
-    | 6 => Some Select
+    | 5 => Some Select
     | _ => None
     end.
 

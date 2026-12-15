@@ -103,7 +103,7 @@
           primitive Select certificate speaks about selection from that Tree; the public
           exchange connects this storage fact back to the original selection Thunk. *)
       intros [p [Issued Read]] Selected.
-      set (q := Wire.witness (HTreeObj (create_tree [])) 6 (HTreeObj ready) result).
+      set (q := Wire.witness (HTreeObj (create_tree [])) 5 (HTreeObj ready) result).
       assert (Second : read Select q = Some (HTreeObj ready, result)).
       { apply (read_encoded _ (HTreeObj (create_tree [])) _ _ _); reflexivity. }
       assert (issued issuing_author q) by (apply IssuedSelection; assumption).

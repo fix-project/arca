@@ -53,7 +53,7 @@ impl Local {
             b"apply" => 2,
             b"force" => 3,
             b"think" => 4,
-            b"select" => 6,
+            b"select" => 5,
             _ => return Err("unsupported in-kernel scheduler operation".into()),
         };
         let result = if let Some(result) = self.cached(operation, input) {
@@ -66,7 +66,7 @@ impl Local {
                 2 => tree().and_then(|tree| self.apply(tree)),
                 3 => thunk().and_then(|thunk| self.force(thunk)),
                 4 => thunk().and_then(|thunk| self.think(thunk)),
-                6 => tree().and_then(|tree| self.select(tree)),
+                5 => tree().and_then(|tree| self.select(tree)),
                 _ => unreachable!(),
             }
         };

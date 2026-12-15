@@ -206,7 +206,7 @@ pub trait Storage {
     }
 
     fn selection_certificate(&self, selection: Tree) -> Result<Tree, StorageError> {
-        Ok(self.certificate(6, selection.into(), self.select(selection)?))
+        Ok(self.certificate(5, selection.into(), self.select(selection)?))
     }
 
     fn evaluation_certificate(&self, value: Handle) -> Result<Tree, StorageError> {

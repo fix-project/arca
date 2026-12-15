@@ -287,12 +287,12 @@ mod tests {
         let reference: Handle = blob.into_ref().into();
         let thunk = blob.into_ref().identification();
         let thought = collect(Exchange::Think, thunk.into(), reference, &[]);
-        let forced = collect(Exchange::ThinkToForce, thunk.into(), reference, &[thought]);
+        let identified = collect(Exchange::ThinkToForce, thunk.into(), reference, &[thought]);
         let equivalent = collect(
             Exchange::ForceToEncode,
             thunk.strict().into(),
             blob.into(),
-            &[forced],
+            &[identified],
         );
         let reverse = collect(
             Exchange::Symmetry,
@@ -305,6 +305,12 @@ mod tests {
             thunk.strict().into(),
             blob.into(),
             &[value(blob.into()), reverse],
+        );
+        collect(
+            Exchange::EvalResultEq,
+            thunk.strict().into(),
+            blob.into(),
+            &[strict],
         );
 
         let program = test_program(storage, stdlib::PRIMITIVES[0].1);
@@ -360,10 +366,11 @@ mod tests {
             selection_ready.into(),
             &[evaluated, value(number(2))],
         );
-        let selected = witness(
-            storage,
-            storage.selection_certificate(selection_ready).unwrap(),
-        );
+        let selected = storage.selection_certificate(selection_ready).unwrap();
+        let claim = storage.certificate_claim(selected).unwrap();
+        let code = storage.get_tree(claim).unwrap()[0];
+        assert!(code.same_encoding(&number(5)));
+        let selected = witness(storage, selected);
         let selection_thunk = selection.into_ref().selection();
         let thought = collect(
             Exchange::Think,
@@ -382,6 +389,34 @@ mod tests {
             selection_thunk.strict().into(),
             blob.into(),
             &[forced],
+        );
+        let equivalent = collect(
+            Exchange::ForceResultEq,
+            thunk.into(),
+            selection_thunk.into(),
+            &[
+                identified,
+                forced,
+                collect(Exchange::Reflexivity, reference, reference, &[]),
+            ],
+        );
+        collect(
+            Exchange::ForceEq,
+            selection_thunk.into(),
+            reference,
+            &[equivalent, identified],
+        );
+        collect(
+            Exchange::Congruence,
+            thunk.strict().into(),
+            selection_thunk.strict().into(),
+            &[equivalent],
+        );
+        collect(
+            Exchange::Congruence,
+            thunk.shallow().into(),
+            selection_thunk.shallow().into(),
+            &[equivalent],
         );
         assert_eq!(
             storage.equals(evaluator.eval(selection_thunk.strict().into()), blob.into()),

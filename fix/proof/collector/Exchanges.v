@@ -89,8 +89,12 @@ Load "fix/proof/collector/internal/Exchanges/Checking/substitute_force".
       | Thunk (H.Identification _) => Some 26
       | _ => None end
     | 5 => match lhs with Data (Object (TreeObj _)) => Some 6 | _ => Some 5 end
-    | 7 => match lhs with Encode (H.Strict _) => Some 7 | Encode (H.Shallow _) => Some 16 | _ => None end
-    | 1 | 3 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 20 | 24 => Some code
+    | 6 => match lhs with Encode (H.Strict _) => Some 7 | Encode (H.Shallow _) => Some 16 | _ => None end
+    | 7 => Some 8
+    | 8 => Some 24
+    | 9 | 10 | 11 | 12 | 13 | 14 => Some (S code)
+    | 15 => Some 20
+    | 1 | 3 => Some code
     | _ => None
     end.
 

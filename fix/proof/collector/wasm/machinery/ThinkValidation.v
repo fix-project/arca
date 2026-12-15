@@ -48,7 +48,7 @@ Local Open Scope list_scope.
     pose (first_kind := Eval).
     pose (first_left := left).
     pose (first_right := right).
-    pose (second_code := if application then 2 else 6).
+    pose (second_code := if application then 2 else 5).
     pose (second_kind := if application then Apply else Select).
     pose (pivot_slot := wasm_nat b).
     pose (last_slot := rhs_index).

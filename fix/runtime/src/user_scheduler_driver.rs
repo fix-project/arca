@@ -2678,7 +2678,7 @@ fn operation_code(code: u64) -> Result<EvaluationOperation, Error> {
         2 => Ok(EvaluationOperation::Apply),
         3 => Ok(EvaluationOperation::Force),
         4 => Ok(EvaluationOperation::Think),
-        6 => Ok(EvaluationOperation::Select),
+        5 => Ok(EvaluationOperation::Select),
         _ => Err(Error::Invalid),
     }
 }

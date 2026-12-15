@@ -281,7 +281,7 @@
     (if (i64.eq (local.get $rule) (i64.const 25)) (then
       (call $same (local.get $lhs) (call $map (i32.const 1) (local.get $a)))
       (call $premise (i64.const 1) (local.get $p) (local.get $a) (local.get $b))
-      (call $premise (i64.const 6) (local.tee $q (call $witness_claim (local.get $witnesses) (i32.const 1))) (local.get $b) (local.get $rhs))
+      (call $premise (i64.const 5) (local.tee $q (call $witness_claim (local.get $witnesses) (i32.const 1))) (local.get $b) (local.get $rhs))
       (return (i64.const 4))))
     unreachable)
 
@@ -387,12 +387,19 @@
       (if (i32.eqz (local.get $type)) (then
         (if (call $data_type (local.get $lhs)) (then (return (i64.const 6))))))
       (return (i64.const 5))))
-    (if (i64.eq (local.get $operation) (i64.const 7)) (then
+    (if (i64.eq (local.get $operation) (i64.const 6)) (then
       (call $require (i32.eq (local.get $type) (i32.const 3)))
       (if (call $encode_type (local.get $lhs))
         (then (return (i64.const 16)))
         (else (return (i64.const 7))))))
-    (call $require (i32.or (i64.eq (local.get $operation) (i64.const 1)) (i32.or (i64.eq (local.get $operation) (i64.const 3)) (i32.or (i64.eq (local.get $operation) (i64.const 8)) (i32.or (i64.eq (local.get $operation) (i64.const 10)) (i32.or (i64.eq (local.get $operation) (i64.const 11)) (i32.or (i64.eq (local.get $operation) (i64.const 12)) (i32.or (i64.eq (local.get $operation) (i64.const 13)) (i32.or (i64.eq (local.get $operation) (i64.const 14)) (i32.or (i64.eq (local.get $operation) (i64.const 15)) (i32.or (i64.eq (local.get $operation) (i64.const 20)) (i64.eq (local.get $operation) (i64.const 24)))))))))))))
+    (if (i64.eq (local.get $operation) (i64.const 7)) (then (return (i64.const 8))))
+    (if (i64.eq (local.get $operation) (i64.const 8)) (then (return (i64.const 24))))
+    (if (i32.and (i64.ge_u (local.get $operation) (i64.const 9))
+                 (i64.le_u (local.get $operation) (i64.const 14)))
+      (then (return (i64.add (local.get $operation) (i64.const 1)))))
+    (if (i64.eq (local.get $operation) (i64.const 15)) (then (return (i64.const 20))))
+    (call $require (i32.or (i64.eq (local.get $operation) (i64.const 1))
+                           (i64.eq (local.get $operation) (i64.const 3))))
     (return (local.get $operation)))
 
   (func $exchange (param $operation i64) (param $lhs i32) (param $rhs i32) (param $witnesses i32) (result i64)

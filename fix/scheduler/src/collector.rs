@@ -1038,7 +1038,7 @@ pub async fn select(
     input: &Value,
     retain: Retain<'_>,
 ) -> Result<Coupon, Error> {
-    let evaluation = crate::progress::evaluation(6, input);
+    let evaluation = crate::progress::evaluation(5, input);
     let result = async {
         let target = Tree::try_from(input.clone())?
             .get(0)?

@@ -254,7 +254,7 @@ impl Cluster {
         input: &Value,
         inventory: Option<&Value>,
     ) -> Result<Option<PendingTransfer>, Failure> {
-        if !matches!(operation, 1 | 4 | 2 | 3 | 6) || location == 0 {
+        if !matches!(operation, 1..=5) || location == 0 {
             return Ok(None);
         }
         let local = input;

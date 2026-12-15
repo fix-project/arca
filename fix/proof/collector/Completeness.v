@@ -25,7 +25,7 @@ Module CertificationCompleteness (S : STORAGE) (P : PROGRAM S).
       issued issuing_author (Wire.witness (HTreeObj (create_tree [])) 2 (HTreeObj tree) result)
   | IssuedSelection tree result :
       Sl.select tree = Some result ->
-      issued issuing_author (Wire.witness (HTreeObj (create_tree [])) 6 (HTreeObj tree) result)
+      issued issuing_author (Wire.witness (HTreeObj (create_tree [])) 5 (HTreeObj tree) result)
   | IssuedExchange rule coupons lhs rhs kind output :
       Forall (issued issuing_author) coupons -> check rule coupons lhs rhs = Some kind ->
       X.issue issuing_author kind lhs rhs coupons output -> issued issuing_author output.
