@@ -181,7 +181,7 @@ Module ShellHost (S : STORAGE) (P : PROGRAM S).
     Context `{mem : BlockUpdateMemory}.
     Variable combination : TreeName.
     Variable instance : moduleinst.
-    Variable privileged trusted_tagger : bool.
+    Variable privileged : bool.
     Variable handle_bytes : nat -> handle -> option BlobName.
 
     Fixpoint read_handles memory descriptors pointer count : option (list handle) :=
@@ -209,13 +209,10 @@ Module ShellHost (S : STORAGE) (P : PROGRAM S).
     Definition checked_tag value := match value with
       | Data (Object (TreeObj fields)) => omap HTreeObj (T.create_tag combination (get_tree_raw fields))
       | _ => None end.
-    Definition unchecked_tag value :=
-      if privileged && trusted_tagger then
-        match value with
-        | Data (Object (TreeObj fields)) => match get_tree_raw fields with
-          | [] => None | author :: body => Some (HTreeObj (create_tree_tagged true (author :: body))) end
-        | _ => None end
-      else None.
+    Definition unchecked_tag value := match value with
+      | Data (Object (TreeObj fields)) => match get_tree_raw fields with
+        | [] => None | author :: body => Some (HTreeObj (create_tree_tagged true (author :: body))) end
+      | _ => None end.
 
     Definition length_result state length :=
       if Z.ltb (Z.of_nat length) (2 ^ 64)%Z then

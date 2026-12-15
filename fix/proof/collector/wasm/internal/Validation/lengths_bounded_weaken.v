@@ -102,7 +102,7 @@
       rewrite native_object_body.
       execute (native_type_query state store initial 1%N object_index (Data (Object object)) Functions eq_refl ObjectLive).
       do 4 native_pure.
-      assert (Created : G.E.H.host_values combination G.E.collector_instance true true handle_bytes
+      assert (Created : G.E.H.host_values combination G.E.collector_instance true handle_bytes
         state store shell_create_ref [descriptor object_index] = Some (allocated, [word copy])).
       { unfold G.E.H.host_values, G.E.H.transform, descriptor.
         rewrite ObjectLive; cbn [G.E.H.H.obind G.E.H.reference]; exact Allocated. }

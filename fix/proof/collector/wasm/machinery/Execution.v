@@ -27,10 +27,9 @@ Module WasmExecution (S : STORAGE) (P : PROGRAM S) .
 
     Variable combination : S.TreeName.
     Variable privileged : bool.
-    Variable trusted_tagger : bool.
     Variable handle_bytes : nat -> S.handle -> option S.BlobName.
     Local Instance collector_host : host :=
-      H.shell_host combination collector_instance privileged trusted_tagger handle_bytes.
+      H.shell_host combination collector_instance privileged handle_bytes.
 
     Lemma collector_step_capacity state store frame instructions next updated following remaining :
       reduce state store frame instructions next updated following remaining ->
@@ -39,10 +38,10 @@ Module WasmExecution (S : STORAGE) (P : PROGRAM S) .
       intro Step; induction Step; intro Within; try exact Within; try (apply IHStep; exact Within).
       all: lazymatch goal with
       | Applied : host_application ?before ?storage ?signature ?operation ?arguments ?after ?output |- _ =>
-        change (H.host_application_impl combination collector_instance privileged trusted_tagger
+        change (H.host_application_impl combination collector_instance privileged
           handle_bytes before storage signature operation arguments after output) in Applied;
         unfold H.host_application_impl in Applied;
-        destruct (H.host_result combination collector_instance privileged trusted_tagger
+        destruct (H.host_result combination collector_instance privileged
           handle_bytes before storage signature operation arguments) as [[changed returned] outcome] eqn:Result;
         destruct Applied as [Next Output]; try discriminate; inversion Output; subst;
         eapply H.host_result_capacity; eassumption
@@ -504,7 +503,7 @@ Module WasmExecution (S : STORAGE) (P : PROGRAM S) .
         Some (FC_func_host (shell_signature operation) operation) ->
       (match shell_signature operation with Tf parameters _ =>
         List.length arguments = List.length parameters end) ->
-      H.host_result combination collector_instance privileged trusted_tagger handle_bytes state store
+      H.host_result combination collector_instance privileged handle_bytes state store
         (shell_signature operation) operation arguments = (state', next, result) ->
       reduce_trans
         (state, store, frame, v_to_e_list arguments ++ [AI_basic (BI_call index)])
@@ -519,7 +518,7 @@ Module WasmExecution (S : STORAGE) (P : PROGRAM S) .
           (n := List.length parameters) (m := List.length results);
           try reflexivity; try eassumption.
         change (let '(changed, updated, outcome) := H.host_result combination collector_instance
-          privileged trusted_tagger handle_bytes state store (Tf parameters results) operation arguments in
+          privileged handle_bytes state store (Tf parameters results) operation arguments in
           state' = changed /\ Some (next, result) = Some (updated, outcome)).
         rewrite Result; split; reflexivity.
     Qed.

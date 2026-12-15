@@ -13,7 +13,7 @@ Local Open Scope list_scope.
     lookup_N (inst_funcs G.E.collector_instance) index = Some index ->
     (match shell_signature operation with Tf parameters _ => List.length arguments = List.length parameters end) ->
     operation <> shell_read_blob ->
-    G.E.H.host_values combination G.E.collector_instance true true handle_bytes state store operation arguments = None ->
+    G.E.H.host_values combination G.E.collector_instance true handle_bytes state store operation arguments = None ->
     reduce_trans
       (state, store, Build_frame locals G.E.collector_instance, v_to_e_list arguments ++ [AI_basic (BI_call index)])
       (state, store, Build_frame locals G.E.collector_instance, [AI_trap]).
@@ -34,7 +34,7 @@ Local Open Scope list_scope.
     lookup_N (inst_funcs G.E.collector_instance) index = Some index ->
     (match shell_signature operation with Tf parameters _ => List.length arguments = List.length parameters end) ->
     operation <> shell_read_blob ->
-    G.E.H.host_values combination G.E.collector_instance true true handle_bytes state store operation arguments =
+    G.E.H.host_values combination G.E.collector_instance true handle_bytes state store operation arguments =
       G.E.H.allocate state value ->
     checked
       (state, store, Build_frame locals G.E.collector_instance, v_to_e_list arguments ++ [AI_basic (BI_call index)])
@@ -84,7 +84,7 @@ Local Open Scope list_scope.
         scope state next 1 /\ G.E.H.observations next = G.E.H.observations state).
   Proof.
     intros Functions Live.
-    assert (Values : G.E.H.host_values combination G.E.collector_instance true true handle_bytes
+    assert (Values : G.E.H.host_values combination G.E.collector_instance true handle_bytes
         state store shell_get_tree_element [descriptor index; descriptor offset] =
       match G.E.H.Api.get_tree_data_api input (G.E.H.nat_of_i32 offset) with
       | Some value => G.E.H.allocate state value | None => None end).

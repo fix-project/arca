@@ -5,7 +5,7 @@ Local Open Scope list_scope.
   #[local] Existing Instance C.collector_host.
   Local Notation treeh := G.E.H.H.HTreeObj.
   Local Notation blobh := G.E.H.H.HBlobObj.
-  Local Notation local_get_run := (G.E.collector_local_get combination true true handle_bytes).
+  Local Notation local_get_run := (G.E.collector_local_get combination true handle_bytes).
   Definition word n := VAL_num (VAL_int32 (wasm_nat n)).
   Definition descriptor index := VAL_num (VAL_int32 index).
 

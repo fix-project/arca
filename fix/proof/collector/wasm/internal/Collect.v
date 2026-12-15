@@ -40,7 +40,7 @@ Local Open Scope list_scope.
         [Prepare [Scoped [LeftLive [RightLive [OperationLive [WitnessLive [CopiedFunctions [CopiedTyped CopiedCapacity]]]]]]]]]]]]]].
     pose proof (proj2 Scoped) as Count4.
     assert (PreparedWithin : G.E.H.within_capacity prepared).
-    { exact (G.E.collector_runs_capacity combination true true handle_bytes _ _ Prepare Within). }
+    { exact (G.E.collector_runs_capacity combination true handle_bytes _ _ Prepare Within). }
     assert (FunctionsCopied : s_funcs copied = s_funcs G.E.allocated_store) by (rewrite CopiedFunctions; exact Functions).
     pose (inside := Prefix.collect_locals root left_slot right_slot witnesses_slot operation_slot 0).
     eapply checked_call with (code := evaluation_apply)

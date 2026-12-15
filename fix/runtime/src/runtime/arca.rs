@@ -1430,10 +1430,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
 
             let result_address = if matches!(
                 &*effect,
-                b"create_tag"
-                    | b"create_tag_unchecked"
-                    | b"get_tree_element"
-                    | b"unsound_handle_bytes"
+                b"create_tag" | b"get_tree_element" | b"unsound_handle_bytes"
             ) {
                 let Some(Value::Word(address)) = args.pop_back() else {
                     panic!("missing result cell")
@@ -1735,25 +1732,6 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     let result = k.apply(kernel::prelude::Word::new(privileged as u64));
                     self.record_call_time(b"is_privileged", started);
                     result
-                }
-                b"is_trusted_tagger" => {
-                    let allowed = privileged && self.trust.is_tagger(self, combination)?;
-                    k.apply(kernel::prelude::Word::new(allowed as u64))
-                }
-                b"create_tag_unchecked" => {
-                    if !privileged || !self.trust.is_tagger(self, combination)? {
-                        return Ok(self.trap(WASM_TRAP_UNREACHABLE));
-                    }
-                    let Some(Value::Blob(reference)) = args.pop_back() else {
-                        panic!("missing tag fields")
-                    };
-                    let tree =
-                        Tree::try_from(handles::resolve(&mut k, unpack_reference(&reference)))
-                            .expect("tag fields must be a Tree Object");
-                    assert!(!tree.is_empty(), "missing tag author");
-                    let tag = self.tag(self.get_tree_backing(tree)?);
-                    let address = descriptors.write(&mut k, result_address, tag);
-                    k.apply(pack_reference(address))
                 }
                 b"unsound_handle_bytes" => {
                     let started = profile.then(kernel::tsc::read);

@@ -55,7 +55,7 @@ Local Open Scope list_scope.
     pose proof (proj2 Scope3) as Count3.
     set (locals3 := [descriptor root; word original_slot; word fields_slot; word witnesses_slot; word 0]).
     assert (Fields3 : G.E.H.resolve third (wasm_nat fields_slot) = Some (treeh fields)) by keep.
-    assert (TagValues : G.E.H.host_values combination G.E.collector_instance true true handle_bytes third store
+    assert (TagValues : G.E.H.host_values combination G.E.collector_instance true handle_bytes third store
       shell_create_tag_unchecked [word fields_slot] = G.E.H.allocate third (treeh tag)).
     { unfold G.E.H.host_values, G.E.H.transform, word; rewrite Fields3.
       cbn [G.E.H.H.obind G.E.H.unchecked_tag G.E.H.H.HTreeObj].

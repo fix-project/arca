@@ -155,7 +155,6 @@ Trust and default programs live in `$XDG_CONFIG_HOME/fix` (default `~/.config/fi
 
 - `authorized_keys`: OpenSSH Ed25519 public-key lines, one per line.
 - `trusted_compilers`: canonical Fix compiler author handles, one per line.
-- `trusted_taggers`: canonical callable identities trusted for local privileged tag construction, one per line.
 - `config`: TOML containing signing identities and program selections edited by `fix trust` and `fix config --global`.
 
 `FIX_CONFIG_DIR` selects another user configuration directory. `XDG_DATA_HOME` selects the bootstrap store's parent directory. Project repository archives never install user configuration.
@@ -166,15 +165,14 @@ fix trust add-key ~/.ssh/id_ed25519.pub
 fix trust add-identity ~/.ssh/id_ed25519.pub
 fix trust add-key /path/to/worker.pub
 fix trust add-compiler COMPILER_HANDLE
-fix trust add-tagger TAGGER_HANDLE
 fix trust list
 ```
 
-`add-agent` adds every Ed25519 key loaded in ssh-agent to both signing identities and trusted keys. `remove-key`, `remove-identity`, `remove-compiler`, and `remove-tagger` remove entries. Compiler and tagger operands can also name repository labels, such as `trusted-compiler`, or synced remote refs, such as `origin:trusted-compiler`. Remote refs resolve without downloading backing data; run `fix pull origin` to refresh them. Selecting a signing identity does not automatically authorize its signatures; add its public key to `authorized_keys` too. Repeat `--config identity=KEY` to replace the configured signing identities for one command. KEY can be a public-key file or a complete OpenSSH public-key line.
+`add-agent` adds every Ed25519 key loaded in ssh-agent to both signing identities and trusted keys. `remove-key`, `remove-identity`, and `remove-compiler` remove entries. Compiler operands can also name repository labels, such as `trusted-compiler`, or synced remote refs, such as `origin:trusted-compiler`. Remote refs resolve without downloading backing data; run `fix pull origin` to refresh them. Selecting a signing identity does not automatically authorize its signatures; add its public key to `authorized_keys` too. Repeat `--config identity=KEY` to replace the configured signing identities for one command. KEY can be a public-key file or a complete OpenSSH public-key line.
 
 Signing uses the Linux host's `SSH_AUTH_SOCK`. Load the chosen keys with `ssh-add`; private keys stay in ssh-agent and are never passed to the guest. Newly persisted Tags and explicit `fix sign` operations use every selected identity. Network transfers select a certificate after the receiver advertises its trusted keys. `fix export` adds the selected identities to archived Tag certificates without changing the source Tags. Existing signatures are preserved. Exports containing no Tags, or reusing an existing certificate, need no signing agent. Using a stored Tag requires a valid signature by at least one authorized key. Reading signed data requires no agent.
 
-Each authorized key is trusted as a complete remote runtime. It can attest to Tags by any author, including kernel coupons. Tags retain their original Fix authors and canonical names. Compiler trust separately controls which Runnable authors may execute. Callable-tagger trust controls privileged tag construction inside the local runtime. This list is stored alongside SSH-key trust but is not advertised as network certificate authority.
+Each authorized key is trusted as a complete remote runtime. It can attest to Tags by any author, including kernel coupons. Tags retain their original Fix authors and canonical names. Compiler trust separately controls which Runnable authors may execute.
 
 ## Stored certificates and transfer
 

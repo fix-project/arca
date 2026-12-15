@@ -69,7 +69,7 @@ Local Open Scope list_scope.
     { apply (Resources.staged_append memory1 memory2 32%N [wasm_nat code_slot] lhs_index Staged1 CopyLeft). }
     assert (Staged3 : Resources.staged memory3 32%N [wasm_nat code_slot; lhs_index; rhs_index]).
     { apply (Resources.staged_append memory2 memory3 32%N [wasm_nat code_slot; lhs_index] rhs_index Staged2 CopyRight). }
-    assert (TreeValues : G.E.H.host_values combination G.E.collector_instance true true handle_bytes first store3
+    assert (TreeValues : G.E.H.host_values combination G.E.collector_instance true handle_bytes first store3
       shell_create_tree [word 32; word 3] = G.E.H.allocate first (treeh claim)).
     { unfold G.E.H.host_values; apply Resources.tree_from_staged with (memory := memory3)
         (indices := [wasm_nat code_slot; lhs_index; rhs_index]); try reflexivity; try exact Staged3.
@@ -80,7 +80,7 @@ Local Open Scope list_scope.
       as [second [claim_slot [TreeRun [ClaimLive [ClaimFresh [Scope2 Obs2]]]]]].
     pose proof (proj2 Scope2) as Count2.
     set (locals2 := initial).
-    assert (RefValues : G.E.H.host_values combination G.E.collector_instance true true handle_bytes second store3
+    assert (RefValues : G.E.H.host_values combination G.E.collector_instance true handle_bytes second store3
       shell_create_ref [word claim_slot] = G.E.H.allocate second reference).
     { unfold G.E.H.host_values, G.E.H.transform, word; rewrite ClaimLive; reflexivity. }
     destruct (new_handle_run second store3 locals2 11%N shell_create_ref [word claim_slot] reference
@@ -112,7 +112,7 @@ Local Open Scope list_scope.
         [intros offset slot Field; destruct offset; discriminate|exact CopyAuthor]. }
     assert (Staged5 : Resources.staged memory5 16%N [wasm_nat author_slot; wasm_nat ref_slot]).
     { apply (Resources.staged_append memory4 memory5 16%N [wasm_nat author_slot] (wasm_nat ref_slot) Staged4 CopyRef). }
-    assert (FieldsValues : G.E.H.host_values combination G.E.collector_instance true true handle_bytes sixth store5
+    assert (FieldsValues : G.E.H.host_values combination G.E.collector_instance true handle_bytes sixth store5
       shell_create_tree [word 16; word 2] = G.E.H.allocate sixth (treeh fields)).
     { unfold G.E.H.host_values; apply Resources.tree_from_staged with (memory := memory5)
         (indices := [wasm_nat author_slot; wasm_nat ref_slot]); try reflexivity; try exact Staged5.

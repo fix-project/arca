@@ -7,7 +7,7 @@
     reduce_trans (state, store, frame, instructions) (next, updated, following, remaining) ->
     G.E.H.within_capacity next.
   Proof.
-    intros Within Run; exact (G.E.collector_runs_capacity combination true true handle_bytes
+    intros Within Run; exact (G.E.collector_runs_capacity combination true handle_bytes
       (state, store, frame, instructions) (next, updated, following, remaining) Run Within).
   Qed.
 

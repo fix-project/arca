@@ -283,9 +283,6 @@ pub enum Plumbing {
     Call { combination: String },
     /// Run a scheduler combination.
     Schedule {
-        /// Allow CALLABLE to create Tags without checking their author.
-        #[arg(long = "trusted-tagger", value_name = "CALLABLE")]
-        trusted_taggers: Vec<String>,
         /// Record that REFERENCE can be fetched from URI.
         #[arg(long, num_args = 2, value_names = ["REFERENCE", "URI"])]
         todo: Vec<String>,
@@ -680,15 +677,8 @@ fn run_plumbing(
                 client.execute(&["call".into(), combination])
             });
         }
-        Plumbing::Schedule {
-            trusted_taggers,
-            todo,
-            combination,
-        } => {
+        Plumbing::Schedule { todo, combination } => {
             let mut arguments = vec!["schedule".into()];
-            for tagger in trusted_taggers {
-                arguments.extend(["--trusted-tagger".into(), tagger]);
-            }
             for pair in todo.chunks(2) {
                 arguments.push("--todo".into());
                 arguments.extend_from_slice(pair);

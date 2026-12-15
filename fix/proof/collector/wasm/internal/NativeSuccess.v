@@ -215,7 +215,7 @@ Local Open Scope list_scope.
     intros Functions Left Right Witnesses Empty Observed Room.
     set (initial := initial_locals 26 lhs rhs witnesses).
     set (value := Thunk (G.E.H.H.Identification reference)).
-    assert (Values : G.E.H.host_values combination G.E.collector_instance true true handle_bytes state store
+    assert (Values : G.E.H.host_values combination G.E.collector_instance true handle_bytes state store
       shell_identification [descriptor rhs] = G.E.H.allocate state value).
     { unfold G.E.H.host_values, G.E.H.transform, descriptor; rewrite Right; reflexivity. }
     destruct (new_handle_run state store initial 15%N shell_identification [descriptor rhs] value

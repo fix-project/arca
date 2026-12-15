@@ -42,7 +42,7 @@ Local Open Scope list_scope.
     pose (inside := arguments ++ [word ref_slot]).
     pose proof (proj2 Scoped) as Count.
     assert (FunctionsNext : s_funcs updated = s_funcs G.E.allocated_store) by (rewrite SameFunctions; exact Functions).
-    assert (Values : G.E.H.host_values combination G.E.collector_instance true true handle_bytes prepared updated
+    assert (Values : G.E.H.host_values combination G.E.collector_instance true handle_bytes prepared updated
       shell_create_tag [word fields_slot] = G.E.H.allocate prepared output).
     { unfold G.E.H.host_values, G.E.H.transform, word; rewrite FieldsLive.
       cbn [G.E.H.H.obind G.E.H.checked_tag G.E.H.H.HTreeObj].
@@ -95,7 +95,7 @@ Local Open Scope list_scope.
           [Prepare [Scoped [Obs [SameFunctions [NextTyped [NextCapacity FieldsLive]]]]]]]]]].
       pose (inside := arguments ++ [word ref_slot]).
       assert (FunctionsNext : s_funcs updated = s_funcs G.E.allocated_store) by (rewrite SameFunctions; exact Functions).
-      assert (Failed : G.E.H.host_values combination G.E.collector_instance true true handle_bytes prepared updated shell_create_tag [word fields_slot] = None).
+      assert (Failed : G.E.H.host_values combination G.E.collector_instance true handle_bytes prepared updated shell_create_tag [word fields_slot] = None).
       { unfold G.E.H.host_values, G.E.H.transform, word; rewrite FieldsLive.
         cbn [G.E.H.H.obind G.E.H.checked_tag G.E.H.H.HTreeObj].
         rewrite get_tree_raw_create_tree; unfold G.E.H.T.create_tag.

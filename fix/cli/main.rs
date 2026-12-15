@@ -122,7 +122,7 @@ enum Command {
         #[arg(requires = "source")]
         destination: Option<String>,
     },
-    /// Manage trusted keys, compilers, taggers, and signing identities.
+    /// Manage trusted keys, compilers, and signing identities.
     #[command(subcommand)]
     Trust(TrustCommand),
     /// Evaluate an expression recursively (`-` reads a script from stdin).

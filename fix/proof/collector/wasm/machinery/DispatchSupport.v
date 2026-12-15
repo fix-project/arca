@@ -15,7 +15,7 @@ Local Open Scope list_scope.
   Proof.
     intros Within [final [Run [Trap|Post]]]; exists final; split; [exact Run|left; exact Trap|exact Run|].
     right; split; [exact Post|].
-    exact (G.E.collector_runs_capacity combination true true handle_bytes initial final Run Within).
+    exact (G.E.collector_runs_capacity combination true handle_bytes initial final Run Within).
   Qed.
 
   Lemma checked_rule_prefix cutoff state store frame middle post :

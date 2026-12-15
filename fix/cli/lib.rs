@@ -226,16 +226,12 @@ impl Client {
     ) -> Result<&mut session::Session, Error> {
         if self.session.is_none() {
             let mut remotes = self.remote_config()?;
-            for names in [
-                &mut remotes.policy.trusted_compilers,
-                &mut remotes.policy.trusted_taggers,
-            ] {
-                for name in names.iter_mut() {
-                    name.make_ascii_lowercase();
-                }
-                names.sort_unstable();
-                names.dedup();
+            let compilers = &mut remotes.policy.trusted_compilers;
+            for name in compilers.iter_mut() {
+                name.make_ascii_lowercase();
             }
+            compilers.sort_unstable();
+            compilers.dedup();
             let mut arguments = vec![
                 "--trust".into(),
                 remotes.policy.trusted_compilers.join("\n"),

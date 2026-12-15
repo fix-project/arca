@@ -29,7 +29,7 @@ whitespace-separated value from stdin when their argument is `-`.
 | --- | --- |
 | `repository` | Print the absolute path to the active `.fix` directory |
 | `think VALUE` | Take one Think step on a stored Thunk and print the result handle |
-| `schedule [--trusted-tagger CALLABLE]… COMBINATION` | Run a Fix combination with kernel scheduler effects; persist and print its result |
+| `schedule COMBINATION` | Run a Fix combination with kernel scheduler effects; persist and print its result |
 | `visit [--paths] VALUE` | Print reachable stored Objects once each; `--paths` prints NUL-separated data, record, index, and explicitly selected label paths relative to the repository's parent; omit literal Blobs and do not evaluate thunks |
 | `create-blob FILE… \| --files-from MANIFEST \| --string TEXT \| --u8 NUMBER \| --u32 NUMBER \| --u64 NUMBER` | File bytes or formatted argument → Blob handle(s); manifests contain NUL-separated paths, `-` reads stdin |
 | `create-tree [--bindings] VALUE… \| -` | Arguments, or stdin tokens → ordered Tree handle; `--bindings -` reads NUL-separated name/value pairs |
@@ -105,7 +105,7 @@ Calling an ELF requires a Tag `[author, ELF, "Runnable"]`. Its author must be a
 trusted compiler or the empty kernel author. All persisted Tags also need a
 valid SSH signature, including kernel-authored coupons.
 
-User SSH keys, signing identities, compiler trust, and callable-tagger trust live
+User SSH keys, signing identities, and compiler trust live
 in `$XDG_CONFIG_HOME/fix` (default `~/.config/fix`).
 Use `fix trust` to update them. Repository remotes live in `.fix/remotes` and
 cannot grant trust. See [remote runtimes](../remote/README.md) for configuration,

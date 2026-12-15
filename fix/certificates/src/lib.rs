@@ -18,7 +18,6 @@ pub struct Policy {
     pub identities: Vec<String>,
     pub authorized_keys: Vec<String>,
     pub trusted_compilers: Vec<String>,
-    pub trusted_taggers: Vec<String>,
     pub unsigned: bool,
 }
 

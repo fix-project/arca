@@ -97,13 +97,6 @@ pub unsafe extern "C" fn w2c_fix_detach_blob(fix: *mut w2c_fix, memory_idx: u32,
     unsafe { fixpoint::w2c_fix_detach_blob(fix, memory_idx, copy) }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn w2c_fix_create_tag_unchecked(fix: *mut w2c_fix, tree: u32) -> u32 {
-    let tree = descriptors::address(tree);
-    let result = descriptors::allocate();
-    unsafe { fixpoint::w2c_fix_create_tag_unchecked(fix, descriptors::address(result), tree) };
-    result
-}
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w2c_fix_create_blob_i64(fix: *mut w2c_fix, value: u64) -> u32 {
     let result = descriptors::allocate();
     unsafe { fixpoint::w2c_fix_create_blob_i64(fix, descriptors::address(result), value) };

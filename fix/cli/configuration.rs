@@ -451,12 +451,6 @@ pub enum TrustCommand {
     AddCompiler {
         compiler: String,
     },
-    AddTagger {
-        tagger: String,
-    },
-    RemoveTagger {
-        tagger: String,
-    },
     RemoveCompiler {
         compiler: String,
     },
@@ -487,17 +481,12 @@ pub fn trust(command: TrustCommand) -> Result<(), Box<dyn std::error::Error>> {
         TrustCommand::RemoveKey { key } => ("key", key, false),
         TrustCommand::AddIdentity { key } => ("identity", key, true),
         TrustCommand::RemoveIdentity { key } => ("identity", key, false),
-        TrustCommand::AddTagger { tagger } => ("tagger", tagger, true),
-        TrustCommand::RemoveTagger { tagger } => ("tagger", tagger, false),
         TrustCommand::AddCompiler { compiler } => ("compiler", compiler, true),
         TrustCommand::RemoveCompiler { compiler } => ("compiler", compiler, false),
         TrustCommand::List => {
             let policy = linux::load()?;
             for compiler in policy.trusted_compilers {
                 println!("compiler {compiler}");
-            }
-            for tagger in policy.trusted_taggers {
-                println!("tagger {tagger}");
             }
             for key in policy.authorized_keys {
                 println!("key {key}");
@@ -508,7 +497,7 @@ pub fn trust(command: TrustCommand) -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
     };
-    let value = if matches!(kind, "compiler" | "tagger") && linux::compiler(&value).is_err() {
+    let value = if kind == "compiler" && linux::compiler(&value).is_err() {
         let repository = Repository::discover(".").map_err(|error| format!("{error:?}"))?;
         if value.contains(':') {
             hex::encode(crate::remotes::resolve(&repository, &value)?)

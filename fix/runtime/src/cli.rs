@@ -129,7 +129,7 @@ fn execute(
     stdio: Option<u64>,
     command_id: Option<(common::protocol::session::Id, u64)>,
 ) -> Result<(u8, String), CliError> {
-    let mut trust = if let [flag, contents, rest @ ..] = arguments
+    let trust = if let [flag, contents, rest @ ..] = arguments
         && flag == "--trust"
     {
         arguments = rest;
@@ -187,9 +187,6 @@ fn execute(
         retained.as_ref().unwrap().clone()
     };
     let repository = storage.repository();
-    for name in &remotes.policy.trusted_taggers {
-        trust.trust_tagger_name(name).map_err(CliError::Trust)?;
-    }
     if command == "call" {
         if workers == 0 {
             return Err(CliError::Backend(
@@ -209,17 +206,6 @@ fn execute(
         return report(&backend, backend.call(combination));
     }
     if command == "schedule" {
-        let mut taggers = Vec::new();
-        while arguments
-            .first()
-            .is_some_and(|value| value == "--trusted-tagger")
-        {
-            let name = arguments
-                .get(1)
-                .ok_or(CliError::Usage("--trusted-tagger requires a callable"))?;
-            taggers.push(Tree::try_from(crate::api::resolve(repository, name)?)?);
-            arguments.drain(..2);
-        }
         let mut todos = Vec::new();
         while arguments.first().is_some_and(|value| value == "--todo") {
             let [_, name, uri, ..] = arguments.as_slice() else {
@@ -238,11 +224,6 @@ fn execute(
             return Err(CliError::Usage("expected a scheduler combination"));
         };
         let combination = Tree::try_from(crate::api::resolve(repository, combination)?)?;
-        for tagger in taggers {
-            trust
-                .add_tagger(&*storage, tagger)
-                .map_err(CliError::Trust)?;
-        }
         let backend = crate::api::Backend::new(storage, trust)
             .with_workers(workers)
             .with_profile(profile)

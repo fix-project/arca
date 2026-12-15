@@ -57,7 +57,7 @@ Local Open Scope list_scope.
     - replace (5+7*List.length (get_tree_raw witnesses)) with
         ((2+7*List.length (get_tree_raw witnesses))+3) by lia.
       eapply scope_trans; eassumption.
-    - split; [exact (G.E.collector_runs_capacity combination true true handle_bytes _ _ Prepare ValidatedWithin)|].
+    - split; [exact (G.E.collector_runs_capacity combination true handle_bytes _ _ Prepare ValidatedWithin)|].
       split; [exact LeftLive|]; split; [exact RightLive|]; split; [exact OperationLive|].
       split; [rewrite SameFunctions; exact Functions|]; auto.
   Qed.

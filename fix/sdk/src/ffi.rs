@@ -42,8 +42,6 @@ unsafe extern "C" {
     pub fn same_handle_bytes(arg0: u32, arg1: u32) -> u32;
     #[cfg(feature = "privileged")]
     pub fn clock() -> u64;
-    #[cfg(feature = "privileged")]
-    pub fn create_tag_unchecked(arg0: u32) -> u32;
     pub fn create_blob_i32(arg0: u32) -> u32;
     pub fn create_blob_i64(arg0: u64) -> u32;
     pub fn get_tree_element(arg0: u32, arg1: u32) -> u32;

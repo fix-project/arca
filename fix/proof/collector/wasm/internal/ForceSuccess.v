@@ -103,9 +103,9 @@ Local Open Scope list_scope.
     exists (compared allocated), mapped; split.
     2: { split; [exact Present|]; split; [exact Fresh|]; split; [exact Scoped|].
          change (G.E.H.observations allocated + 2 = G.E.H.observations state + 2); rewrite Obs; reflexivity. }
-    execute (G.E.collector_local_get combination true true handle_bytes state store locals 1%N (descriptor lhs_index) LhsLocal).
+    execute (G.E.collector_local_get combination true handle_bytes state store locals 1%N (descriptor lhs_index) LhsLocal).
     execute_under [descriptor lhs_index; word (if strict then 3 else 4)]
-      (G.E.collector_local_get combination true true handle_bytes state store locals 6%N (descriptor input_index) InputLocal).
+      (G.E.collector_local_get combination true handle_bytes state store locals 6%N (descriptor input_index) InputLocal).
     execute_under [descriptor lhs_index] Created.
     exact (same_run allocated store locals lhs_index (wasm_nat mapped) value value true Functions LhsNext Present ObservedNext).
   Qed.

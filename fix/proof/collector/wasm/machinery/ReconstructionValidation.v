@@ -9,7 +9,7 @@ Local Open Scope list_scope.
   #[local] Existing Instance C.collector_host.
   Local Notation treeh := G.E.H.H.HTreeObj.
 
-  Lemma unchecked_tag_spec value output : G.E.H.unchecked_tag true true value = Some output ->
+  Lemma unchecked_tag_spec value output : G.E.H.unchecked_tag value = Some output ->
     exists fields author body, value = treeh fields /\ get_tree_raw fields = author :: body /\
       output = treeh (create_tree_tagged true (get_tree_raw fields)).
   Proof.
@@ -28,14 +28,14 @@ Local Open Scope list_scope.
       v_to_e_list [descriptor index] ++ [AI_basic (BI_call 18%N)])
       (fun final => exists next output result,
         final = (next,store,Build_frame locals G.E.collector_instance,v_to_e_list [word output]) /\
-        G.E.H.unchecked_tag true true value = Some result /\ G.E.H.resolve next (wasm_nat output) = Some result /\
+        G.E.H.unchecked_tag value = Some result /\ G.E.H.resolve next (wasm_nat output) = Some result /\
         G.E.H.resolve state (wasm_nat output) = None /\ scope state next 1).
   Proof.
     intros Functions Live.
-    assert (Values : G.E.H.host_values combination G.E.collector_instance true true handle_bytes state store
-      shell_create_tag_unchecked [descriptor index] = G.E.H.H.obind (G.E.H.unchecked_tag true true value) (G.E.H.allocate state)).
+    assert (Values : G.E.H.host_values combination G.E.collector_instance true handle_bytes state store
+      shell_create_tag_unchecked [descriptor index] = G.E.H.H.obind (G.E.H.unchecked_tag value) (G.E.H.allocate state)).
     { unfold G.E.H.host_values, G.E.H.transform, descriptor; rewrite Live; reflexivity. }
-    destruct (G.E.H.unchecked_tag true true value) as [result|] eqn:Tag.
+    destruct (G.E.H.unchecked_tag value) as [result|] eqn:Tag.
     - cbn [G.E.H.H.obind] in Values.
       pose proof (checked_new_handle state store locals 18%N shell_create_tag_unchecked [descriptor index] result
         Functions eq_refl eq_refl eq_refl ltac:(discriminate) Values) as Allocate.

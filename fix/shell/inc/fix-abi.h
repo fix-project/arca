@@ -44,7 +44,6 @@ uint32_t w2c_fix_unsound_handle_bytes(struct w2c_fix *, uint32_t);
 void w2c_fix_read_handle_bytes(struct w2c_fix *, uint32_t, uint32_t);
 uint32_t w2c_fix_same_handle_bytes(struct w2c_fix *, uint32_t, uint32_t);
 uint64_t w2c_fix_clock(struct w2c_fix *);
-uint32_t w2c_fix_create_tag_unchecked(struct w2c_fix *, uint32_t);
 uint32_t w2c_fix_create_blob_i32(struct w2c_fix *, uint32_t);
 uint32_t w2c_fix_create_blob_i64(struct w2c_fix *, uint64_t);
 uint32_t w2c_fix_get_tree_element(struct w2c_fix *, uint32_t, uint32_t);

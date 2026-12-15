@@ -146,7 +146,7 @@ Local Open Scope list_scope.
     intros final [Final Classification]; subst final; normalize_checked.
     destruct rhs as [[[blob|node]|reference]|thunk|encoded]; cbn [G.E.H.H.value_type] in Classification; try discriminate.
     set (value := Thunk (G.E.H.H.Identification reference)).
-    assert (Values : G.E.H.host_values combination G.E.collector_instance true true handle_bytes state store
+    assert (Values : G.E.H.host_values combination G.E.collector_instance true handle_bytes state store
       shell_identification [descriptor rhs_index] = G.E.H.allocate state value).
     { unfold G.E.H.host_values, G.E.H.transform, descriptor; rewrite RhsLive; reflexivity. }
     destruct (new_handle_run state store inside 15%N shell_identification [descriptor rhs_index] value
