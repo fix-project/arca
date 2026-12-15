@@ -359,6 +359,10 @@ impl Storage for RepositoryStorage {
     fn add_tree(&self, children: &[Handle]) -> Tree {
         self.memory.add_tree(children)
     }
+
+    fn tag_tree(&self, tree: Tree) -> Tree {
+        self.memory.tag_tree(tree)
+    }
     unsafe fn add_tree_backing(&self, data: ImmutableBytes) -> Tree {
         unsafe { self.memory.add_tree_backing(data) }
     }

@@ -50,6 +50,8 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summarize: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abbreviate: Option<String>,
 }
 

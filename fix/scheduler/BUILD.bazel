@@ -1,5 +1,6 @@
 load("//programs/fix:defs.bzl", "fix_rust_program")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -8,7 +9,7 @@ rust_library(
     crate_name = "fixscheduler",
     edition = "2024",
     srcs = glob(["src/**/*.rs"]),
-    deps = ["//fix/handle", "//fix/sdk:sdk_import", "//fix/remote:transport", "//fix/remote:protocol", "@crates//:embedded-io", "@crates//:postcard"],
+    deps = ["//fix/handle", "//fix/sdk:sdk_import", "//fix/remote:transport", "//fix/remote:protocol", "@crates//:embedded-io", "@crates//:postcard", "@crates//:spin"],
     target_compatible_with = ["@platforms//cpu:wasm32"],
 )
 
@@ -16,18 +17,20 @@ rust_test(
     name = "distributed_test",
     srcs = ["tests/distributed.rs"],
     edition = "2024",
-    deps = ["//fix/handle", "//fix/repository", "//fix/remote", "//fix/remote:testing", "//fix/certificates", "@crates//:hex"],
-    data = ["//programs/fix/schedulers:parallel_elf", "//programs/fix/schedulers:distributed_elf", "//programs/fix/schedulers:serial_elf", "//programs/fix/schedulers:onepass_elf", "//programs/fix/schedulers:hint_elf", "//bootstrap:seed_tool", "//fix/cli:fix", "//programs/fix:compile_elf", "//programs/fix:addblob_elf", ":fanout_elf", ":work_elf"],
+    deps = ["//fix/handle", "//fix/repository", "//fix/remote", "//fix/remote:testing", "//fix/certificates", "//lib/common", "//tools/vmm:lib", "@crates//:hex"],
+    data = ["//programs/fix/schedulers:parallel_elf", "//programs/fix/schedulers:distributed_elf", "//programs/fix/schedulers:serial_elf", "//programs/fix/schedulers:onepass_elf", "//programs/fix/schedulers:hint_elf", "//programs/fix/schedulers:advisor_elf", "//bootstrap:seed_tool", "//fix/cli:fix", "//programs/fix:compile_elf", "//programs/fix:addblob_elf", "//tests/fix:continuation_native", ":fanout_elf", ":work_elf"],
     rustc_env = {
         "DISTRIBUTED": "$(rootpath //programs/fix/schedulers:distributed_elf)",
         "ONEPASS": "$(rootpath //programs/fix/schedulers:onepass_elf)",
         "HINT": "$(rootpath //programs/fix/schedulers:hint_elf)",
+        "ADVISOR": "$(rootpath //programs/fix/schedulers:advisor_elf)",
         "SERIAL": "$(rootpath //programs/fix/schedulers:serial_elf)",
         "PARALLEL": "$(rootpath //programs/fix/schedulers:parallel_elf)",
         "SEED": "$(rootpath //bootstrap:seed_tool)",
         "FIX": "$(rootpath //fix/cli:fix)",
         "COMPILER": "$(rootpath //programs/fix:compile_elf)",
         "ADD": "$(rootpath //programs/fix:addblob_elf)",
+        "CONTINUATION": "$(rootpath //tests/fix:continuation_native)",
         "WORK": "$(rootpath :work_elf)",
         "FANOUT": "$(rootpath :fanout_elf)",
     },
@@ -42,6 +45,7 @@ rust_test(
     crate_root = "tests/tasks.rs",
     edition = "2024",
     size = "small",
+    deps = ["@crates//:spin"],
 )
 
 rust_test(
@@ -63,6 +67,40 @@ rust_test(
 fix_rust_program(name = "fanout", src = "tests/fanout.rs", artifact_visibility = ["//visibility:public"])
 
 fix_rust_program(name = "work", src = "tests/work.rs", artifact_visibility = ["//visibility:public"])
+
+fix_rust_program(
+    name = "recovery",
+    src = "tests/recovery.rs",
+    deps = [":sdk"],
+    importers = True,
+    memories = 4,
+    rustc_flags = ["-Clink-arg=-zstack-size=8388608"],
+)
+
+sh_test(
+    name = "recovery_test",
+    srcs = ["tests/recovery.sh"],
+    args = [
+        "$(rootpath //fix/cli:fix)",
+        "$(rootpath //bootstrap:seed_tool)",
+        "$(rootpath //programs/fix:compile_elf)",
+        "$(rootpath //programs/fix:addblob_elf)",
+        "$(rootpath //programs/fix/parser:parser_elf)",
+        "$(rootpath :recovery_elf)",
+        "$(rootpath //tests/fix:recompute_native)",
+    ],
+    data = [
+        ":recovery_elf",
+        "//bootstrap:seed_tool",
+        "//fix/cli:fix",
+        "//programs/fix:addblob_elf",
+        "//programs/fix:compile_elf",
+        "//programs/fix/parser:parser_elf",
+        "//tests/fix:recompute_native",
+    ],
+    size = "large",
+    tags = ["kvm", "local"],
+)
 
 fix_rust_program(
     name = "evict_run",

@@ -1,12 +1,21 @@
 use crate::kthread::KCondvar;
-use alloc::sync::Arc;
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+#[cfg(not(feature = "no_memory_accounting"))]
+use common::buddy::DeallocationObserver;
 use common::{
     buddy::BuddyAllocator,
-    util::spinlock::{SpinLock, SpinLockGuard},
+    util::{
+        initcell::OnceLock,
+        spinlock::{SpinLock, SpinLockGuard},
+    },
 };
+use core::sync::atomic::{AtomicU64, Ordering};
+use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 
 pub mod accounting;
+
+pub const ACCOUNTING_ENABLED: bool = !cfg!(feature = "no_memory_accounting");
 
 struct Manager {
     accounting: Option<accounting::Accounting>,
@@ -16,9 +25,47 @@ struct Manager {
 
 impl Manager {
     fn accounting(&mut self) -> &mut accounting::Accounting {
-        self.accounting.get_or_insert_with(|| {
-            accounting::Accounting::new(BuddyAllocator.total_size(), BuddyAllocator.used_size())
-        })
+        if self.accounting.is_none() {
+            #[cfg(not(feature = "no_memory_accounting"))]
+            {
+                RETAINED_PAGES.get_or_init(|| {
+                    let pages = BuddyAllocator
+                        .len()
+                        .div_ceil(BuddyAllocator::MIN_ALLOCATION);
+                    let map = unsafe {
+                        Box::<[AtomicU64]>::new_zeroed_slice(pages.div_ceil(u64::BITS as usize))
+                            .assume_init()
+                    };
+                    BuddyAllocator::observe_deallocations(DeallocationObserver {
+                        before: forget_page,
+                        after: release_page,
+                    });
+                    map
+                });
+            }
+            let total = BuddyAllocator.total_size();
+            #[cfg(not(feature = "no_memory_accounting"))]
+            let used = BuddyAllocator.used_size();
+            #[cfg(feature = "no_memory_accounting")]
+            let used = total - BuddyAllocator.available_size();
+            self.accounting = Some(accounting::Accounting::new(total, used));
+            self.publish_counters();
+        }
+        self.accounting.as_mut().unwrap()
+    }
+
+    fn capacity(&self) -> (usize, usize) {
+        self.accounting.as_ref().map_or_else(
+            || (0, BuddyAllocator.used_size()),
+            |accounting| (accounting.reserved(), accounting.unreserved.used),
+        )
+    }
+
+    fn publish_counters(&self) {
+        if let Some(counters) = crate::host::os::evaluation_counters() {
+            let (reserved, unreserved_used) = self.capacity();
+            counters.set_capacity(reserved as u64, unreserved_used as u64);
+        }
     }
 }
 
@@ -28,6 +75,70 @@ static MANAGER: SpinLock<Manager> = SpinLock::new(Manager {
     smallest_waiter: None,
 });
 static CHANGED: KCondvar = KCondvar::new();
+static RETAINED_PAGES: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+
+fn page_bit(address: usize) -> Option<(&'static AtomicU64, u64)> {
+    let page = address.checked_sub(BuddyAllocator.base() as usize)?;
+    if !page.is_multiple_of(BuddyAllocator::MIN_ALLOCATION) {
+        return None;
+    }
+    let page = page / BuddyAllocator::MIN_ALLOCATION;
+    let width = u64::BITS as usize;
+    let word = RETAINED_PAGES.get()?.get(page / width)?;
+    Some((word, 1 << (page % width)))
+}
+
+#[cfg(not(feature = "no_memory_accounting"))]
+fn forget_page(address: *mut u8) -> bool {
+    page_bit(address as usize).is_some_and(|(word, bit)| {
+        word.load(Ordering::Relaxed) & bit != 0 && word.fetch_and(!bit, Ordering::AcqRel) & bit != 0
+    })
+}
+
+#[cfg(not(feature = "no_memory_accounting"))]
+fn release_page(bytes: usize) {
+    let mut manager = MANAGER.lock();
+    manager.accounting().release_unreserved(bytes);
+    wake_admissions(manager);
+}
+
+fn retain_backing(values: &[crate::prelude::Value], credit: &mut FreeMemory) {
+    let mut pages = HashMap::new();
+    crate::types::internal::Function::visit_page_allocations(values, &mut |address, size| {
+        pages.insert(address, size).is_none()
+    });
+    if RETAINED_PAGES.get().is_none() {
+        MANAGER.lock().accounting();
+    }
+    let mut pending: Vec<_> = pages
+        .into_iter()
+        .filter_map(|(address, size)| {
+            let (word, bit) = page_bit(address).expect("retained allocation outside Buddy");
+            (word.load(Ordering::Acquire) & bit == 0).then_some((word, bit, size))
+        })
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+
+    let _manager = MANAGER.lock();
+    let mut bytes = 0;
+    // The borrowed objects keep candidate allocations live across both checks.
+    pending.retain(|&(word, bit, size)| {
+        if word.load(Ordering::Relaxed) & bit != 0 {
+            return false;
+        }
+        bytes += size;
+        true
+    });
+    credit.0 = credit
+        .0
+        .checked_sub(bytes)
+        .expect("insufficient backing credit");
+    for &(word, bit, _) in &pending {
+        assert_eq!(word.fetch_or(bit, Ordering::Release) & bit, 0);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdmissionError {
@@ -61,6 +172,18 @@ pub fn available() -> usize {
     MANAGER.lock().accounting().unreserved.unused
 }
 
+pub fn publish_counters() {
+    MANAGER.lock().publish_counters();
+}
+
+pub fn admission_usage() -> (u64, u64, u64) {
+    let manager = MANAGER.lock();
+    let (reserved, unreserved_used) = manager.capacity();
+    let used = crate::host::os::evaluation_counters()
+        .map_or(0, |counters| counters.reserved_used.load(Ordering::Relaxed));
+    (reserved as u64, used, unreserved_used as u64)
+}
+
 pub fn wait_until_available(required: usize) -> Result<(), AdmissionError> {
     let mut manager = MANAGER.lock();
     loop {
@@ -84,6 +207,7 @@ pub fn wait_until_available(required: usize) -> Result<(), AdmissionError> {
 }
 
 fn wake_admissions(mut manager: SpinLockGuard<'_, Manager>) {
+    manager.publish_counters();
     if let Some(required) = manager.smallest_waiter
         && (manager.reservations == 0 || manager.accounting().unreserved.unused >= required)
     {
@@ -94,18 +218,36 @@ fn wake_admissions(mut manager: SpinLockGuard<'_, Manager>) {
 }
 
 impl Admission {
+    pub fn usage(&self) -> accounting::Usage {
+        *self.usage.lock()
+    }
+
     pub fn new(required: usize) -> Result<Self, AdmissionError> {
+        Self::reserve(required, 0)
+    }
+
+    fn reserve(required: usize, retained: usize) -> Result<Self, AdmissionError> {
         let mut manager = MANAGER.lock();
-        manager
-            .accounting()
-            .reserve(required)
-            .map_err(AdmissionError::from)?;
+        manager.accounting().reserve_retained(required, retained)?;
         manager.reservations += 1;
+        let used = if ACCOUNTING_ENABLED {
+            retained
+        } else {
+            required
+        };
+        if used != 0
+            && let Some(counters) = crate::host::os::evaluation_counters()
+        {
+            counters
+                .reserved_used
+                .fetch_add(used as u64, Ordering::Relaxed);
+        }
+        manager.publish_counters();
         Ok(Self {
             reserved: true,
             usage: SpinLock::new(accounting::Usage {
-                unused: required,
-                used: 0,
+                unused: required - used,
+                used,
             }),
         })
     }
@@ -118,48 +260,72 @@ impl Admission {
     }
 
     fn consume(&self, bytes: usize) -> Result<(), AdmissionError> {
+        if bytes == 0 {
+            return Ok(());
+        }
         if self.reserved {
-            return self.usage.lock().use_memory(bytes).map_err(Into::into);
+            let mut usage = self.usage.lock();
+            usage.use_memory(bytes)?;
+            if let Some(counters) = crate::host::os::evaluation_counters() {
+                counters
+                    .reserved_used
+                    .fetch_add(bytes as u64, Ordering::Relaxed);
+            }
+            return Ok(());
         }
         let mut manager = MANAGER.lock();
         manager.accounting().use_unreserved(bytes)?;
         self.usage.lock().used += bytes;
+        manager.publish_counters();
         Ok(())
     }
 
     fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
         if self.reserved {
-            self.usage.lock().release(bytes);
+            let mut usage = self.usage.lock();
+            usage.release(bytes);
+            decrease_reserved_usage(bytes);
             return;
         }
         let mut manager = MANAGER.lock();
         self.usage.lock().used -= bytes;
         manager.accounting().release_unreserved(bytes);
-        if bytes > 0 {
-            wake_admissions(manager);
-        }
+        wake_admissions(manager);
     }
 
-    pub fn retain(&self, bytes: usize) -> FreeMemory {
-        let mut manager = MANAGER.lock();
-        let mut usage = self.usage.lock();
-        if self.reserved {
-            manager.accounting().unreserve_used(&mut usage, bytes);
-        } else {
+    fn retain(&self, bytes: usize) -> FreeMemory {
+        if bytes == 0 {
+            return FreeMemory(0);
+        }
+        if !self.reserved {
+            let mut usage = self.usage.lock();
             usage.used = usage
                 .used
                 .checked_sub(bytes)
                 .expect("unbalanced retained memory");
+            return FreeMemory(bytes);
         }
+        let mut manager = MANAGER.lock();
+        let mut usage = self.usage.lock();
+        manager.accounting().unreserve_used(&mut usage, bytes);
+        decrease_reserved_usage(bytes);
+        manager.publish_counters();
         FreeMemory(bytes)
     }
 }
 
 impl Drop for Admission {
     fn drop(&mut self) {
-        let mut manager = MANAGER.lock();
         let usage = *self.usage.lock();
+        if !self.reserved && usage.used == 0 {
+            return;
+        }
+        let mut manager = MANAGER.lock();
         let changed = if self.reserved {
+            decrease_reserved_usage(usage.used);
             let mut remaining = usage;
             remaining.release(usage.used);
             manager.accounting().unreserve(remaining);
@@ -167,7 +333,7 @@ impl Drop for Admission {
             manager.reservations == 0 || usage.unused != 0 || usage.used != 0
         } else {
             manager.accounting().release_unreserved(usage.used);
-            usage.used != 0
+            true
         };
         if changed {
             wake_admissions(manager);
@@ -179,24 +345,51 @@ impl Drop for Admission {
 pub struct FreeMemory(usize);
 
 impl FreeMemory {
+    #[inline]
     pub fn new(bytes: usize) -> Result<Self, AdmissionError> {
-        MANAGER
-            .lock()
+        if !ACCOUNTING_ENABLED {
+            return Ok(Self(0));
+        }
+        let mut manager = MANAGER.lock();
+        manager
             .accounting()
             .use_unreserved(bytes)
             .map_err(AdmissionError::from)?;
+        manager.publish_counters();
         Ok(Self(bytes))
     }
 
+    #[inline]
     pub fn split(&mut self, bytes: usize) -> Self {
+        if !ACCOUNTING_ENABLED {
+            return Self(0);
+        }
         self.0 = self.0.checked_sub(bytes).expect("memory credit exceeded");
         Self(bytes)
+    }
+
+    #[inline]
+    pub fn transfer_backing(&mut self, value: &crate::prelude::Value) {
+        if ACCOUNTING_ENABLED {
+            retain_backing(core::slice::from_ref(value), self);
+        }
+    }
+}
+
+fn decrease_reserved_usage(bytes: usize) {
+    if bytes != 0
+        && let Some(counters) = crate::host::os::evaluation_counters()
+    {
+        counters
+            .reserved_used
+            .fetch_sub(bytes as u64, Ordering::Relaxed);
     }
 }
 
 impl Drop for FreeMemory {
+    #[inline]
     fn drop(&mut self) {
-        if self.0 > 0 {
+        if ACCOUNTING_ENABLED && self.0 > 0 {
             let mut manager = MANAGER.lock();
             manager.accounting().release_unreserved(self.0);
             wake_admissions(manager);
@@ -212,6 +405,9 @@ pub struct Budget {
     enforced: bool,
     limit: usize,
     used: usize,
+    // Published objects remain part of this invocation’s usage, but outlive its frame.
+    #[serde(skip)]
+    retained: usize,
     #[serde(skip)]
     account: Option<Arc<Admission>>,
     #[serde(skip)]
@@ -224,6 +420,7 @@ impl Clone for Budget {
             enforced: self.enforced,
             limit: self.limit,
             used: self.used,
+            retained: self.retained,
             account: None,
             capacity_failure: None,
         }
@@ -236,6 +433,7 @@ impl Budget {
             enforced: true,
             limit,
             used: 0,
+            retained: 0,
             account: None,
             capacity_failure: None,
         }
@@ -247,7 +445,11 @@ impl Budget {
     pub fn enforce(&mut self, enforced: bool) {
         self.enforced = enforced;
     }
-    pub fn attach(&mut self, account: Arc<Admission>) -> Result<(), Exhausted> {
+    #[inline]
+    pub fn attach(&mut self, account: &Arc<Admission>) -> Result<(), Exhausted> {
+        if !ACCOUNTING_ENABLED {
+            return Ok(());
+        }
         assert!(self.account.is_none());
         while let Err(error) = account.consume(self.used) {
             if account.reserved {
@@ -259,22 +461,65 @@ impl Budget {
                 return Err(Exhausted);
             }
         }
-        self.account = Some(account);
+        self.account = Some(account.clone());
         Ok(())
     }
 
+    #[inline]
     pub fn capacity_failure(&self) -> Option<AdmissionError> {
-        self.capacity_failure
+        if ACCOUNTING_ENABLED {
+            self.capacity_failure
+        } else {
+            None
+        }
     }
 
-    pub fn retain(&self, bytes: usize) -> Option<FreeMemory> {
-        self.account.as_ref().map(|account| account.retain(bytes))
+    #[inline]
+    pub fn retain(&mut self, bytes: usize) -> Option<FreeMemory> {
+        if !ACCOUNTING_ENABLED {
+            return Some(FreeMemory(0));
+        }
+        let memory = self.account.as_ref()?.retain(bytes);
+        self.retained += bytes;
+        Some(memory)
     }
+
+    pub fn resume_retained(
+        &mut self,
+        credit: &mut FreeMemory,
+    ) -> Result<Arc<Admission>, AdmissionError> {
+        if !ACCOUNTING_ENABLED {
+            return Admission::new(self.limit).map(Arc::new);
+        }
+        assert!(self.account.is_none() && self.retained == 0);
+        assert_eq!(self.used, credit.0);
+        let account = Arc::new(Admission::reserve(self.limit, credit.0)?);
+        credit.0 = 0;
+        self.account = Some(account.clone());
+        Ok(account)
+    }
+
+    #[inline]
     pub fn used(&self) -> usize {
-        self.used
+        if ACCOUNTING_ENABLED { self.used } else { 0 }
     }
 
+    #[inline]
+    pub fn checkpoint(&self) -> Self {
+        if !ACCOUNTING_ENABLED {
+            return Self::new(self.limit);
+        }
+        let mut frame = self.clone();
+        frame.used -= frame.retained;
+        frame.retained = 0;
+        frame
+    }
+
+    #[inline]
     pub fn charge(&mut self, bytes: usize) -> Result<(), Exhausted> {
+        if !ACCOUNTING_ENABLED {
+            return Ok(());
+        }
         loop {
             match self.try_charge(bytes) {
                 Err(Exhausted) if self.waits_for_unreserved() => {
@@ -313,7 +558,11 @@ impl Budget {
         Ok(())
     }
 
+    #[inline]
     pub fn release(&mut self, bytes: usize) {
+        if !ACCOUNTING_ENABLED {
+            return;
+        }
         self.used -= bytes;
         if let Some(account) = &self.account {
             account.release(bytes);
@@ -321,7 +570,7 @@ impl Budget {
     }
 
     pub fn set_limit(&mut self, limit: usize) -> Result<(), Exhausted> {
-        if self.enforced && self.used > limit {
+        if ACCOUNTING_ENABLED && self.enforced && self.used > limit {
             return Err(Exhausted);
         }
         self.limit = limit;
@@ -332,8 +581,57 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "no_memory_accounting"))]
     use core::sync::atomic::{AtomicBool, Ordering};
 
+    #[cfg(feature = "no_memory_accounting")]
+    #[test]
+    fn no_memory_accounting_limits_reservations_and_ignores_usage() {
+        let capacity = available();
+        let permit = Arc::new(Admission::new(capacity).unwrap());
+        assert_eq!(available(), 0);
+        assert!(Admission::new(1).is_err());
+
+        let mut memory = Budget::new(capacity);
+        memory.attach(&permit).unwrap();
+        memory.charge(usize::MAX).unwrap();
+        assert_eq!(permit.usage().used, capacity);
+        assert_eq!(available(), 0);
+        drop(FreeMemory::new(usize::MAX).unwrap());
+
+        drop(permit);
+        let mut credit = memory.retain(capacity).unwrap();
+        let mut frame = memory.checkpoint();
+        let resumed = frame.resume_retained(&mut credit).unwrap();
+        assert_eq!(available(), 0);
+        drop(resumed);
+        assert_eq!(available(), capacity);
+    }
+
+    #[cfg(not(feature = "no_memory_accounting"))]
+    #[test]
+    fn retained_frame_can_be_readmitted_without_a_second_charge() {
+        let available = available();
+        let limit = 16384;
+        let mut running = Budget::new(limit);
+        running
+            .attach(&Arc::new(Admission::new(limit).unwrap()))
+            .unwrap();
+        running.charge(8192).unwrap();
+        let mut frame = running.checkpoint();
+        let mut credit = running.retain(frame.used()).unwrap();
+        drop(running);
+
+        assert_eq!(super::available(), available - 8192);
+        let other = Admission::new(available - limit).unwrap();
+        let resumed = frame.resume_retained(&mut credit).unwrap();
+        assert_eq!(super::available(), 0);
+        assert_eq!(resumed.usage().used, 8192);
+        drop((credit, frame, resumed, other));
+        assert_eq!(super::available(), available);
+    }
+
+    #[cfg(not(feature = "no_memory_accounting"))]
     #[test]
     fn admission_waits_for_a_release_that_makes_its_budget_available() {
         let budget = 8192;
@@ -345,7 +643,7 @@ mod tests {
             let mut privileged = Budget::new(0);
             privileged.enforce(false);
             privileged
-                .attach(Arc::new(Admission::unreserved()))
+                .attach(&Arc::new(Admission::unreserved()))
                 .unwrap();
             privileged.charge(budget).unwrap();
             waiter.store(true, Ordering::Release);

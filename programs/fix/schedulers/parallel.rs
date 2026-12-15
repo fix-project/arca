@@ -16,8 +16,7 @@ pub struct Parallel<'a> {
 
 impl Scheduler for Parallel<'_> {
     fn complete(&self, result: &Value) -> Result<(), Error> {
-        fixscheduler::storage::persist(result)?;
-        Ok(())
+        fixscheduler::storage::persist_completion(result)
     }
 
     /// Reuse an Eval coupon or queue dependency evaluation for any worker.
@@ -106,18 +105,14 @@ impl Scheduler for Parallel<'_> {
             }
         }
         let cluster = self.cluster().await?;
-        let mut failures = alloc::vec::Vec::new();
-        for (location, name) in cluster.sources(value)? {
-            match cluster.request_transfer(location, value).await {
-                Ok(Some(value)) => return Ok(value),
-                Ok(None) => (),
-                Err(error) => failures.push(alloc::format!("{name}: {error:?}")),
-            }
+        match cluster.load_backing(value).await {
+            Ok(Some(value)) => Ok(value),
+            Ok(None) => Err(Error::OutOfBounds),
+            Err(error) => Err(self.graph.fail(
+                Error::OutOfBounds,
+                alloc::format!("could not load data: {error}"),
+            )),
         }
-        if !failures.is_empty() {
-            panic!("could not load data: {}", failures.join("; "));
-        }
-        Err(Error::OutOfBounds)
     }
 }
 
@@ -133,18 +128,20 @@ impl<'a> Parallel<'a> {
         }
         let data = policy.load(input).await?;
         let children = fields(&data)?;
-        let evaluation = fixscheduler::progress::evaluation(1, input);
+        let progress = fixscheduler::progress::tree(input, children.len(), !policy.discovering());
         let result = async {
-            let coupons = fixscheduler::executor::task::try_join_all(
-                children
-                    .iter()
-                    .map(|child| alloc::boxed::Box::pin(policy.eval(child))),
-            )
-            .await?;
+            let coupons =
+                fixscheduler::executor::task::try_join_all(children.iter().map(|child| {
+                    let progress = &progress;
+                    alloc::boxed::Box::pin(async move {
+                        policy.eval(child).await.inspect(|_| progress.completed())
+                    })
+                }))
+                .await?;
             collector::eval_tree(policy, input, &coupons, retain).await
         }
         .await;
-        evaluation.finish(result)
+        progress.finish(result)
     }
 
     /// Reuse the connections and inventories of the configured remote machines.
@@ -155,7 +152,7 @@ impl<'a> Parallel<'a> {
             return Ok(cluster);
         }
         let cluster = alloc::rc::Rc::new(
-            fixscheduler::remote::Cluster::connect(&fixscheduler::io::Io, true).await?,
+            fixscheduler::remote::Cluster::connect(&fixscheduler::io::Io).await?,
         );
         Ok(self.cluster.borrow_mut().get_or_insert(cluster).clone())
     }

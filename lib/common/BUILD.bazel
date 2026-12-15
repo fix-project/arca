@@ -17,6 +17,9 @@ rust_library(
             "core_local_cache",
         ],
         "//conditions:default": [],
+    }) + select({
+        "//build:no_memory_accounting": ["no_memory_accounting"],
+        "//conditions:default": [],
     }),
     proc_macro_deps = ["//tools/macros"],
     deps = [

@@ -74,6 +74,7 @@ impl Session {
         let mut session = Self::new(true);
         let inner = Arc::get_mut(&mut session).unwrap();
         inner.session_id = broker.settings.id;
+        broker.initialize_top(inner.node_identity);
         inner.broker = Some(broker);
         session
     }

@@ -8,14 +8,15 @@ use std::{
 };
 
 fn command(fix: &Path, args: &[&str]) -> std::process::Output {
+    let scheduler = env::var("FIX_TEST_SCHEDULER").unwrap_or_else(|_| "scheduler".into());
     Command::new(fix)
+        .args(["--config", &format!("scheduler={scheduler}")])
         .args(args)
         .env("FIX_UNSIGNED", "true")
         .env("FIX_JOBS", env::var("FIX_TEST_JOBS").unwrap())
         .env("FIX_TRUST", ".fix/trust")
         .env("FIX_CONFIG_DIR", env::current_dir().unwrap().join("config"))
         .env("XDG_DATA_HOME", env::current_dir().unwrap().join("data"))
-        .env("FIX_SCHEDULER", "scheduler")
         .env("FIX_PARSER", "fix-parser")
         .output()
         .unwrap()

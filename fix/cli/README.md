@@ -211,10 +211,8 @@ signed coupon certificates described in [remote runtimes](../remote/README.md).
 
 ## Progress
 
-Progress is a line log on stderr. Named operations log their start and end.
-End lines include elapsed time. Byte transfers with measured payloads also
-report the byte count and average rate. Use `--config summarize=true` for per-worker
-statistics. Stdout carries Fix values and protocol data.
+Use `--config summarize=true` for per-worker statistics on stderr.
+Stdout carries Fix values and protocol data.
 
 The expression parser returns a one-element Tree containing its parsed value.
 Panic and trap responses are reported as parser errors, with the source and

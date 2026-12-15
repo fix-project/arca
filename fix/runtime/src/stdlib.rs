@@ -9,13 +9,11 @@ pub fn build_environment(storage: &dyn Storage) -> Handle {
     for (name, blob) in PRIMITIVES {
         let name = storage.add_blob(name.as_bytes());
         let primitive = storage.add_blob(blob);
-        let primitive = storage
-            .add_tree(&[
-                primitive.object().into_ref().into(),
-                primitive.into(),
-                Blob::literal(b"Runnable").unwrap().into(),
-            ])
-            .tag_descriptor();
+        let primitive = storage.tag_tree(storage.add_tree(&[
+            primitive.object().into_ref().into(),
+            primitive.into(),
+            Blob::literal(b"Runnable").unwrap().into(),
+        ]));
         environment.push(storage.add_tree(&[name.into(), primitive.into()]).into());
     }
     storage.add_tree(&environment).into()

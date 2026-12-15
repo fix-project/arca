@@ -12,6 +12,7 @@ uint32_t w2c_fix_coordinate_handles(struct w2c_fix *, uint32_t, uint32_t, uint32
 uint32_t w2c_fix_get_type(struct w2c_fix *, uint32_t);
 void w2c_fix_close(struct w2c_fix *, uint32_t);
 uint32_t w2c_fix_create_blob(struct w2c_fix *, uint32_t, uint32_t);
+uint32_t w2c_fix_create_blob_from_range(struct w2c_fix *, uint32_t, uint32_t);
 uint32_t w2c_fix_attach_blob(struct w2c_fix *, uint32_t, uint32_t);
 uint32_t w2c_fix_access_blob(struct w2c_fix *, uint32_t, uint32_t, uint32_t,
                              uint32_t);

@@ -31,6 +31,10 @@ rust_static_library(
     srcs = glob(["src/**/*.rs"]),
     compile_data = [":bindings"],
     crate_name = "fixshell",
+    crate_features = select({
+        "//build:no_memory_accounting": ["no_memory_accounting"],
+        "//conditions:default": [],
+    }),
     platform = ARCA_USER,
     rustc_env = {"WASM_BINDINGS": "$(execpath :bindings)"},
     deps = [

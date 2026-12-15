@@ -2,10 +2,16 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
+NAME_FEATURES = select({
+    "//build:no_machine_names": ["no_machine_names"],
+    "//conditions:default": [],
+})
+
 rust_library(
     name = "storage",
     srcs = glob(["src/**/*.rs"]),
     crate_name = "fixstorage",
+    crate_features = NAME_FEATURES,
     edition = "2024",
     deps = [
         "//fix/handle",
@@ -21,6 +27,7 @@ rust_library(
 rust_test(
     name = "tests",
     crate = ":storage",
+    crate_features = NAME_FEATURES,
     edition = "2024",
     timeout = "short",
 )

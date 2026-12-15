@@ -49,7 +49,7 @@ struct State {
     paths: Vec<Path>,
     inventories: BTreeMap<NodeId, Rc<Inventory>>,
     capacity: BTreeMap<NodeId, (u64, WorkerCapacity)>,
-    transfers: BTreeMap<NodeId, Transfers>,
+    transfers: BTreeMap<NodeId, Rc<RefCell<Transfers>>>,
     links: BTreeMap<LinkId, Rc<Link>>,
     incoming: Vec<Connection>,
     incoming_tasks: BTreeMap<(NodeId, TaskKey), usize>,
@@ -57,6 +57,28 @@ struct State {
     waiters: Vec<Waker>,
 }
 type TaskKey = (u64, protocol::Name);
+
+impl State {
+    fn update_routes(&mut self, local: NodeId) -> Vec<Path> {
+        let routes = self.topology.routes(local);
+        core::mem::replace(&mut self.paths, routes)
+            .into_iter()
+            .filter(|old| !self.paths.iter().any(|route| route.node == old.node))
+            .collect()
+    }
+}
+
+fn report_disconnected(routes: Vec<Path>) {
+    for route in routes {
+        super::report_node_status(
+            &route.name,
+            "unavailable",
+            None,
+            "connection closed",
+            Some(route.node),
+        );
+    }
+}
 
 #[derive(Default)]
 struct Transfers {
@@ -67,7 +89,59 @@ struct Transfers {
 
 pub(super) struct Route {
     pub path: Path,
-    pub information: Information,
+    pub information: Worker,
+}
+
+#[derive(Clone, Default)]
+pub struct Worker {
+    pub parallelism: u32,
+    pub memory_bytes: Option<u64>,
+    pub memory_capacity_bytes: Option<u64>,
+    inventory: Option<Rc<Inventory>>,
+    transfers: Option<Rc<RefCell<Transfers>>>,
+}
+
+impl Worker {
+    pub fn local(parallelism: u32, available: u64, total: u64) -> Self {
+        Self {
+            parallelism,
+            memory_bytes: Some(available),
+            memory_capacity_bytes: Some(total),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn status(&self) -> Information {
+        Information {
+            parallelism: self.parallelism,
+            memory_bytes: self.memory_bytes,
+            memory_capacity_bytes: self.memory_capacity_bytes,
+            ..Information::default()
+        }
+    }
+
+    pub fn has_backing(&self, name: &protocol::Name) -> bool {
+        self.inventory
+            .as_ref()
+            .is_some_and(|inventory| inventory.data.binary_search(name).is_ok())
+            || self
+                .transfers
+                .as_ref()
+                .is_some_and(|transfers| transfers.borrow().data.contains(name))
+    }
+
+    pub fn has_result(&self, operation: u64, input: protocol::Name) -> bool {
+        let key = (operation, input);
+        self.inventory.as_ref().is_some_and(|inventory| {
+            inventory
+                .results
+                .binary_search_by_key(&key, task_key)
+                .is_ok()
+        }) || self.transfers.as_ref().is_some_and(|transfers| {
+            let transfers = transfers.borrow();
+            transfers.results.contains(&key) || transfers.coupons.contains_key(&key)
+        })
+    }
 }
 
 struct Link {
@@ -93,12 +167,14 @@ struct LinkState {
 struct RequestInbox {
     messages: VecDeque<Message>,
     closed: bool,
+    failure: Option<Rc<str>>,
     reader: Option<Waker>,
 }
 
 impl RequestInbox {
-    fn close(&mut self) {
+    fn close(&mut self, failure: Option<Rc<str>>) {
         self.closed = true;
+        self.failure = failure;
         if let Some(reader) = self.reader.take() {
             reader.wake();
         }
@@ -222,6 +298,7 @@ impl Network {
         information.data.sort_unstable();
         information.results.sort_unstable_by_key(task_key);
         let information = entry.insert(Rc::new(information)).clone();
+        state.transfers.entry(node).or_default();
         for link in state.links.values().filter(|link| Some(link.id) != from) {
             link.enqueue(Packet::Inventory(node, (*information).clone()));
         }
@@ -289,7 +366,7 @@ impl Network {
             {
                 let links: Vec<_> = network.state.borrow().links.values().cloned().collect();
                 for link in links {
-                    network.disconnect(&link);
+                    network.disconnect(&link, None);
                 }
                 network.reporting.borrow_mut().take();
             }
@@ -349,12 +426,14 @@ impl Network {
                 .collect(),
         };
         state.topology.update(advertisement.clone());
-        state.paths = state.topology.routes(self.node);
+        let disconnected = state.update_routes(self.node);
         let mut update = Topology::default();
         update.update(advertisement);
         for link in state.links.values() {
             link.enqueue(Packet::Topology(update.clone()));
         }
+        drop(state);
+        report_disconnected(disconnected);
     }
 
     pub(super) fn routes(&self) -> Vec<Route> {
@@ -365,32 +444,17 @@ impl Network {
             .filter_map(|path| {
                 let inventory = state.inventories.get(&path.node)?;
                 let &(_, capacity) = state.capacity.get(&path.node)?;
-                let mut information = Information {
-                    parallelism: capacity.parallelism,
-                    memory_bytes: Some(capacity.available_bytes),
-                    memory_capacity_bytes: Some(capacity.total_bytes),
-                    data: inventory.data.clone(),
-                    results: inventory.results.clone(),
-                    ..Information::default()
-                };
-                if let Some(transfers) = state.transfers.get(&path.node) {
-                    information.data.extend(transfers.data.iter().copied());
-                    information.results.extend(
-                        transfers
-                            .results
-                            .iter()
-                            .map(|&(operation, input)| protocol::Task { operation, input }),
-                    );
-                    information.results.extend(
-                        transfers
-                            .coupons
-                            .keys()
-                            .map(|&(operation, input)| protocol::Task { operation, input }),
-                    );
-                }
                 Some(Route {
                     path: path.clone(),
-                    information,
+                    information: Worker {
+                        inventory: Some(inventory.clone()),
+                        transfers: state.transfers.get(&path.node).cloned(),
+                        ..Worker::local(
+                            capacity.parallelism,
+                            capacity.available_bytes,
+                            capacity.total_bytes,
+                        )
+                    },
                 })
             })
             .collect()
@@ -470,7 +534,7 @@ impl Network {
             super::report_node_status(
                 &link.name,
                 "available",
-                Some(&route.information),
+                Some(&route.information.status()),
                 "",
                 Some(node),
             );
@@ -561,9 +625,12 @@ impl Network {
         link.pumps.borrow_mut().push(Io.spawn(async move {
             let mut stream = raw.as_ref();
             loop {
-                let frame =
-                    protocol::asynchronous::receive_packet(&mut stream, protocol::MAX_MESSAGE_SIZE)
-                        .await;
+                let frame = protocol::asynchronous::receive_packet_with_payload_limit(
+                    &mut stream,
+                    protocol::MAX_MESSAGE_SIZE,
+                    || super::transfer_limit().unwrap_or(0),
+                )
+                .await;
                 let (Some(network), Some(link)) = (network.upgrade(), reading.upgrade()) else {
                     return;
                 };
@@ -580,10 +647,10 @@ impl Network {
                     Ok(None) => None,
                     Err(error) => Some(alloc::format!("{error}")),
                 };
-                if let Some(reason) = reason {
+                if let Some(reason) = &reason {
                     let _ = log(&alloc::format!("remote link {}: {reason}", link.name));
                 }
-                network.disconnect(&link);
+                network.disconnect(&link, reason.map(Rc::from));
                 return;
             }
         }));
@@ -611,12 +678,9 @@ impl Network {
                 let Some(frame) = frame else {
                     return;
                 };
-                if protocol::asynchronous::send_packet(&mut stream, frame)
-                    .await
-                    .is_err()
-                {
+                if let Err(error) = protocol::asynchronous::send_packet(&mut stream, frame).await {
                     if let (Some(network), Some(link)) = (network.upgrade(), writing.upgrade()) {
-                        network.disconnect(&link);
+                        network.disconnect(&link, Some(Rc::from(alloc::format!("{error}"))));
                     }
                     return;
                 }
@@ -625,7 +689,7 @@ impl Network {
         Ok(link)
     }
 
-    fn disconnect(&self, link: &Rc<Link>) {
+    fn disconnect(&self, link: &Rc<Link>, failure: Option<Rc<str>>) {
         {
             let mut state = link.state.borrow_mut();
             if state.closed {
@@ -639,7 +703,7 @@ impl Network {
                 w.wake();
             }
             for inbox in state.requests.values() {
-                inbox.borrow_mut().close();
+                inbox.borrow_mut().close(failure.clone());
             }
         }
         link.raw.close();
@@ -666,13 +730,15 @@ impl Network {
             Packet::Topology(topology) => {
                 let mut state = self.state.borrow_mut();
                 if let Some(updates) = state.topology.merge_updates(topology) {
-                    state.paths = state.topology.routes(self.node);
+                    let disconnected = state.update_routes(self.node);
                     for w in state.waiters.drain(..) {
                         w.wake();
                     }
                     for other in state.links.values().filter(|other| other.id != link.id) {
                         other.enqueue(Packet::Topology(updates.clone()));
                     }
+                    drop(state);
+                    report_disconnected(disconnected);
                 }
             }
             Packet::Inventory(node, information) => {
@@ -736,11 +802,19 @@ impl Network {
                 if let Some(inbox) = state.requests.get(&id) {
                     let mut inbox = inbox.borrow_mut();
                     inbox.messages.clear();
-                    inbox.close();
+                    inbox.close(None);
                 }
             }
         }
         Ok(())
+    }
+
+    pub(super) fn is_direct(&self, node: NodeId) -> bool {
+        self.state
+            .borrow()
+            .links
+            .values()
+            .any(|link| link.node == node && !link.state.borrow().closed)
     }
 
     pub(super) fn open(
@@ -819,7 +893,7 @@ impl Network {
     ) {
         // Successful transfers are evidence about the immediate recipient only.
         let mut state = self.state.borrow_mut();
-        let transfers = state.transfers.entry(node).or_default();
+        let mut transfers = state.transfers.entry(node).or_default().borrow_mut();
         transfers.data.extend(names.iter().copied());
         if let Some(task) = task {
             transfers.results.insert(task_key(task));
@@ -828,8 +902,8 @@ impl Network {
 
     pub(super) fn coupon(&self, node: NodeId, task: &protocol::Task) -> Option<protocol::Name> {
         let state = self.state.borrow();
-        let coupons = &state.transfers.get(&node)?.coupons;
-        coupons.get(&task_key(task)).copied()
+        let transfers = state.transfers.get(&node)?.borrow();
+        transfers.coupons.get(&task_key(task)).copied()
     }
 
     pub(super) fn offers_coupons(&self, node: NodeId) -> bool {
@@ -837,7 +911,7 @@ impl Network {
             .borrow()
             .transfers
             .get(&node)
-            .is_some_and(|transfer| !transfer.coupons.is_empty())
+            .is_some_and(|transfer| !transfer.borrow().coupons.is_empty())
     }
 
     fn record_proposal(&self, node: NodeId, message: &Message) {
@@ -863,7 +937,7 @@ impl Network {
         let mut names = names.peekable();
         if names.peek().is_some() || !coupons.is_empty() {
             let mut state = self.state.borrow_mut();
-            let transfers = state.transfers.entry(node).or_default();
+            let mut transfers = state.transfers.entry(node).or_default().borrow_mut();
             transfers.data.extend(names);
             let kernel = fixhandle::Tree::empty();
             for coupon in coupons {
@@ -926,13 +1000,16 @@ impl Link {
 }
 
 impl Request {
-    pub(super) async fn read(&self) -> Option<Message> {
+    pub(super) async fn read(&self) -> Result<Option<Message>, protocol::Error<IoError>> {
         poll_fn(|cx| {
             let mut inbox = self.inbox.borrow_mut();
             if let Some(packet) = inbox.messages.pop_front() {
-                Poll::Ready(Some(packet))
+                Poll::Ready(Ok(Some(packet)))
             } else if inbox.closed {
-                Poll::Ready(None)
+                Poll::Ready(match &inbox.failure {
+                    Some(reason) => Err(protocol::Error::Connection(String::from(reason.as_ref()))),
+                    None => Ok(None),
+                })
             } else {
                 inbox.reader = Some(cx.waker().clone());
                 Poll::Pending

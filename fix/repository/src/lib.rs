@@ -33,6 +33,7 @@ pub enum StorageError {
     InvalidComparisonBit,
     InvalidValueBit,
     InvalidSelection,
+    OpaqueContinuation,
 }
 
 #[derive(Debug)]
@@ -533,7 +534,23 @@ impl Repository {
     }
 
     pub fn labels(&self) -> Result<Vec<String>, RepositoryError> {
-        let mut names = fs::read_dir(&format!("{}/labels", self.path))?;
+        let root = format!("{}/labels", self.path);
+        let mut directories = alloc::vec![String::new()];
+        let mut names = Vec::new();
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(&format!("{root}/{directory}"))? {
+                let name = format!("{directory}{entry}");
+                let path = format!("{root}/{name}");
+                match fs::is_directory(&path) {
+                    Ok(true) if fs::read_link(&path).is_err() => {
+                        directories.push(format!("{name}/"))
+                    }
+                    Ok(_) => names.push(name),
+                    Err(ErrorKind::NotFound) => (),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
         names.sort();
         Ok(names)
     }
@@ -699,6 +716,7 @@ impl Repository {
         let path = self.label_path(name)?;
         let value = self.lookup(value.as_bytes())?;
         self.check_label_backing(value)?;
+        fs::mkdir(path.rsplit_once('/').unwrap().0)?;
         self.write_atomic(&path, format!("{value}\n").as_bytes())
     }
 
@@ -783,15 +801,19 @@ impl Repository {
     }
 
     fn label_path(&self, name: &str) -> Result<String, RepositoryError> {
-        if name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.contains('/')
-            || name.contains('\0')
-        {
+        if name.contains('\0') || name.split('/').any(|part| matches!(part, "" | "." | "..")) {
             return Err(RepositoryError::InvalidLabel);
         }
-        Ok(format!("{}/labels/{name}", self.path))
+        let mut path = format!("{}/labels", self.path);
+        let mut parts = name.split('/').peekable();
+        while let Some(part) = parts.next() {
+            path.push('/');
+            path.push_str(part);
+            if parts.peek().is_some() && fs::read_link(&path).is_ok() {
+                return Err(RepositoryError::InvalidLabel);
+            }
+        }
+        Ok(path)
     }
 
     fn data_key(bytes: &[u8; 32]) -> String {

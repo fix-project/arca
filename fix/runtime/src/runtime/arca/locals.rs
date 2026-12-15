@@ -10,7 +10,7 @@ struct Promotion<'a, S> {
     promoted: HashMap<usize, Handle>,
     owners: Vec<ObjectOwner>,
     retained: usize,
-    memory: &'a kernel::memory::Budget,
+    memory: &'a mut kernel::memory::Budget,
 }
 
 impl<S: Storage + AsRef<MemoryStorage>> Promotion<'_, S> {
@@ -33,10 +33,15 @@ impl<S: Storage + AsRef<MemoryStorage>> Promotion<'_, S> {
             if handle.is_tree_data() {
                 data = self.backing(data);
             }
-            if !data.is_empty() && (handle.is_tree_data() || data.len() > 30) {
+            if kernel::memory::ACCOUNTING_ENABLED
+                && !data.is_empty()
+                && (handle.is_tree_data() || data.len() > 30)
+            {
                 self.retained = self.retained.saturating_add(cost);
-                if let Some(memory) = self.memory.retain(cost) {
-                    data = data.retain(memory);
+                if let Some(mut memory) = self.memory.retain(cost) {
+                    let metadata = memory.split(fixhandle::accounting::RECORD);
+                    memory.transfer_backing(&data.value());
+                    data = data.retain(metadata);
                 }
             }
             let object: Handle = if handle.is_tree_data() {
@@ -89,7 +94,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         function: &mut Function,
         objects: Tuple,
         slots: &[u8],
-        memory: &kernel::memory::Budget,
+        memory: &mut kernel::memory::Budget,
         descriptors: &mut DescriptorOwners,
     ) -> Result<usize, StorageError> {
         let (slots, remainder) = slots.as_chunks::<4>();

@@ -8,7 +8,10 @@ All scheduler programs use the `fixscheduler` SDK. Each policy implements `execu
 | `parallel` | Resolves dependencies locally using all configured workers. |
 | `distributed` | Delegates whole Eval/Think requests to the first reachable remote. With no execution remotes it runs locally; a failed configured delegation is an error. |
 | `onepass` | Prefers cached results, then maximizes resident input and dependency-output bytes. Ties favor greater parallelism, then the local worker. |
-| `hint` | The default scheduler. Starts with OnePass placement, pulls computations back when transferring their outputs would cost more, and spreads wide independent work with weak locality across available remote capacity. |
+| `hint` | The default scheduler. Refines OnePass placement. Retains final results and intermediate Apply and Eval coupons for inputs marked with `fix::canonicalize`. |
+| `spacetime` | Uses Hint placement. Retains locally computed coupons when the result descriptor's byte length divided by elapsed evaluation time is below 100 MiB/s. |
+
+Install all tactics with `bazel run //programs/fix/schedulers:install`, or install one with `bazel run //programs/fix/schedulers/spacetime:install` (substitute the tactic name). Select an installed tactic with `fix --config scheduler=spacetime eval …`.
 
 ## Reading the examples
 
@@ -24,15 +27,15 @@ The SDK supplies Fix evaluation semantics, coupon construction, input inventorie
 
 ## Implementing a scheduler
 
-Implement `Scheduler` directly. Each evaluation callback takes a Fix value and returns an optional Fix value. `load` returns backing data. Defaults evaluate without creating coupons; a scheduler can also choose a different result representation, such as coupon Tags. Every step has a default. An override can call it explicitly; recursive calls still use the scheduler's overrides:
+Implement `Scheduler` directly. Each evaluation callback returns a coupon. `load` returns backing data. An override can call the default implementation while continuing to use the scheduler’s overrides for dependencies.
 
 ```rust
-fn think(&self, thunk: &Value) -> Result<Value, Error> {
-    self.default_think(thunk)
+async fn think(&self, thunk: &Value) -> Result<Value, Error> {
+    self.default_think(thunk).await
 }
 ```
 
-Evaluation defaults require no collector. Coupon-producing policies explicitly call `collector::eval(self, input, &mut |coupon| self.retain(coupon))` and the corresponding helpers for their other steps. Arbitrary exchanges and deferred request construction are exposed by `collector::exchange` and `collector::request`.
+Policies implementing their own traversal can use the coupon helpers in `collector`. The `retain_coupon` hook controls retention in the defaults. `collector::exchange` and `collector::request` expose arbitrary exchanges and deferred request construction.
 
 For example, the [recomputation scheduler](tests/recompute.rs) uses the graph directly without consulting persisted claims. Its collector calls recurse through Recompute and supply a callback that discards produced coupons. Retrieval is a separate call to Parallel's `load`.
 
@@ -58,9 +61,10 @@ OnePass and Hint accept these placement estimates through
 `fixwasm::advise(target, key, payload)`:
 
 - `fix::output-size`: estimated output bytes.
-- `fix::parallel`: estimated number of independent jobs. One means serial work; larger counts describe parallelism that will become available after expansion. Zero leaves parallelism unspecified.
+- `fix::parallel`: estimated number of independent jobs. One means serial work. Larger counts describe parallelism that will become available after expansion. Zero leaves parallelism unspecified.
+- `fix::canonicalize`: request durable memoization in Hint for an Apply or Eval input, with an empty payload. Advice can name the underlying combination or its application thunk.
 
-Payloads are eight-byte little-endian unsigned integers. Advice can target an available combination before returning its application thunk. It does not change the value or its identity. The runtime delivers advice through `on_advice` before the application result. The supplied advice handler ignores unknown keys, malformed payloads, and unavailable targets.
+Size and parallelism payloads are eight-byte little-endian unsigned integers. Advice can target an available combination before returning its application thunk. It does not change the value or its identity. The runtime delivers advice through `on_advice` before the application result. The supplied advice handler ignores unknown keys, malformed payloads, and unavailable targets.
 
 `compile` advises the next compilation thunk about the independent C compilation jobs before they are generated. It uses the input Wasm size as a rough output-size estimate; these estimates do not affect evaluation results or progress totals.
 
@@ -85,5 +89,7 @@ fix remote add worker tcp://worker.example:9000
 ```
 
 The worker advertises inventory, cached Eval/Think results, parallelism, and its current unreserved memory, capped by its configured VM memory. Transfers use persistent connections, send only requested backing data, and supply certificates signed by keys the receiver trusts. The example buffers each transfer and limits frames and received backing bytes to 512 MiB. Other schedulers can choose different transports and acquisition policies.
+
+SpaceTime measures wall-clock time on the worker doing the evaluation, including time spent waiting for its dependencies. It uses the result handle’s byte length, which counts a Tree’s fields and a Blob’s payload. The worker’s own tactic controls persistence for delegated work.
 
 Scheduler programs reserve an 8 MiB Wasm stack for recursive async evaluation.

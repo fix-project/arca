@@ -18,6 +18,10 @@ __attribute__((import_module("fix"), import_name("close"))) void
 fix_close(uint32_t arg0);
 __attribute__((import_module("fix"), import_name("create_blob"))) uint32_t
 fix_create_blob(uint32_t arg0, uint32_t arg1);
+/* Creates an immutable blob from a byte range in memory 0. */
+__attribute__((import_module("fix"),
+               import_name("create_blob_from_range"))) fix_handle
+fix_create_blob_from_range(const void *source, uint32_t length);
 __attribute__((import_module("fix"), import_name("attach_blob"))) uint32_t
 fix_attach_blob(uint32_t arg0, uint32_t arg1);
 __attribute__((import_module("fix"), import_name("access_blob"))) uint32_t

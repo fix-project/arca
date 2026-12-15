@@ -29,6 +29,8 @@ pub enum Request {
         arguments: Vec<String>,
         stdio: bool,
     },
+    Compatible(Settings),
+    Status,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -51,6 +53,7 @@ pub enum Response {
     Progress(super::control::EvaluationSnapshot),
     Step(super::control::EvaluationStep),
     Diagnostic(Vec<u8>),
+    Status(super::control::TopSnapshot),
 }
 
 #[derive(Debug, Serialize, Deserialize)]

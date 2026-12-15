@@ -4,14 +4,20 @@ pub mod shell;
 pub use shell::{Error as ShellError, Shell};
 
 use crate::{
+    ExecutionError,
     handle::*,
     repository::{Repository, RepositoryError},
-    runtime::arca::{EffectAction, FixOnArca, trust::Trust},
+    runtime::arca::{EffectAction, Execution, FixOnArca, trust::Trust},
     storage::{Storage, memory, repository::RepositoryStorage},
-    user_scheduler_driver::Outcome,
+    user_scheduler_driver::{Outcome, admitted_memory, application_limit},
 };
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use bytes::Buf;
+use common::protocol::control::{
+    EvaluationMemory, EvaluationOperation, EvaluationOutcome, EvaluationPhase, EvaluationStep,
+    EvaluationTask,
+};
+use core::sync::atomic::{AtomicU64, Ordering};
 use fix::FailureKind;
 
 pub type Result<T> = core::result::Result<T, String>;
@@ -97,9 +103,8 @@ impl Backend {
             return Err("Tree index out of bounds".into());
         }
         let backing = self.storage.get_tree_backing(tree).map_err(debug)?;
-        let (page, offset) = backing.page(index * HANDLE_SIZE);
         let mut bytes = [0; HANDLE_SIZE];
-        assert_eq!(page.read(offset, &mut bytes), HANDLE_SIZE);
+        backing.read(index * HANDLE_SIZE, &mut bytes);
         unsafe { Handle::parse(bytes) }.map_err(debug)
     }
 
@@ -145,11 +150,146 @@ impl Backend {
     }
 
     pub fn call(&self, combination: Tree) -> Outcome {
-        self.runtime
-            .execute_with_effects(combination, false, &mut |_| EffectAction::Unhandled)
-            .map_err(|error| error.request(&*self.storage, combination.into()))
+        let result = if self.session.is_some() {
+            self.call_observed(combination)
+        } else {
+            self.runtime
+                .execute_with_effects(combination, false, &mut |_| EffectAction::Unhandled)
+        };
+        result.map_err(|error| error.request(&*self.storage, combination.into()))
     }
 
+    fn call_observed(&self, combination: Tree) -> core::result::Result<Handle, ExecutionError> {
+        static NEXT_CALL: AtomicU64 = AtomicU64::new(0);
+        let input = combination.into();
+        let sequence = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
+        let started = kernel::tsc::read();
+        let repository = self.repository();
+        let labels: Vec<_> = repository
+            .labels()
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|label| Some((repository.label_name(&label).ok()?, label)))
+            .collect();
+        let id = *combination.as_handle().as_bytes();
+        let mut task = EvaluationTask {
+            id,
+            name: labels
+                .iter()
+                .find_map(|(name, label)| (*name == id).then(|| label.clone()))
+                .unwrap_or_default(),
+            operation: Some(EvaluationOperation::Apply),
+            ..EvaluationTask::default()
+        };
+        let report = |task: &EvaluationTask, phase| {
+            kernel::host::os::evaluation_step(EvaluationStep {
+                node: None,
+                sequence,
+                location: Vec::new(),
+                task: task.clone(),
+                phase,
+            })
+        };
+        if let Some(requested) = application_limit(&*self.storage, input) {
+            report(
+                &task,
+                EvaluationPhase::Memory(EvaluationMemory::Pending { requested }),
+            );
+        } else {
+            report(&task, EvaluationPhase::Started);
+        }
+        let counters = kernel::host::os::evaluation_counters();
+        let mut memory = None;
+        let mut execution = self
+            .runtime
+            .call_observed(combination, &mut |origin, admission| {
+                if let Some(counters) = counters {
+                    counters.busy.fetch_add(1, Ordering::Relaxed);
+                }
+                task.callable = self
+                    .runtime
+                    .application_callable(origin.unwrap_or(combination))
+                    .map(|callable| {
+                        let id = *callable.as_bytes();
+                        let label = labels
+                            .iter()
+                            .find_map(|(name, label)| {
+                                (name[..31] == id[..31] && name[31] & 0xe0 == id[31] & 0xe0)
+                                    .then(|| label.clone())
+                            })
+                            .unwrap_or_default();
+                        (id, label)
+                    });
+                let admitted = admitted_memory(admission.usage());
+                memory = Some(admitted);
+                report(&task, EvaluationPhase::Memory(admitted));
+            });
+        let result = loop {
+            match execution {
+                Ok(Execution::Complete(value)) => break Ok(value),
+                Err(error) => break Err(error),
+                Ok(Execution::Advice { event, suspended }) => {
+                    let admitted = admitted_memory(suspended.admission_usage());
+                    if memory != Some(admitted) {
+                        memory = Some(admitted);
+                        report(&task, EvaluationPhase::Memory(admitted));
+                    }
+                    if event.key == b"fix::log" && !event.payload.is_empty() {
+                        report(
+                            &EvaluationTask::default(),
+                            EvaluationPhase::Log(
+                                String::from_utf8_lossy(&event.payload).into_owned(),
+                            ),
+                        );
+                    } else if matches!(event.key.as_slice(), b"fix::title" | b"fix::progress")
+                        && self.runtime.advice_matches(input, event.target)
+                    {
+                        if let Some(title) = event.title() {
+                            task.title = title.into();
+                            report(&task, EvaluationPhase::Started);
+                        } else if let Some((completed, total)) = event.units() {
+                            report(&task, EvaluationPhase::Progress { completed, total });
+                        }
+                    }
+                    drop(event);
+                    execution = self.runtime.resume_observed(suspended);
+                }
+            }
+        };
+        if memory.is_some()
+            && let Some(counters) = counters
+        {
+            counters.busy.fetch_sub(1, Ordering::Relaxed);
+        }
+        report(
+            &task,
+            EvaluationPhase::Finished {
+                elapsed_ns: kernel::tsc::read().saturating_sub(started).as_nanos() as u64,
+                outcome: if result.is_ok() {
+                    EvaluationOutcome::Completed
+                } else {
+                    EvaluationOutcome::Failed
+                },
+                bytes: None,
+            },
+        );
+        result
+    }
+
+    #[cfg(feature = "no_user_scheduler")]
+    pub fn schedule(&self, combination: Tree, todos: Vec<(Ref, Blob)>) -> Result<Outcome> {
+        if !todos.is_empty() {
+            return Err("the in-kernel evaluator only loads local backing".into());
+        }
+        if self.workers == 0 || self.workers > 256 {
+            return Err("the in-kernel evaluator requires 1..=256 workers".into());
+        }
+        crate::evaluator::local::Local::new(self.runtime.clone(), self.workers)
+            .schedule(&self.storage, combination)
+    }
+
+    #[cfg(not(feature = "no_user_scheduler"))]
     pub fn schedule(&self, combination: Tree, todos: Vec<(Ref, Blob)>) -> Result<Outcome> {
         if let Some(session) = &self.session {
             return session.execute(

@@ -7,8 +7,30 @@ static void check(int condition) {
     if (!condition)
         __builtin_trap();
 }
+static void check_blob_range(void) {
+    static uint8_t source[65539], output[65536];
+    for (uint32_t i = 0; i < sizeof(source); i++)
+        source[i] = (uint8_t)i;
+
+    fix_handle empty = fix_create_blob_from_range(source + 3, 0);
+    check(fix_len(empty) == 0);
+    fix_close(empty);
+
+    fix_handle literal = fix_create_blob_from_range(source + 3, 30);
+    fix_handle blob = fix_create_blob_from_range(source + 3, sizeof(output));
+    source[3] = source[4099] = source[65538] = 0;
+    check(fix_len(literal) == 30);
+    check(fix_access_blob(literal, 0, output, 30) == 30 && output[0] == 3);
+    fix_close(literal);
+    check(fix_len(blob) == sizeof(output));
+    check(fix_access_blob(blob, 0, output, sizeof(output)) == sizeof(output));
+    for (uint32_t i = 0; i < sizeof(output); i++)
+        check(output[i] == (uint8_t)(i + 3));
+    fix_close(blob);
+}
 __attribute__((export_name("_fix_apply"))) fix_handle apply(fix_handle input) {
     (void)input;
+    check_blob_range();
     fix_handle scalar = fix_create_blob_i64(42);
     fix_handle reference = fix_create_ref(scalar);
     check(fix_get_type(scalar) == FIX_OBJECT &&

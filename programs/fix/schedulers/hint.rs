@@ -1,47 +1,199 @@
 use crate::onepass::{self, CouponPolicy, Job, advice_subject, candidate};
+use crate::parallel::Parallel;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     vec,
     vec::Vec,
 };
-use core::{cell::RefCell, future::Future};
-use fixscheduler::collector;
+use core::{
+    cell::RefCell,
+    task::{Context, Poll, Waker},
+};
+use fixscheduler::collector::{self, Exchange};
 use fixscheduler::executor::Graph;
 use fixscheduler::executor::graph::Node;
 use fixscheduler::{
     executor::Scheduler,
-    kernel::Advice,
-    remote::protocol::Information,
-    shell::{AsValue, DataType, Value, ValueType, child},
+    kernel::{Advice, worker},
+    remote::Worker,
+    shell::{AsValue, DataType, Value, ValueType, capture, child},
     storage,
 };
 use fixwasm::Error;
 
 enum Retention {
     Pending(Vec<Value>),
-    Requested,
+    Requested(Value),
 }
 
 #[derive(Default)]
-struct CanonicalizationHints(RefCell<BTreeMap<[u8; 32], Retention>>);
+struct CanonicalizationHints {
+    retention: RefCell<BTreeMap<[u8; 32], Retention>>,
+    durable_applies: RefCell<DurableApplies>,
+}
+
+#[derive(Default)]
+struct DurableApplies {
+    queued: BTreeMap<[u8; 32], Value>,
+    requested: BTreeSet<[u8; 32]>,
+    active: usize,
+    waiters: Vec<Waker>,
+}
+
+impl CanonicalizationHints {
+    fn persist(&self, coupon: &Value, public_input: &Value) -> Result<(), Error> {
+        match storage::persist_hint(coupon) {
+            Ok(_) => return Ok(()),
+            Err(Error::OutOfBounds) => {}
+            Err(error) => return Err(error),
+        }
+        let claim = collector::claim(coupon)?;
+        let input = child(&claim, 1)?;
+        match child(&claim, 0)?.read_u64()? {
+            2 => {
+                storage::cache(coupon)?;
+                let name = public_input.raw_handle_bytes()?;
+                let mut durable = self.durable_applies.borrow_mut();
+                if durable.requested.insert(name) {
+                    durable.queued.insert(name, public_input.clone());
+                }
+                Ok(())
+            }
+            1 if input.value_type() == ValueType::Encode => {
+                let thunk = storage::thunk(&input)?;
+                let Some((replay, witness)) = storage::application_recovery(&thunk)? else {
+                    return self.keep_local(coupon);
+                };
+                let (encode, portable) = if input.is_strict()? {
+                    (Exchange::EqEncodeStrict, capture(replay.strict())?)
+                } else {
+                    (Exchange::EqEncodeShallow, capture(replay.shallow())?)
+                };
+                let equivalent =
+                    collector::exchange(encode, &portable, &input, &[collector::coupon(witness)?])?;
+                let reverse = collector::exchange(
+                    Exchange::Symmetry,
+                    &input,
+                    &portable,
+                    &[collector::coupon(equivalent)?],
+                )?;
+                let result = child(&claim, 2)?;
+                let portable = collector::exchange(
+                    Exchange::EvalEq,
+                    &portable,
+                    &result,
+                    &[
+                        collector::coupon(coupon.clone())?,
+                        collector::coupon(reverse)?,
+                    ],
+                )?;
+                match storage::persist_hint(&portable) {
+                    Err(Error::OutOfBounds) => self.keep_local(coupon),
+                    result => result.map(drop),
+                }
+            }
+            _ => self.keep_local(coupon),
+        }
+    }
+
+    fn keep_local(&self, coupon: &Value) -> Result<(), Error> {
+        self.report_unavailable();
+        storage::cache(coupon).map(drop)
+    }
+
+    fn report_unavailable(&self) {
+        let _ = fixscheduler::io::log("canonicalization advice could only retain a local result");
+    }
+
+    fn retention_key(&self, input: &Value) -> Result<[u8; 32], Error> {
+        if input.value_type() == ValueType::Encode
+            && let Some((replay, _)) = storage::application_recovery(input)?
+        {
+            return subject_key(&replay);
+        }
+        subject_key(input)
+    }
+}
+
+fn subject_key(value: &Value) -> Result<[u8; 32], Error> {
+    let mut key = value.raw_handle_bytes()?;
+    key[31] = (key[31] & 0xe0) | 0x10;
+    Ok(key)
+}
 
 impl CouponPolicy for CanonicalizationHints {
+    fn linear_continuations(&self) -> bool {
+        true
+    }
+
+    fn next_durable_apply(&self, context: &mut Context<'_>) -> Poll<Option<([u8; 32], Value)>> {
+        let mut durable = self.durable_applies.borrow_mut();
+        if let Some(request) = durable.queued.pop_first() {
+            durable.active += 1;
+            Poll::Ready(Some(request))
+        } else if durable.active == 0 {
+            Poll::Ready(None)
+        } else {
+            if !durable
+                .waiters
+                .iter()
+                .any(|waker| waker.will_wake(context.waker()))
+            {
+                durable.waiters.push(context.waker().clone());
+            }
+            Poll::Pending
+        }
+    }
+
+    fn finish_durable_apply(&self, key: [u8; 32], retry: Option<Value>) {
+        let mut durable = self.durable_applies.borrow_mut();
+        durable.active -= 1;
+        if let Some(input) = retry {
+            durable.queued.insert(key, input);
+        }
+        let waiters = core::mem::take(&mut durable.waiters);
+        drop(durable);
+        for waker in waiters {
+            waker.wake();
+        }
+    }
+
     fn on_advice(&self, advice: &Advice) -> Result<(), Error> {
         if !advice.key_is(fixwasm::advice::CANONICALIZE)? {
             return Ok(());
         }
-        let Some(target) = advice_subject(&advice.target)? else {
-            return Ok(());
+        let target = match advice_subject(&advice.target) {
+            Ok(Some(target)) => target,
+            Ok(None) => return Ok(()),
+            Err(Error::OutOfBounds) => {
+                self.report_unavailable();
+                return Ok(());
+            }
+            Err(error) => return Err(error),
         };
-        let canonical = storage::canonical_value(&target)?;
-        for subject in [target, canonical] {
-            let pending = self
-                .0
-                .borrow_mut()
-                .insert(subject.raw_handle_bytes()?, Retention::Requested);
+        let key = subject_key(&target)?;
+        if matches!(
+            self.retention.borrow().get(&key),
+            Some(Retention::Requested(_))
+        ) {
+            return Ok(());
+        }
+        let canonical = match storage::canonical_value(&target) {
+            Ok(canonical) => canonical,
+            Err(Error::OutOfBounds) => {
+                self.report_unavailable();
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        for subject in [target, canonical.clone()] {
+            let pending = self.retention.borrow_mut().insert(
+                subject_key(&subject)?,
+                Retention::Requested(canonical.clone()),
+            );
             if let Some(Retention::Pending(coupons)) = pending {
                 for coupon in coupons {
-                    storage::persist(&coupon)?;
+                    self.persist(&coupon, &canonical)?;
                 }
             }
         }
@@ -50,15 +202,14 @@ impl CouponPolicy for CanonicalizationHints {
 
     fn retain(&self, coupon: &Value) -> Result<(), Error> {
         let claim = collector::claim(coupon)?;
-        if matches!(child(&claim, 0)?.read_u64()?, 1 | 2)
-            && let Some(target) = advice_subject(&child(&claim, 1)?)?
-        {
-            let mut hints = self.0.borrow_mut();
+        if matches!(child(&claim, 0)?.read_u64()?, 1 | 2) {
+            let key = self.retention_key(&child(&claim, 1)?)?;
+            let mut hints = self.retention.borrow_mut();
             match hints
-                .entry(target.raw_handle_bytes()?)
+                .entry(key)
                 .or_insert_with(|| Retention::Pending(Vec::new()))
             {
-                Retention::Requested => return storage::persist(coupon).map(drop),
+                Retention::Requested(public_input) => return self.persist(coupon, public_input),
                 Retention::Pending(coupons) => coupons.push(coupon.clone()),
             }
         }
@@ -66,120 +217,59 @@ impl CouponPolicy for CanonicalizationHints {
     }
 }
 
+pub type Placement = fn(
+    &Node,
+    &BTreeMap<Node, Job>,
+    &[Worker],
+    &mut BTreeMap<Node, (usize, u64)>,
+) -> Result<(), Node>;
+
 pub struct Hint<'a> {
     graph: &'a Graph,
     onepass: onepass::OnePass<'a>,
+    memoize_by_rate: Option<fn(u64, u64) -> bool>,
+    placement: Placement,
 }
 
 impl Scheduler for Hint<'_> {
     fn complete(&self, result: &Value) -> Result<(), Error> {
-        fixscheduler::storage::persist(result)?;
+        if self.memoize_by_rate.is_none() {
+            storage::persist_completion(result)?;
+        }
         Ok(())
     }
 
     /// Resolve eval using this scheduler's evaluation and placement choices.
     async fn eval(&self, input: &Value) -> Result<Value, Error> {
-        let node = Node::eval(input)?;
-        if self.graph.current().is_none() {
-            self.schedule(&node, || async {
-                crate::parallel::Parallel::eval_using(&self.onepass, input, &mut |coupon| {
-                    self.onepass.retain(coupon)
-                })
-                .await
-            })
-            .await
-        } else {
-            self.onepass
-                .get(&node, || async {
-                    crate::parallel::Parallel::eval_using(&self.onepass, input, &mut |coupon| {
-                        self.onepass.retain(coupon)
-                    })
-                    .await
-                })
-                .await
-        }
+        self.evaluate(&Node::eval(input)?).await
     }
-    /// Resolve think using this scheduler's evaluation and placement choices.
+
     async fn think(&self, input: &Value) -> Result<Value, Error> {
-        let node = Node::think(input)?;
-        if self.graph.current().is_none() {
-            self.schedule(&node, || async {
-                collector::think(&self.onepass, input, &mut |coupon| {
-                    self.onepass.retain(coupon)
-                })
-                .await
-            })
-            .await
-        } else {
-            self.onepass
-                .get(&node, || async {
-                    collector::think(&self.onepass, input, &mut |coupon| {
-                        self.onepass.retain(coupon)
-                    })
-                    .await
-                })
-                .await
-        }
+        self.evaluate(&Node::think(input)?).await
     }
-    /// Resolve force using this scheduler's evaluation and placement choices.
+
     async fn force(&self, input: &Value) -> Result<Value, Error> {
-        let node = Node::force(input)?;
-        if self.graph.current().is_none() {
-            self.schedule(&node, || async {
-                collector::force(&self.onepass, input, &mut |coupon| {
-                    self.onepass.retain(coupon)
-                })
-                .await
-            })
-            .await
-        } else {
-            self.onepass
-                .get(&node, || async {
-                    collector::force(&self.onepass, input, &mut |coupon| {
-                        self.onepass.retain(coupon)
-                    })
-                    .await
-                })
-                .await
-        }
+        self.evaluate(&Node::force(input)?).await
     }
-    /// Resolve apply using this scheduler's evaluation and placement choices.
+
     async fn apply(&self, input: Value) -> Result<Value, Error> {
-        let node = Node::apply(&input)?;
-        if self.graph.current().is_none() {
-            self.schedule(&node, || async {
-                collector::apply(&self.onepass, &input, &mut |coupon| {
-                    self.onepass.retain(coupon)
-                })
-                .await
-            })
-            .await
-        } else {
-            self.onepass
-                .get(&node, || async {
-                    collector::apply(&self.onepass, &input, &mut |coupon| {
-                        self.onepass.retain(coupon)
-                    })
-                    .await
-                })
-                .await
-        }
+        self.evaluate(&Node::apply(&input)?).await
     }
-    /// Resolve select using this scheduler's evaluation and placement choices.
+
     async fn select(&self, input: &Value) -> Result<Value, Error> {
-        let node = Node::select(input)?;
-        if self.graph.current().is_none() {
-            self.schedule(&node, || async {
-                collector::select(self, input, &mut |coupon| self.onepass.retain(coupon)).await
-            })
-            .await
-        } else {
-            self.onepass
-                .get(&node, || async {
-                    collector::select(self, input, &mut |coupon| self.onepass.retain(coupon)).await
-                })
-                .await
-        }
+        self.evaluate(&Node::select(input)?).await
+    }
+
+    async fn apply_coupon(&self, input: &Value) -> Result<Value, Error> {
+        self.onepass.apply_coupon(input).await
+    }
+
+    fn linear_continuations(&self) -> bool {
+        self.onepass.linear_continuations()
+    }
+
+    async fn finish_private_step(&self) -> Result<(), Error> {
+        self.onepass.finish_private_step().await
     }
 
     /// Retrieve data using the composed scheduler's source order.
@@ -200,7 +290,7 @@ impl Scheduler for Hint<'_> {
 pub fn assign(
     root: &Node,
     jobs: &BTreeMap<Node, Job>,
-    workers: &[Information],
+    workers: &[Worker],
     assignments: &mut BTreeMap<Node, (usize, u64)>,
 ) -> Result<(), Node> {
     onepass::assign(root, jobs, workers, assignments)?;
@@ -213,7 +303,7 @@ pub fn assign(
 pub fn pull_back_outputs(
     root: &Node,
     jobs: &BTreeMap<Node, Job>,
-    workers: &[Information],
+    workers: &[Worker],
     assignments: &mut BTreeMap<Node, (usize, u64)>,
 ) {
     let mut pending = vec![(root.clone(), false)];
@@ -306,7 +396,7 @@ pub fn pull_back_outputs(
 pub fn spread_independent(
     root: &Node,
     jobs: &BTreeMap<Node, Job>,
-    workers: &[Information],
+    workers: &[Worker],
     assignments: &mut BTreeMap<Node, (usize, u64)>,
 ) {
     let remotes: Vec<_> = (1..workers.len())
@@ -367,28 +457,94 @@ pub fn spread_independent(
     }
 }
 
-impl<'a> Hint<'a> {
-    /// Refine OnePass's assignments by propagating output locality and distributing wide work.
-    async fn schedule<F: Future<Output = Result<Value, Error>>>(
-        &self,
-        request: &Node,
-        evaluate: impl Fn() -> F,
-    ) -> Result<Value, Error> {
-        self.onepass.schedule_with(request, evaluate, assign).await
+impl Hint<'_> {
+    async fn evaluate(&self, node: &Node) -> Result<Value, Error> {
+        if self.graph.current().is_none() {
+            let result = self
+                .onepass
+                .schedule_with(
+                    node,
+                    || self.compute(node),
+                    self.placement,
+                    |_, coupon| self.onepass.retain(coupon),
+                )
+                .await?;
+            self.onepass.drain_durable_applies().await?;
+            Ok(result)
+        } else {
+            self.onepass.get(node, || self.compute(node)).await
+        }
+    }
+
+    async fn compute(&self, node: &Node) -> Result<Value, Error> {
+        let discover = self.discovering();
+        let measurement = match self.memoize_by_rate {
+            Some(memoize) if !discover => Some((memoize, worker::monotonic_nanos()?)),
+            _ => None,
+        };
+        let input = node.input();
+        let retain = &mut |coupon: &fixwasm::backend::Tree| self.onepass.retain(coupon);
+        let coupon = match node.code() {
+            1 => Parallel::eval_using(self, input, retain).await,
+            2 => collector::apply(self, input, retain).await,
+            3 => collector::force(self, input, retain).await,
+            4 => collector::think(self, input, retain).await,
+            6 => collector::select(self, input, retain).await,
+            _ => unreachable!(),
+        }?;
+        if !discover {
+            let persist = match measurement {
+                Some((memoize, start)) => {
+                    let elapsed = worker::monotonic_nanos()?.saturating_sub(start);
+                    memoize(storage::byte_size(&collector::result(&coupon)?)?, elapsed)
+                }
+                None => false,
+            };
+            if persist {
+                match storage::persist_hint(&coupon) {
+                    Ok(_) | Err(Error::OutOfBounds) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(coupon)
     }
 }
 
-/// Run this scheduler and return its result.
 pub fn run(combination: &fixwasm::Handle<fixwasm::Object<fixwasm::Tree>>) -> Result<Value, Error> {
-    use fixscheduler::{executor, kernel::worker};
+    run_with(combination, None)
+}
+
+pub fn run_with(
+    combination: &fixwasm::Handle<fixwasm::Object<fixwasm::Tree>>,
+    memoize_by_rate: Option<fn(u64, u64) -> bool>,
+) -> Result<Value, Error> {
+    run_with_placement(combination, memoize_by_rate, assign)
+}
+
+pub fn run_with_placement(
+    combination: &fixwasm::Handle<fixwasm::Object<fixwasm::Tree>>,
+    memoize_by_rate: Option<fn(u64, u64) -> bool>,
+    placement: Placement,
+) -> Result<Value, Error> {
     let graph = Graph::default();
     let io = fixscheduler::io::Io;
     let hints = CanonicalizationHints::default();
     let policy = Hint {
         graph: &graph,
-        onepass: onepass::OnePass::new(&graph, &hints)?,
+        onepass: onepass::OnePass::new(
+            &graph,
+            if memoize_by_rate.is_none() {
+                &hints
+            } else {
+                &()
+            },
+        )?,
+        memoize_by_rate,
+        placement,
     };
-    let result = executor::run(combination, &policy, &graph, &io)?;
+    let result = fixscheduler::executor::run(combination, &policy, &graph, &io)?;
+    fixscheduler::executor::block_on(policy.onepass.drain_durable_applies(), &io)??;
     worker::finish(&result)?;
     Ok(result)
 }

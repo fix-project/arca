@@ -1,6 +1,7 @@
 //! Asynchronous effects with completion-driven Rust wakers.
 use crate::{
     abi::{coordinate, request},
+    kernel::Advice,
     shell::{Value, as_tree, capture, fields},
 };
 use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, vec::Vec};
@@ -34,6 +35,7 @@ impl Notification {
 struct Registration {
     waker: Option<Waker>,
     result: Option<Value>,
+    advice: Vec<Advice>,
 }
 struct Registrations(RefCell<BTreeMap<u64, Registration>>);
 // A scheduler Wasm instance is accessed by one kernel thread.
@@ -57,15 +59,29 @@ impl Drop for Background {
     }
 }
 
-struct Pending(u64);
-
+struct Pending {
+    token: u64,
+    consumed: bool,
+    application: bool,
+}
 impl Drop for Pending {
     fn drop(&mut self) {
-        let registration = REGISTRATIONS.0.borrow_mut().remove(&self.0);
-        if registration.is_some_and(|registration| registration.result.is_none())
-            && let Ok(token) = capture(self.0)
-        {
-            let _ = coordinate(b"effect_discard", &[token]);
+        let registration = REGISTRATIONS.0.borrow_mut().remove(&self.token);
+        if !self.consumed {
+            if let Some(result) = registration.and_then(|registration| registration.result) {
+                if self.application {
+                    let _ = (|| -> Result<(), Error> {
+                        let reply = as_tree(&result)?;
+                        if reply.get(0).read_u64()? == 2 {
+                            let event = as_tree(&capture(reply.get(1))?)?;
+                            coordinate(b"callable_discard", &[capture(event.get(0))?])?;
+                        }
+                        Ok(())
+                    })();
+                }
+            } else {
+                let _ = coordinate(b"effect_discard", &[capture(self.token).unwrap()]);
+            }
         }
     }
 }
@@ -108,21 +124,32 @@ impl Io {
             return Err(Error::WrongType);
         }
         let events = as_tree(&events)?;
-        let epoch = events.get(0).read_u64()?;
-        self.complete(&capture(events.get(1))?)?;
+        let [epoch, completed] = events.get_range(0)?;
+        let epoch = epoch.read_u64()?;
+        self.complete(&capture(completed)?)?;
         self.poll_background();
         Ok(Notification(crate::kernel::worker::Notification(epoch)))
     }
 
     fn complete(&self, completed: &Value) -> Result<(), Error> {
-        for completion in fields(completed)? {
-            let completion = as_tree(&completion)?;
-            let token = completion.get(0).read_u64()?;
-            let result = capture(completion.get(1))?;
+        for event in fields(completed)? {
+            let event = as_tree(&event)?;
+            let token = event.get(0).read_u64()?;
             let waker = {
                 let mut registrations = REGISTRATIONS.0.borrow_mut();
                 let registration = registrations.get_mut(&token).ok_or(Error::WrongType)?;
-                registration.result = Some(result);
+                match event.len()? {
+                    2 => registration.result = Some(capture(event.get(1))?),
+                    4 => {
+                        let [target, key, payload] = event.get_range(1)?;
+                        registration.advice.push(Advice {
+                            target: capture(target)?,
+                            key: capture(key)?,
+                            payload: capture(payload)?,
+                        });
+                    }
+                    _ => return Err(Error::WrongType),
+                }
                 registration.waker.take()
             };
             if let Some(waker) = waker {
@@ -135,15 +162,25 @@ impl Io {
     /// Submit an effect to a kernel thread and await its result.
     /// The event loop must call `listen` or drain `wake_completed` to deliver results.
     pub async fn request(&self, effect: impl AsValue) -> Result<(u64, Value), Error> {
-        self.start(b"effect_start", effect).await
+        self.start(b"effect_start", effect, &mut |_| Ok(())).await
     }
 
-    pub(crate) async fn application(&self, effect: impl AsValue) -> Result<(u64, Value), Error> {
-        self.start(b"application_start", effect).await
+    pub(crate) async fn application(
+        &self,
+        effect: impl AsValue,
+        on_advice: &mut dyn FnMut(&Advice) -> Result<(), Error>,
+    ) -> Result<(u64, Value), Error> {
+        self.start(b"application_start_live", effect, on_advice)
+            .await
     }
 
-    async fn start(&self, operation: &[u8], effect: impl AsValue) -> Result<(u64, Value), Error> {
-        let (status, token) = if operation == b"application_start" {
+    async fn start(
+        &self,
+        operation: &[u8],
+        effect: impl AsValue,
+        on_advice: &mut dyn FnMut(&Advice) -> Result<(), Error>,
+    ) -> Result<(u64, Value), Error> {
+        let (status, token) = if operation == b"application_start_live" {
             coordinate(operation, &[capture(effect)?])?
         } else {
             request(tree![Blob::create(operation), effect])?
@@ -151,25 +188,43 @@ impl Io {
         if status != 0 {
             return Err(Error::WrongType);
         }
-        let pending = Pending(token.read_u64()?);
+        let mut pending = Pending {
+            token: token.read_u64()?,
+            consumed: false,
+            application: operation == b"application_start_live",
+        };
         REGISTRATIONS.0.borrow_mut().insert(
-            pending.0,
+            pending.token,
             Registration {
                 waker: None,
                 result: None,
+                advice: Vec::new(),
             },
         );
         poll_fn(|cx| {
-            let mut registrations = REGISTRATIONS.0.borrow_mut();
-            let registration = registrations.get_mut(&pending.0).unwrap();
-            if let Some(value) = registration.result.take() {
-                registrations.remove(&pending.0);
+            let advice = {
+                let mut registrations = REGISTRATIONS.0.borrow_mut();
+                let registration = registrations.get_mut(&pending.token).unwrap();
+                registration.waker = Some(cx.waker().clone());
+                core::mem::take(&mut registration.advice)
+            };
+            for event in advice {
+                on_advice(&event)?;
+            }
+            let result = REGISTRATIONS
+                .0
+                .borrow_mut()
+                .get_mut(&pending.token)
+                .unwrap()
+                .result
+                .take();
+            if let Some(value) = result {
+                pending.consumed = true;
                 Poll::Ready((|| {
                     let reply = as_tree(&value)?;
                     Ok((reply.get(0).read_u64()?, capture(reply.get(1))?))
                 })())
             } else {
-                registration.waker = Some(cx.waker().clone());
                 Poll::Pending
             }
         })

@@ -4,6 +4,8 @@
 pub mod api;
 pub mod cli;
 pub mod computation;
+#[doc(hidden)]
+pub mod evaluator;
 pub mod session;
 pub use fixcoupon as coupon;
 pub mod repository;

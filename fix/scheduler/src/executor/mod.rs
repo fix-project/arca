@@ -12,6 +12,7 @@ pub use graph::Graph;
 use node::Node;
 pub(crate) use node::describe_application;
 pub use scheduler::Scheduler;
+pub(crate) use scheduler::load_application;
 
 /// Poll a future, waking it when kernel operations complete.
 pub fn block_on<F: core::future::Future>(

@@ -239,7 +239,13 @@ impl Client {
                 &self.options.executable,
                 &key,
                 settings,
-                !self.options.join_session,
+                if self.options.join_session {
+                    vmm::service::OpenMode::Join
+                } else if self.options.session_id.is_some() {
+                    vmm::service::OpenMode::Explicit
+                } else {
+                    vmm::service::OpenMode::Compatible
+                },
             )
             .map_err(error)?;
             self.options.session_id = Some(session.settings.id);

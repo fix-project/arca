@@ -9,6 +9,9 @@ use std::io::Write;
 
 fn main() {
     progress::enable();
+    if std::env::args().any(|arg| arg == "--trace") {
+        progress::trace(true);
+    }
     progress::summarize(true);
     let evaluation = Progress::advised("Evaluate named batch");
     for (location, elapsed_ns, completed) in [
@@ -31,6 +34,7 @@ fn main() {
                 ..MachineProgress::default()
             }],
             steps: Vec::new(),
+            tasks: None,
         });
     }
     let task = EvaluationTask {
@@ -39,6 +43,7 @@ fn main() {
         operation: Some(EvaluationOperation::Load),
         transfer: Some((vec!["other-route".into(), "large".into()], Vec::new())),
         transfer_peer: Some([1; 16]),
+        transfer_size: Some(1 << 20),
         ..EvaluationTask::default()
     };
     progress::evaluation_step(EvaluationStep {

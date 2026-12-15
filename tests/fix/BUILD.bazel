@@ -22,11 +22,17 @@ fix_procedure(name = "selective_lifting_native", wasm = ":selective_lifting_wasm
 wat_module(name = "eval_wasm", src = "eval.wat")
 fix_procedure(name = "eval_native", wasm = ":eval_wasm")
 
+wat_module(name = "eval_late_hint_wasm", src = "eval_late_hint.wat")
+fix_procedure(name = "eval_late_hint_native", wasm = ":eval_late_hint_wasm")
+
 wat_module(name = "exception_parameters_wasm", src = "exception_parameters.wat")
 fix_procedure(name = "exception_parameters_native", wasm = ":exception_parameters_wasm")
 
 fix_cc_wasm(name = "advice_wasm", srcs = ["advice.c"], hdrs = ["fixture.h"], memories = 2)
 fix_procedure(name = "advice_native", wasm = ":advice_wasm")
+
+fix_cc_wasm(name = "discard_advice_wasm", srcs = ["discard_advice.c"], hdrs = ["fixture.h"], memories = 2)
+fix_procedure(name = "discard_advice_native", wasm = ":discard_advice_wasm")
 
 wat_module(name = "advice_capture_wasm", src = "advice_capture.wat")
 fix_procedure(name = "advice_capture_native", wasm = ":advice_capture_wasm")
@@ -51,6 +57,9 @@ fix_procedure(name = "capture_determinism_native", wasm = ":capture_determinism_
 
 fix_cc_wasm(name = "continuation_state_wasm", srcs = ["continuation_state.c"], hdrs = ["fixture.h"], memories = 2)
 fix_procedure(name = "continuation_state_native", wasm = ":continuation_state_wasm")
+
+fix_cc_wasm(name = "recompute_wasm", srcs = ["recompute.c"], hdrs = ["fixture.h"], memories = 2)
+fix_procedure(name = "recompute_native", wasm = ":recompute_wasm")
 
 fix_cc_wasm(name = "indistinguishability_wasm", srcs = ["indistinguishability.c"], hdrs = ["fixture.h"], memories = 2)
 fix_procedure(name = "indistinguishability_native", wasm = ":indistinguishability_wasm")
@@ -207,10 +216,22 @@ rust_test(
     name = "cli_test",
     srcs = ["cli.rs"],
     edition = "2024",
-    data = ["//fix/cli:fix", "//bootstrap:seed_tool", "//programs/fix:compile_elf", "//programs/fix:scheduler_elf", ":continuation_native", "//programs/fix:identity_elf"],
+    deps = ["//fix/handle", "//fix/repository", "@crates//:hex"],
+    data = [
+        "//fix/cli:fix",
+        "//bootstrap:seed_tool",
+        "//programs/fix:addblob_elf",
+        "//programs/fix:compile_elf",
+        "//programs/fix:scheduler_elf",
+        "//programs/fix/schedulers:spacetime_elf",
+        ":continuation_native",
+        "//programs/fix:identity_elf",
+    ],
     rustc_env = {
+        "FIX_ADDBLOB": "$(rootpath //programs/fix:addblob_elf)",
         "FIX_CLI": "$(rootpath //fix/cli:fix)",
         "FIX_SEED": "$(rootpath //bootstrap:seed_tool)",
+        "FIX_SPACETIME": "$(rootpath //programs/fix/schedulers:spacetime_elf)",
         "FIX_COMPILE": "$(rootpath //programs/fix:compile_elf)",
         "FIX_SCHEDULER": "$(rootpath //programs/fix:scheduler_elf)",
         "FIX_CONTINUATION": "$(rootpath :continuation_native)",

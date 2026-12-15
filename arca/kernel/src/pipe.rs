@@ -100,6 +100,21 @@ impl HostPipe {
     pub fn write_exact(&mut self, bytes: &[u8]) -> PipeResult<()> {
         self.writer.write_exact(bytes)
     }
+
+    pub fn send(&mut self, message: &impl serde::Serialize) -> PipeResult<()> {
+        self.writer
+            .write_message(&postcard::to_allocvec(message).unwrap())
+    }
+
+    pub fn try_send(&mut self, message: &impl serde::Serialize) {
+        let mut frame = [0; 1024];
+        let Ok(payload) = postcard::to_slice(message, &mut frame[8..]) else {
+            return;
+        };
+        let length = payload.len();
+        frame[..8].copy_from_slice(&length.to_le_bytes());
+        let _ = self.writer.inner.try_write_all(&frame[..8 + length]);
+    }
 }
 
 struct Waiter {

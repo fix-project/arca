@@ -39,6 +39,10 @@ impl Usage {
 }
 
 impl Accounting {
+    pub fn reserved(&self) -> usize {
+        self.reserved
+    }
+
     pub fn new(total: usize, unreserved_used: usize) -> Self {
         Self {
             reserved: 0,
@@ -60,6 +64,25 @@ impl Accounting {
         }
         self.unreserved.unused -= bytes;
         self.reserved += bytes;
+        Ok(())
+    }
+
+    pub(super) fn reserve_retained(
+        &mut self,
+        total: usize,
+        retained: usize,
+    ) -> Result<(), Unavailable> {
+        self.reserve(
+            total
+                .checked_sub(retained)
+                .expect("retained memory exceeds limit"),
+        )?;
+        self.unreserved.used = self
+            .unreserved
+            .used
+            .checked_sub(retained)
+            .expect("missing retained memory");
+        self.reserved += retained;
         Ok(())
     }
 

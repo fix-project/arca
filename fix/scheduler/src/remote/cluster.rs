@@ -1,5 +1,5 @@
 use super::{
-    Connection, configured,
+    Connection, Worker, configured,
     protocol::{self, Information, Message, Task},
 };
 use crate::{
@@ -40,7 +40,6 @@ pub struct Cluster {
     network: Rc<super::network::Network>,
     routes: RefCell<Vec<super::network::Route>>,
     failures: Vec<Option<String>>,
-    inventories: Vec<Information>,
 }
 
 pub struct PendingTransfer {
@@ -48,6 +47,7 @@ pub struct PendingTransfer {
     peer: Option<Peer>,
     expected: Expected,
     names: Vec<super::protocol::Name>,
+    _delegation: Option<crate::progress::Delegation>,
 }
 
 enum Expected {
@@ -60,28 +60,12 @@ enum Expected {
 }
 
 impl Cluster {
-    pub async fn connect(io: &Io, inventory: bool) -> Result<Self, Error> {
+    pub async fn connect(io: &Io) -> Result<Self, Error> {
         let network = super::network::Network::get()?;
         let peer_failures = network.discover(io).await?;
         let mut failures = Vec::new();
-        let mut inventories = Vec::new();
         for remote in configured()? {
-            if remote.address.starts_with("file://") {
-                let information = if inventory {
-                    super::file_information(&remote.address)
-                } else {
-                    Ok(Information::default())
-                };
-                let (information, failure) = match information {
-                    Ok(information) => (information, None),
-                    Err(error) => {
-                        log(&alloc::format!("remote {}: {error}", remote.name))?;
-                        (Information::default(), Some(error))
-                    }
-                };
-                inventories.push(information);
-                failures.push(failure);
-            } else if let Some(failure) = peer_failures.get(&remote.name) {
+            if let Some(failure) = peer_failures.get(&remote.name) {
                 failures.push(Some(failure.clone()));
             }
         }
@@ -89,7 +73,6 @@ impl Cluster {
             network,
             routes: RefCell::new(Vec::new()),
             failures,
-            inventories,
         })
     }
 
@@ -97,38 +80,46 @@ impl Cluster {
         self.failures.iter().find_map(|failure| failure.as_deref())
     }
 
-    pub fn information(&self) -> Vec<Information> {
+    pub fn information(&self) -> Vec<Worker> {
         let discovered = self.network.routes();
         let mut routes = self.routes.borrow_mut();
-        for previous in routes.iter_mut() {
-            previous.information = Information::default();
-        }
-        for mut route in discovered {
-            route.information.data.sort_unstable();
-            route
-                .information
-                .results
-                .sort_unstable_by_key(|task| (task.operation, task.input));
-            super::report_node_status(
-                &route.path.name,
-                "available",
-                Some(&route.information),
-                "",
-                Some(route.path.node),
-            );
-            if let Some(previous) = routes
-                .iter_mut()
-                .find(|previous| previous.path.node == route.path.node)
-            {
-                *previous = route;
+        let indices: BTreeMap<_, _> = routes
+            .iter()
+            .enumerate()
+            .map(|(index, route)| (route.path.node, index))
+            .collect();
+        let mut seen = alloc::vec![false; routes.len()];
+        for route in discovered {
+            let previous = indices.get(&route.path.node).copied();
+            if previous.is_none_or(|index| {
+                let current = &routes[index];
+                current.path.name != route.path.name
+                    || current.information.parallelism != route.information.parallelism
+                    || current.information.memory_bytes != route.information.memory_bytes
+            }) {
+                super::report_node_status(
+                    &route.path.name,
+                    "available",
+                    Some(&route.information.status()),
+                    "",
+                    Some(route.path.node),
+                );
+            }
+            if let Some(index) = previous {
+                seen[index] = true;
+                routes[index] = route;
             } else {
                 routes.push(route);
             }
         }
-        self.inventories
+        for (route, seen) in routes.iter_mut().zip(seen) {
+            if !seen {
+                route.information = Worker::default();
+            }
+        }
+        routes
             .iter()
-            .cloned()
-            .chain(routes.iter().map(|route| route.information.clone()))
+            .map(|route| route.information.clone())
             .collect()
     }
 
@@ -148,38 +139,78 @@ impl Cluster {
                     let index = routes.len();
                     routes.push(super::network::Route {
                         path,
-                        information: Information::default(),
+                        information: Worker::default(),
                     });
                     index
                 });
-                (slots, index + self.inventories.len() + 1)
+                (slots, index + 1)
             })
             .collect();
         workers.sort_by_key(|&(slots, index)| (core::cmp::Reverse(slots), index));
         workers.into_iter().map(|(_, index)| index).collect()
     }
 
-    pub fn sources(&self, value: &Value) -> Result<Vec<(usize, String)>, Error> {
-        let mut name = storage::canonical_value(value)?.raw_handle_bytes()?;
+    /// Find remote backing, using inventories to order requests.
+    pub async fn load_backing(&self, value: &Value) -> Result<Option<Value>, String> {
+        let mut name = storage::canonical_value(value)
+            .and_then(|value| value.raw_handle_bytes())
+            .map_err(|error| alloc::format!("{error:?}"))?;
         name[31] &= 0xe0;
         self.information();
-        Ok(self
+        let routes: Vec<_> = self
             .routes
             .borrow()
             .iter()
             .enumerate()
-            .filter(|(_, route)| route.information.data.binary_search(&name).is_ok())
-            .map(|(index, route)| (self.inventories.len() + index + 1, route.path.name.clone()))
-            .collect())
+            .map(|(index, route)| {
+                (
+                    index + 1,
+                    route.path.name.clone(),
+                    route.information.has_backing(&name),
+                    self.network.is_direct(route.path.node),
+                )
+            })
+            .collect();
+        let lookup = match name[31] {
+            0x80 => Message::RequestBlob(name),
+            0xa0 | 0xe0 => Message::RequestTree(name),
+            _ => return Ok(None),
+        };
+        let mut errors = Vec::new();
+        for (location, peer, advertised, _) in routes
+            .iter()
+            .filter(|(_, _, advertised, _)| *advertised)
+            .chain(
+                routes
+                    .iter()
+                    .filter(|(_, _, advertised, direct)| !advertised && *direct),
+            )
+        {
+            let request = if *advertised {
+                Message::RequestTransfer(name)
+            } else {
+                lookup.clone()
+            };
+            match self.request_value(*location, name, request).await {
+                Ok(Some(value)) => return Ok(Some(value)),
+                Ok(None) => {}
+                Err(error) => errors.push(alloc::format!("{peer}: {error:?}")),
+            }
+        }
+        if errors.is_empty() {
+            Ok(None)
+        } else {
+            Err(errors.join("; "))
+        }
     }
 
     pub fn location(&self, location: usize) -> Option<String> {
-        let index = location.checked_sub(self.inventories.len() + 1)?;
+        let index = location.checked_sub(1)?;
         Some(self.routes.borrow().get(index)?.path.name.clone())
     }
 
     fn peer(&self, location: usize) -> Option<Peer> {
-        let index = location.checked_sub(self.inventories.len() + 1)?;
+        let index = location.checked_sub(1)?;
         let routes = self.routes.borrow();
         let route = routes.get(index)?;
         let (connection, node, name) = self.network.open(route.path.node).ok()?;
@@ -190,22 +221,11 @@ impl Cluster {
         })
     }
 
-    /// Request data using the same proposal, acceptance, and import exchange as evaluations.
-    pub async fn request_transfer(
-        &self,
-        location: usize,
-        input: &Value,
-    ) -> Result<Option<Value>, Failure> {
-        let mut name = storage::canonical_value(input)?.raw_handle_bytes()?;
-        name[31] &= 0xe0;
-        self.request_value(location, name).await
-    }
-
-    /// Request a value by its complete canonical name.
-    pub async fn request_value(
+    async fn request_value(
         &self,
         location: usize,
         name: protocol::Name,
+        request: Message,
     ) -> Result<Option<Value>, Failure> {
         if !fixhandle::Handle::parse_ref(&name).is_ok_and(|handle| handle.is_canonical()) {
             return Err(Failure::Task);
@@ -218,13 +238,11 @@ impl Cluster {
             peer: Some(peer),
             expected: Expected::Value(name),
             names: Vec::new(),
+            _delegation: None,
         };
-        protocol::asynchronous::send(
-            &mut pending.peer.as_mut().unwrap().connection,
-            Message::RequestTransfer(name),
-        )
-        .await
-        .map_err(Failure::Send)?;
+        protocol::asynchronous::send(&mut pending.peer.as_mut().unwrap().connection, request)
+            .await
+            .map_err(Failure::Send)?;
         pending.receive().await.map(Some)
     }
 
@@ -239,16 +257,17 @@ impl Cluster {
         if !matches!(operation, 1 | 4 | 2 | 3 | 6) || location == 0 {
             return Ok(None);
         }
+        let local = input;
         let input = persist(input).await?;
         let mut name = input.raw_handle_bytes()?;
         name[31] &= 0xe0;
         let resident = location
-            .checked_sub(self.inventories.len() + 1)
+            .checked_sub(1)
             .and_then(|index| {
                 self.routes
                     .borrow()
                     .get(index)
-                    .map(|route| route.information.data.binary_search(&name).is_ok())
+                    .map(|route| route.information.has_backing(&name))
             })
             .unwrap_or(false);
         let descriptor_only = (operation == 1 && input.is_value()?)
@@ -259,7 +278,7 @@ impl Cluster {
             super::propose_task(&input, !resident, !resident && !descriptor_only, inventory)
                 .await
                 .map_err(Failure::Export)?;
-        self.submit_transfer(location, operation, input, proposal)
+        self.submit_transfer(location, operation, local, input, proposal)
             .await
     }
 
@@ -268,6 +287,7 @@ impl Cluster {
         &self,
         location: usize,
         operation: u64,
+        local: &Value,
         input: Value,
         proposal: protocol::Proposal,
     ) -> Result<Option<PendingTransfer>, Failure> {
@@ -296,6 +316,7 @@ impl Cluster {
             request.mark_used();
         }
         let mut peer = peer;
+        let delegation = crate::progress::Delegation::new(local, &input, operation, peer.node);
         let mut load = None;
         let sent = protocol::asynchronous::send_proposal(
             &mut peer.connection,
@@ -305,7 +326,7 @@ impl Cluster {
             proposal,
             |name| {
                 load.get_or_insert_with(|| {
-                    crate::progress::load(&input, "", &peer.name, Some(peer.node))
+                    crate::progress::load(&input, "", &peer.name, Some(peer.node), None, None)
                 });
                 super::read_object(name)
             },
@@ -325,6 +346,7 @@ impl Cluster {
                 result: None,
             },
             names,
+            _delegation: delegation,
         }))
     }
 
@@ -354,7 +376,7 @@ impl Cluster {
         let node = self
             .routes
             .borrow()
-            .get(location.checked_sub(self.inventories.len() + 1)?)?
+            .get(location.checked_sub(1)?)?
             .path
             .node;
         if !self.network.offers_coupons(node) {
@@ -391,6 +413,7 @@ impl Cluster {
                 result: Some(result),
             },
             names: Vec::new(),
+            _delegation: None,
         }
         .receive()
         .await
@@ -519,7 +542,7 @@ async fn stage_scheduler(io: &Io, remote: &super::Remote) -> Result<Connection, 
                 proposal,
                 |name| {
                     load.get_or_insert_with(|| {
-                        crate::progress::load(&scheduler, "", &remote.name, None)
+                        crate::progress::load(&scheduler, "", &remote.name, None, None, None)
                     });
                     super::read_object(name)
                 },
@@ -561,6 +584,7 @@ impl PendingTransfer {
             let incoming = protocol::asynchronous::receive_transfer_observed(
                 &mut peer.connection,
                 protocol::MAX_MESSAGE_SIZE,
+                super::transfer_limit()?,
                 &Information {
                     parallelism: worker::count()?.try_into().map_err(|_| Failure::Task)?,
                     ..Information::default()
@@ -569,22 +593,32 @@ impl PendingTransfer {
                 |offers| {
                     let missing = super::missing(offers).ok().flatten()?;
                     let requested: alloc::collections::BTreeSet<_> = missing.iter().collect();
-                    let data = offers
+                    let backing = offers
                         .iter()
-                        .filter(|offer| offer.backing && requested.contains(&offer.name))
-                        .max_by_key(|offer| {
-                            (
-                                crate::progress::named(offer.name).unwrap_or(false),
-                                fixhandle::Handle::parse_ref(&offer.name)
-                                    .map(|value| value.byte_len())
-                                    .unwrap_or(0),
-                            )
-                        });
+                        .filter(|offer| offer.backing && requested.contains(&offer.name));
+                    let size = backing.clone().try_fold(0u64, |total, offer| {
+                        total
+                            .checked_add(fixhandle::Handle::parse_ref(&offer.name).ok()?.byte_len())
+                    });
+                    let data = backing.max_by_key(|offer| {
+                        (
+                            crate::progress::named(offer.name).unwrap_or(false),
+                            fixhandle::Handle::parse_ref(&offer.name)
+                                .map(|value| value.byte_len())
+                                .unwrap_or(0),
+                        )
+                    });
                     if let Some(data) = data
                         && let Ok(value) = storage::reference_named(data.name)
                     {
-                        download =
-                            Some(crate::progress::load(&value, &remote, "", Some(peer.node)));
+                        download = Some(crate::progress::load(
+                            &value,
+                            &remote,
+                            "",
+                            Some(peer.node),
+                            size,
+                            None,
+                        ));
                     }
                     Some(missing)
                 },
@@ -614,14 +648,18 @@ impl PendingTransfer {
             {
                 return Err(Failure::Task);
             }
-            let bytes = incoming.transfer.encode().map_err(|_| Failure::Task)?;
-            let roots = super::import(&bytes).map_err(Failure::Import)?;
+            let roots = super::import_transfer(incoming.transfer).map_err(Failure::Import)?;
             let [value] = roots.as_slice() else {
                 return Err(Failure::Coupon);
             };
             match &self.expected {
-                Expected::Value(name) if value.raw_handle_bytes()? != *name => {
-                    return Err(Failure::Task);
+                Expected::Value(name) => {
+                    if value.raw_handle_bytes()? != *name {
+                        return Err(Failure::Task);
+                    }
+                    if storage::identify(value)?.is_none() {
+                        return Err(Failure::Import("response did not provide backing".into()));
+                    }
                 }
                 Expected::Coupon {
                     task,
@@ -638,7 +676,6 @@ impl PendingTransfer {
                         return Err(Failure::Coupon);
                     }
                 }
-                _ => {}
             }
             self.network.completed(peer.node, &self.names, task);
 

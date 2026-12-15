@@ -18,6 +18,16 @@ pub fn exchange(
 
 /// Build an exchange request without invoking the collector.
 pub fn request(rule: Exchange, lhs: &Value, rhs: &Value, coupons: &[Tree]) -> Result<Value, Error> {
+    build_request(rule, lhs, rhs, coupons, true)
+}
+
+fn build_request(
+    rule: Exchange,
+    lhs: &Value,
+    rhs: &Value,
+    coupons: &[Tree],
+    canonicalize_mismatches: bool,
+) -> Result<Value, Error> {
     let mut operands = None;
     if matches!(rule, Exchange::Eval | Exchange::Congruence)
         && !coupons.is_empty()
@@ -31,10 +41,10 @@ pub fn request(rule: Exchange, lhs: &Value, rhs: &Value, coupons: &[Tree]) -> Re
     let mut canonicalize = false;
     let mut witnesses = Vec::with_capacity(coupons.len());
     for (index, coupon) in coupons.iter().enumerate() {
-        let reference = child(coupon, 1)?;
+        let [author, reference] = as_tree(coupon)?.get_range(0)?;
+        let reference = capture(reference)?;
         let claim = storage::identify(&reference)?.ok_or(Error::OutOfBounds)?;
         if !canonicalize {
-            let author = child(coupon, 0)?.capture()?;
             let claim = as_tree(&claim)?;
             if claim.len()? != 3 {
                 return Err(Error::WrongType);
@@ -47,8 +57,9 @@ pub fn request(rule: Exchange, lhs: &Value, rhs: &Value, coupons: &[Tree]) -> Re
             if let Some((lhs, rhs)) = &operands
                 && !canonicalize
             {
-                canonicalize = !lhs.get(index).same_handle_bytes(&claim.get(1))
-                    || !rhs.get(index).same_handle_bytes(&claim.get(2));
+                let [input, output] = claim.get_range(1)?;
+                canonicalize = !lhs.get(index).same_handle_bytes(&input)
+                    || !rhs.get(index).same_handle_bytes(&output);
             }
         }
         witnesses.push(capture(tree![coupon, claim])?);
@@ -62,7 +73,7 @@ pub fn request(rule: Exchange, lhs: &Value, rhs: &Value, coupons: &[Tree]) -> Re
         rhs,
         fixwasm::Tree::from_iter(&witnesses)
     ])?;
-    if canonicalize {
+    if canonicalize && canonicalize_mismatches {
         storage::canonical_value(&request)
     } else {
         Ok(request)
@@ -85,35 +96,32 @@ fn same_exchange_operands(
             lhs.same_handle_bytes(&rhs.identification())
         }
         (Exchange::Think, 2) => {
-            let evaluated = claim(0)?;
-            let applied = claim(1)?;
-            let input = evaluated.get(1);
+            let [input, evaluated] = claim(0)?.get_range(1)?;
             let thunk = match lhs.unsound_thunk_type()? {
                 ThunkType::Application => input.application(),
                 ThunkType::Selection => input.selection(),
                 ThunkType::Identification => return Ok(true),
             };
+            let [application, applied] = claim(1)?.get_range(1)?;
             lhs.same_handle_bytes(&thunk)
-                && evaluated.get(2).same_handle_bytes(&applied.get(1))
-                && rhs.same_handle_bytes(&applied.get(2))
+                && evaluated.same_handle_bytes(&application)
+                && rhs.same_handle_bytes(&applied)
         }
         (Exchange::ThinkToForce | Exchange::ThunkEq | Exchange::EvalResultEq, 1) => {
-            let premise = claim(0)?;
-            lhs.same_handle_bytes(&premise.get(1)) && rhs.same_handle_bytes(&premise.get(2))
+            let [input, result] = claim(0)?.get_range(1)?;
+            lhs.same_handle_bytes(&input) && rhs.same_handle_bytes(&result)
         }
         (Exchange::ThunkStrictEq | Exchange::ThunkShallowEq, 1) => {
-            let premise = claim(0)?;
+            let [input, result] = claim(0)?.get_range(1)?;
             let encoded = if rule == Exchange::ThunkStrictEq {
                 rhs.strict()
             } else {
                 rhs.shallow()
             };
-            lhs.same_handle_bytes(&premise.get(1)) && encoded.same_handle_bytes(&premise.get(2))
+            lhs.same_handle_bytes(&input) && encoded.same_handle_bytes(&result)
         }
         (Exchange::ForceToEncode, 1) => {
-            let premise = claim(0)?;
-            let thunk = premise.get(1);
-            let result = premise.get(2);
+            let [thunk, result] = claim(0)?.get_range(1)?;
             if lhs.is_strict()? {
                 lhs.same_handle_bytes(&thunk.strict())
                     && if result.value_type()? == ValueType::Ref {
@@ -131,24 +139,173 @@ fn same_exchange_operands(
             }
         }
         (Exchange::Symmetry, 1) => {
-            let premise = claim(0)?;
-            lhs.same_handle_bytes(&premise.get(2)) && rhs.same_handle_bytes(&premise.get(1))
+            let [input, result] = claim(0)?.get_range(1)?;
+            lhs.same_handle_bytes(&result) && rhs.same_handle_bytes(&input)
         }
         (Exchange::EvalEq | Exchange::ForceEq, 2) => {
-            let first = claim(0)?;
-            let second = claim(1)?;
-            let (lhs_claim, rhs_claim) = if rule == Exchange::EvalEq {
-                (&second, &first)
+            let [first_input, first_result] = claim(0)?.get_range(1)?;
+            let [second_input, second_result] = claim(1)?.get_range(1)?;
+            let (lhs_result, rhs_result) = if rule == Exchange::EvalEq {
+                (&second_result, &first_result)
             } else {
-                (&first, &second)
+                (&first_result, &second_result)
             };
-            first.get(1).same_handle_bytes(&second.get(1))
-                && lhs.same_handle_bytes(&lhs_claim.get(2))
-                && rhs.same_handle_bytes(&rhs_claim.get(2))
+            first_input.same_handle_bytes(&second_input)
+                && lhs.same_handle_bytes(lhs_result)
+                && rhs.same_handle_bytes(rhs_result)
         }
         _ => true,
     })
 }
+
+/// Prove equivalence between a continuation state Ref and its replay expression.
+/// The Apply result must be the pair returned by `return_cc`.
+pub fn continuation_recovery(apply: &Value, state: &Value) -> Result<Option<Value>, Error> {
+    let Some((input, pair)) = continuation_apply_claim(apply)? else {
+        return Ok(None);
+    };
+    let Ok(fields) = as_tree(&pair) else {
+        return Ok(None);
+    };
+    if fields.len()? != 2 || pair.is_tag()? {
+        return Ok(None);
+    }
+    prove_continuation_recovery(apply, &input, pair, &[1], state)
+}
+
+/// Prove that a state Ref equals a shallow projection from an Apply replay.
+/// `tag_path` selects a kernel Continuation tag from the result through resident Object Trees.
+pub fn continuation_recovery_at(
+    apply: &Value,
+    tag_path: &[usize],
+    state: &Value,
+) -> Result<Option<Value>, Error> {
+    let Some((input, result)) = continuation_apply_claim(apply)? else {
+        return Ok(None);
+    };
+    prove_continuation_recovery(apply, &input, result, tag_path, state)
+}
+
+fn continuation_apply_claim(apply: &Value) -> Result<Option<(Value, Value)>, Error> {
+    let Ok(fields) = as_tree(apply) else {
+        return Ok(None);
+    };
+    if !apply.is_tag()? || fields.len()? != 2 || !kernel_author(&child(apply, 0)?)? {
+        return Ok(None);
+    }
+    let claim = claim(apply)?;
+    if claim.len() != 3 || child(&claim, 0)?.read_u64()? != 2 {
+        return Ok(None);
+    }
+    Ok(Some((child(&claim, 1)?, child(&claim, 2)?)))
+}
+
+fn prove_continuation_recovery(
+    apply: &Value,
+    input: &Value,
+    result: Value,
+    tag_path: &[usize],
+    state: &Value,
+) -> Result<Option<Value>, Error> {
+    if state.value_type() != ValueType::Ref || state.data_type()? != DataType::Tree {
+        return Ok(None);
+    }
+    let mut parents = Vec::with_capacity(tag_path.len() + 1);
+    let mut tag = result;
+    for &index in tag_path {
+        let Ok(fields) = as_tree(&tag) else {
+            return Ok(None);
+        };
+        if !tag.is_value()? || index as u64 >= fields.len()? {
+            return Ok(None);
+        }
+        let next = child(&tag, index)?;
+        parents.push(tag);
+        tag = next;
+    }
+    let Ok(fields) = as_tree(&tag) else {
+        return Ok(None);
+    };
+    if fields.len()? != 3
+        || !tag.is_value()?
+        || !tag.is_tag()?
+        || !child(&tag, 2)?
+            .capture()?
+            .same_handle_bytes(&fixwasm::Blob::create(b"Continuation"))
+        || !kernel_author(&child(&tag, 0)?)?
+        || !child(&tag, 1)?
+            .capture()?
+            .same_handle_bytes(&state.capture()?)
+    {
+        return Ok(None);
+    }
+    parents.push(tag);
+
+    let mut thunk = capture(input.application())?;
+    let mut forced = derive_force(&thunk, &parents[0], [storage::eval(input)?, apply.clone()])?;
+    for (&index, pair) in tag_path.iter().zip(parents.windows(2)) {
+        (thunk, forced) = force_projection(&thunk, &pair[0], forced, index, &pair[1])?;
+    }
+    let tag = parents.last().unwrap();
+    let (selection, force) = force_projection(&thunk, tag, forced, 1, state)?;
+    let recipe = capture(selection.shallow())?;
+    let equivalent = local_exchange(Exchange::ForceToEncode, &recipe, state, &[force])?;
+    local_exchange(Exchange::Symmetry, state, &recipe, &[equivalent]).map(Some)
+}
+
+fn local_exchange(
+    rule: Exchange,
+    lhs: &Value,
+    rhs: &Value,
+    premises: &[Value],
+) -> Result<Value, Error> {
+    let premises = premises
+        .iter()
+        .cloned()
+        .map(coupon)
+        .collect::<Result<Vec<_>, _>>()?;
+    kernel::collect(&build_request(rule, lhs, rhs, &premises, false)?)
+}
+
+fn derive_force(thunk: &Value, result: &Value, premises: [Value; 2]) -> Result<Value, Error> {
+    let thought = local_exchange(Exchange::Think, thunk, result, &premises)?;
+    local_exchange(Exchange::ThinkToForce, thunk, result, &[thought])
+}
+
+fn derive_eval(expression: &Value, result: &Value, forced: Value) -> Result<Value, Error> {
+    let equivalent = local_exchange(Exchange::ForceToEncode, expression, result, &[forced])?;
+    let inverse = local_exchange(Exchange::Symmetry, result, expression, &[equivalent])?;
+    local_exchange(
+        Exchange::EvalEq,
+        expression,
+        result,
+        &[storage::eval(result)?, inverse],
+    )
+}
+
+fn force_projection(
+    parent: &Value,
+    evaluated: &Value,
+    parent_force: Value,
+    index: usize,
+    result: &Value,
+) -> Result<(Value, Value), Error> {
+    let target = capture(parent.strict())?;
+    let target_eval = derive_eval(&target, evaluated, parent_force)?;
+    let index = capture(index as u64)?;
+    let operands = capture(tree![&target, &index])?;
+    let ready = capture(tree![evaluated, &index])?;
+    let evaluated = local_exchange(
+        Exchange::Eval,
+        &operands,
+        &ready,
+        &[target_eval, storage::eval(&index)?],
+    )?;
+    let thunk = capture(operands.selection())?;
+    let forced = derive_force(&thunk, result, [evaluated, storage::select(&ready)?])?;
+    Ok((thunk, forced))
+}
+
 /// Find available coupons authored by the kernel.
 pub fn claims(code: u64, input: &Value) -> Result<Vec<Value>, Error> {
     let mut results = Vec::new();
@@ -202,11 +359,12 @@ pub fn validate(coupon: Value, operation: u64, input: &Value) -> Result<Option<V
         return Ok(None);
     };
     let claim = fields(&claim)?;
-    let canonical = storage::canonical_value(input)?;
-    if claim.len() != 3
-        || !AsValue::equals(&claim[0], operation)?
-        || storage::canonical_value(&claim[1])?.raw_handle_bytes()?
-            != canonical.raw_handle_bytes()?
+    if claim.len() != 3 || !AsValue::equals(&claim[0], operation)? {
+        return Ok(None);
+    }
+    if !claim[1].capture()?.same_handle_bytes(&input.capture()?)
+        && storage::canonical_value(&claim[1])?.raw_handle_bytes()?
+            != storage::canonical_value(input)?.raw_handle_bytes()?
     {
         return Ok(None);
     }
@@ -233,6 +391,41 @@ async fn collect(
     retain(&coupon)?;
     Ok(coupon.into_value())
 }
+
+async fn rebase_input(
+    policy: &(impl Scheduler + ?Sized),
+    rule: Exchange,
+    input: &Value,
+    coupon: Value,
+    retain: &mut dyn FnMut(&Tree) -> Result<(), Error>,
+) -> Result<Value, Error> {
+    let proved_input = child(&claim(&coupon)?.into_value(), 1)?;
+    if input.same_handle_bytes(&proved_input) || policy.discovering() {
+        return Ok(coupon);
+    }
+
+    let equality = storage::canonicalize(input)?;
+    if !proved_input.same_handle_bytes(&result(&equality)?) {
+        return Ok(coupon);
+    }
+    let equality = collect(
+        policy,
+        Exchange::Symmetry,
+        &proved_input,
+        input,
+        &[equality],
+        retain,
+    )
+    .await?;
+    let output = result(&coupon)?;
+    let premises = match rule {
+        Exchange::EvalEq => [coupon, equality],
+        Exchange::ForceEq => [equality, coupon],
+        _ => unreachable!(),
+    };
+    collect(policy, rule, input, &output, &premises, retain).await
+}
+
 /// Produce an Eval coupon eagerly, asking the scheduler for dependency coupons.
 pub async fn eval(
     policy: &(impl Scheduler + ?Sized),
@@ -244,6 +437,7 @@ pub async fn eval(
         if input.value_type() == ValueType::Encode {
             let thunk = storage::thunk(input)?;
             let forced = Box::pin(policy.force(&thunk)).await?;
+            let forced = rebase_input(policy, Exchange::ForceEq, &thunk, forced, retain).await?;
             let forced_result = result(&forced)?;
             let result = if input.is_strict()? {
                 policy.load(&forced_result).await?
@@ -251,6 +445,8 @@ pub async fn eval(
                 shell::reference(&forced_result)?
             };
             let evaluated = Box::pin(policy.eval(&result)).await?;
+            let evaluated =
+                rebase_input(policy, Exchange::EvalEq, &result, evaluated, retain).await?;
             let eq = collect(
                 policy,
                 Exchange::ForceToEncode,
@@ -279,10 +475,16 @@ pub async fn eval(
             let data = policy.load(input).await?;
             let mut coupons = Vec::new();
             let children = fields(&data)?;
-            for value in &children {
-                coupons.push(Box::pin(policy.eval(value)).await?);
+            let progress = crate::progress::tree(input, children.len(), !policy.discovering());
+            let result = async {
+                for value in &children {
+                    coupons.push(Box::pin(policy.eval(value)).await?);
+                    progress.completed();
+                }
+                eval_tree(policy, input, &coupons, retain).await
             }
-            eval_tree(policy, input, &coupons, retain).await
+            .await;
+            progress.finish(result)
         }
     }
     .await;
@@ -310,6 +512,7 @@ pub async fn think(
         }
         let data = policy.load(input).await?;
         let evaluated = Box::pin(policy.eval(&data)).await?;
+        let evaluated = rebase_input(policy, Exchange::EvalEq, &data, evaluated, retain).await?;
         let result = result(&evaluated)?;
         let coupon = match kind {
             ThunkType::Application => Box::pin(policy.apply(result)).await?,
@@ -336,45 +539,244 @@ pub async fn force(
     retain: &mut dyn FnMut(&Tree) -> Result<(), Error>,
 ) -> Result<Value, Error> {
     let evaluation = crate::progress::evaluation(3, input);
-    let result = async {
-        let thought = Box::pin(policy.think(input)).await?;
-        let result = result(&thought)?;
-        let kind = result.value_type();
-        if matches!(kind, ValueType::Object | ValueType::Ref) {
-            return collect(
+    evaluation.finish(force_chain(policy, input, None, retain).await)
+}
+
+fn recovery_witness(
+    origin: &Value,
+    current: &Value,
+    successor: &Value,
+    step: &Value,
+) -> Result<Option<Value>, Error> {
+    if origin.same_handle_bytes(current) {
+        return Ok(Some(step.clone()));
+    }
+    if let Some((replay, witness)) = storage::application_recovery(current)?
+        && origin.same_handle_bytes(&replay)
+    {
+        return local_exchange(
+            Exchange::Transitivity,
+            origin,
+            successor,
+            &[witness, step.clone()],
+        )
+        .map(Some);
+    }
+    let Some(combination) = storage::identify(origin)? else {
+        return Ok(None);
+    };
+    for applied in claims(2, &combination)? {
+        let Some((input, output)) = continuation_apply_claim(&applied)? else {
+            continue;
+        };
+        if !input.same_handle_bytes(&combination) || !output.same_handle_bytes(successor) {
+            continue;
+        }
+        if !combination.is_value()? {
+            return Ok(None);
+        }
+        let thought = local_exchange(
+            Exchange::Think,
+            origin,
+            successor,
+            &[storage::eval(&combination)?, applied],
+        )?;
+        return local_exchange(Exchange::ThunkEq, origin, successor, &[thought]).map(Some);
+    }
+    Ok(None)
+}
+
+async fn force_chain(
+    policy: &(impl Scheduler + ?Sized),
+    input: &Value,
+    mut prefetched: Option<Value>,
+    retain: &mut dyn FnMut(&Tree) -> Result<(), Error>,
+) -> Result<Value, Error> {
+    async {
+        let mut current = input.clone();
+        let mut equivalence = None;
+        let mut first = true;
+        let mut private = false;
+        let mut local = |_: &Tree| Ok(());
+        let forced = loop {
+            if !first
+                && prefetched.is_none()
+                && let Some(coupon) = claims(3, &current)?.into_iter().next()
+            {
+                if policy.discovering() {
+                    return core::future::pending().await;
+                }
+                kernel::cached(3, &current)?;
+                break coupon;
+            }
+            first = false;
+            let thought = match prefetched.take() {
+                Some(thought) => Ok(thought),
+                None => Box::pin(policy.think(&current)).await,
+            };
+            let keep: &mut dyn FnMut(&Tree) -> Result<(), Error> =
+                if private { &mut local } else { &mut *retain };
+            let (next, step, reply) = match thought {
+                Ok(thought) => {
+                    let result = result(&thought)?;
+                    let kind = result.value_type();
+                    if matches!(kind, ValueType::Object | ValueType::Ref) {
+                        break collect(
+                            policy,
+                            Exchange::ThinkToForce,
+                            &current,
+                            &result,
+                            &[thought],
+                            keep,
+                        )
+                        .await?;
+                    }
+                    let next = storage::thunk(&result)?;
+                    let (step, reply) = if policy.discovering() {
+                        (None, None)
+                    } else {
+                        let rule = if kind == ValueType::Thunk {
+                            Exchange::ThunkEq
+                        } else if result.is_strict()? {
+                            Exchange::ThunkStrictEq
+                        } else {
+                            Exchange::ThunkShallowEq
+                        };
+                        let reply = if rule == Exchange::ThunkEq && policy.linear_continuations() {
+                            storage::private_replay(&next)?
+                        } else {
+                            None
+                        };
+                        let keep = if reply.is_some() { &mut local } else { keep };
+                        (
+                            Some(collect(policy, rule, &current, &next, &[thought], keep).await?),
+                            reply,
+                        )
+                    };
+                    (next, step, reply)
+                }
+                Err(error) => {
+                    let Some((replay, witness)) = storage::application_recovery(&current)? else {
+                        return Err(error);
+                    };
+                    if policy.discovering() {
+                        return core::future::pending().await;
+                    }
+                    break Box::pin(force_from_replay(policy, &current, replay, witness, keep))
+                        .await?;
+                }
+            };
+            if let Some(step) = step {
+                let resume = if let Some((origin, reply)) = reply {
+                    recovery_witness(&origin, &current, &next, &step)?
+                        .map(|witness| (reply, witness))
+                } else {
+                    None
+                };
+                let keep: &mut dyn FnMut(&Tree) -> Result<(), Error> =
+                    if private || resume.is_some() {
+                        &mut local
+                    } else {
+                        &mut *retain
+                    };
+                let proof = match equivalence {
+                    Some(previous) => {
+                        collect(
+                            policy,
+                            Exchange::Transitivity,
+                            input,
+                            &next,
+                            &[previous, step],
+                            keep,
+                        )
+                        .await?
+                    }
+                    None => step,
+                };
+                if let Some((reply, witness)) = resume {
+                    let evaluated = Box::pin(policy.eval(&reply)).await?;
+                    if let Some(thought) =
+                        kernel::think_private(next.clone(), &witness, &evaluated, &mut |advice| {
+                            policy.on_advice(advice)
+                        })
+                        .await?
+                    {
+                        storage::cache(&thought)?;
+                        policy.finish_private_step().await?;
+                        private = true;
+                        prefetched = Some(thought);
+                    }
+                }
+                equivalence = Some(proof);
+            }
+            current = next;
+        };
+        let keep: &mut dyn FnMut(&Tree) -> Result<(), Error> =
+            if private { &mut local } else { &mut *retain };
+        let forced = rebase_input(policy, Exchange::ForceEq, &current, forced, keep).await?;
+        if let Some(equivalence) = equivalence {
+            let sym = collect(
                 policy,
-                Exchange::ThinkToForce,
+                Exchange::Symmetry,
+                &current,
                 input,
-                &result,
-                &[thought],
+                &[equivalence],
+                keep,
+            )
+            .await?;
+            collect(
+                policy,
+                Exchange::ForceEq,
+                input,
+                &self::result(&forced)?,
+                &[sym, forced],
                 retain,
             )
-            .await;
-        }
-        let next = storage::thunk(&result)?;
-        let rule = if kind == ValueType::Thunk {
-            Exchange::ThunkEq
-        } else if result.is_strict()? {
-            Exchange::ThunkStrictEq
+            .await
         } else {
-            Exchange::ThunkShallowEq
-        };
-        let forced = Box::pin(policy.force(&next)).await?;
-        let eq = collect(policy, rule, input, &next, &[thought], retain).await?;
-        let sym = collect(policy, Exchange::Symmetry, &next, input, &[eq], retain).await?;
-        collect(
-            policy,
-            Exchange::ForceEq,
-            input,
-            &self::result(&forced)?,
-            &[sym, forced],
-            retain,
-        )
-        .await
+            Ok(forced)
+        }
     }
-    .await;
-    evaluation.finish(result)
+    .await
 }
+async fn force_from_replay(
+    policy: &(impl Scheduler + ?Sized),
+    input: &Value,
+    replay: Value,
+    witness: Value,
+    retain: &mut dyn FnMut(&Tree) -> Result<(), Error>,
+) -> Result<Value, Error> {
+    let mut local = |_: &Tree| Ok(());
+    let forced = if let Some(complete) = claims(3, &replay)?.into_iter().next() {
+        complete
+    } else {
+        let origin = policy.load(&replay).await?;
+        let identity = storage::eval(&origin)?;
+        crate::executor::load_application(policy, &origin).await?;
+        let fresh = policy.apply_coupon(&origin).await?;
+        let thought = collect(
+            policy,
+            Exchange::Think,
+            &replay,
+            &result(&fresh)?,
+            &[identity, fresh],
+            &mut local,
+        )
+        .await?;
+        Box::pin(force_chain(policy, &replay, Some(thought), &mut local)).await?
+    };
+    let forced = rebase_input(policy, Exchange::ForceEq, &replay, forced, &mut local).await?;
+    collect(
+        policy,
+        Exchange::ForceEq,
+        input,
+        &result(&forced)?,
+        &[witness, forced],
+        retain,
+    )
+    .await
+}
+
 /// Run an application and pass its Apply coupon to the supplied retention callback.
 pub async fn apply(
     policy: &(impl Scheduler + ?Sized),
@@ -382,7 +784,11 @@ pub async fn apply(
     retain: &mut dyn FnMut(&Tree) -> Result<(), Error>,
 ) -> Result<Value, Error> {
     let evaluation = crate::progress::evaluation(2, input);
-    let result = async { produced(policy.apply_coupon(input).await?, retain) }.await;
+    let result = async {
+        crate::executor::load_application(policy, input).await?;
+        produced(policy.apply_coupon(input).await?, retain)
+    }
+    .await;
     evaluation.finish(result)
 }
 /// Request a Select coupon and pass it to the supplied retention callback.
@@ -413,13 +819,24 @@ pub async fn eval_tree(
     coupons: &[Value],
     retain: &mut dyn FnMut(&Tree) -> Result<(), Error>,
 ) -> Result<Value, Error> {
-    let results = coupons.iter().map(result).collect::<Result<Vec<_>, _>>()?;
+    let mut premises = Vec::with_capacity(coupons.len());
+    let operands = as_tree(input).ok();
+    for (index, coupon) in coupons.iter().enumerate() {
+        let coupon = if let Some(operands) = &operands {
+            let operand = capture(operands.get(index))?;
+            rebase_input(policy, Exchange::EvalEq, &operand, coupon.clone(), retain).await?
+        } else {
+            coupon.clone()
+        };
+        premises.push(coupon);
+    }
+    let results = premises.iter().map(result).collect::<Result<Vec<_>, _>>()?;
     collect(
         policy,
         Exchange::Eval,
         input,
         &Tree::new(&results),
-        coupons,
+        &premises,
         retain,
     )
     .await

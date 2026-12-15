@@ -44,13 +44,11 @@ fn test_program(storage: &dyn fixruntime::storage::Storage, bytes: &[u8]) -> fix
         .add_blob(stdlib::PRIMITIVES[0].1)
         .object()
         .into_ref();
-    storage
-        .add_tree(&[
-            author.into(),
-            storage.add_blob(bytes).into(),
-            fixhandle::Blob::literal(b"Runnable").unwrap().into(),
-        ])
-        .tag_descriptor()
+    storage.tag_tree(storage.add_tree(&[
+        author.into(),
+        storage.add_blob(bytes).into(),
+        fixhandle::Blob::literal(b"Runnable").unwrap().into(),
+    ]))
 }
 
 mod tests {
@@ -105,7 +103,7 @@ mod tests {
                     empty.into(),
                     program.into(),
                     argument.into(),
-                    Blob::literal(&0u64.to_le_bytes()).unwrap().into(),
+                    Blob::literal(&(index as u64).to_le_bytes()).unwrap().into(),
                 ]);
                 let output = apply(runtime, combination);
                 if index == 0 {
@@ -116,7 +114,8 @@ mod tests {
                         panic!("expected continuation application")
                     };
                     let pending = storage.get_tree(reference.object_descriptor()).unwrap();
-                    assert!(storage.equals(pending[2], argument.into()).unwrap());
+                    let encode = argument.into_ref().identification().strict();
+                    assert!(pending[2].same_encoding(&encode.into()));
                     let resumed = storage.add_tree(&[empty.into(), pending[1], argument.into()]);
                     let result = Blob::try_from(apply(runtime, resumed)).unwrap();
                     assert_eq!(
@@ -391,6 +390,33 @@ mod tests {
     }
 
     #[kernel::test]
+    fn ablation_coupon_collection_issues_the_proposed_claim() {
+        let runtime = test_runtime();
+        let storage = runtime.storage();
+        let number = |n: u64| Handle::from(Blob::literal(&n.to_le_bytes()).unwrap());
+        let request = storage.add_tree(&[
+            number(fixruntime::coupon::Exchange::Reflexivity as u64),
+            number(1),
+            number(2),
+            Tree::empty().into(),
+        ]);
+        let coupon = runtime.collect(request);
+        if cfg!(feature = "no_coupon_collection") {
+            let claim = storage.certificate_claim(coupon.unwrap()).unwrap();
+            assert!(
+                storage
+                    .get_tree(claim)
+                    .unwrap()
+                    .iter()
+                    .zip([0, 1, 2])
+                    .all(|(actual, expected)| actual.same_encoding(&number(expected)))
+            );
+        } else {
+            assert!(coupon.is_none());
+        }
+    }
+
+    #[kernel::test]
     fn collector_composes_authenticated_coupons() {
         let runtime = test_runtime();
         let storage = runtime.storage();
@@ -553,7 +579,7 @@ mod tests {
         );
         let tagged = Tree::try_from(canonical).unwrap().tag_descriptor();
         assert!(storage.identify(tagged.as_handle().as_bytes()).is_err());
-        let genuine = storage.add_tree(&fields).tag_descriptor();
+        let genuine = storage.tag_tree(storage.add_tree(&fields));
         let genuine: Handle = storage.canonicalize(genuine.into()).unwrap().into();
         assert!(
             storage
@@ -1018,12 +1044,16 @@ mod tests {
         let storage = evaluator.storage();
         let program = test_program(storage, kernel::testing::fixture("FIX_EVAL"));
         let input = Blob::literal(&41u64.to_le_bytes()).unwrap();
+        let check = |output| {
+            assert_eq!(
+                storage
+                    .get_blob(Blob::try_from(output).unwrap())
+                    .unwrap()
+                    .as_ref(),
+                &42u64.to_le_bytes()
+            );
+        };
         for encoded in [false, true] {
-            let argument = if encoded {
-                input.into_ref().identification().strict().into()
-            } else {
-                input.into()
-            };
             let combination = storage.add_tree(&[
                 Blob::literal(&(2u64 << 30).to_le_bytes()).unwrap().into(),
                 program.into(),
@@ -1033,7 +1063,11 @@ mod tests {
                     .into(),
             ]);
             let result = apply(evaluator.runtime(), combination);
-            let thunk = Thunk::try_from(result).unwrap();
+            let Ok(thunk) = Thunk::try_from(result) else {
+                check(result);
+                continue;
+            };
+            let argument = input.into_ref().identification().strict().into();
             let ThunkView::Application(reference) = thunk.view() else {
                 panic!("expected continuation application")
             };
@@ -1047,14 +1081,7 @@ mod tests {
                 } else {
                     thunk
                 };
-                let output = evaluator.eval(thunk.strict().into());
-                assert_eq!(
-                    storage
-                        .get_blob(Blob::try_from(output).unwrap())
-                        .unwrap()
-                        .as_ref(),
-                    &42u64.to_le_bytes()
-                );
+                check(evaluator.eval(thunk.strict().into()));
             }
         }
     }
@@ -1616,6 +1643,7 @@ mod tests {
             program.into(),
             Blob::literal(&0u64.to_le_bytes()).unwrap().into(),
         ]);
+        assert_eq!(runtime.resident_continuation_budget(combination), None);
         let request = Tree::try_from(runtime.execute_privileged(combination).unwrap()).unwrap();
         let fields = storage.get_tree(request).unwrap();
         let resumed = storage.add_tree(&[
@@ -1623,6 +1651,7 @@ mod tests {
             fields[1],
             Blob::literal(&41u64.to_le_bytes()).unwrap().into(),
         ]);
+        assert_eq!(runtime.resident_continuation_budget(resumed), Some(2 << 30));
         let result = Blob::try_from(runtime.execute_privileged(resumed).unwrap()).unwrap();
         assert_eq!(
             storage.get_blob(result).unwrap().as_ref(),
@@ -1635,6 +1664,7 @@ mod tests {
             fields[1],
             Blob::literal(&7u64.to_le_bytes()).unwrap().into(),
         ]);
+        assert_eq!(runtime.resident_continuation_budget(resumed), None);
         let result = Blob::try_from(runtime.execute_privileged(resumed).unwrap()).unwrap();
         assert_eq!(
             memory.get_blob(result).unwrap().as_ref(),
@@ -2023,11 +2053,14 @@ mod tests {
             let canonical =
                 Tree::try_from(Handle::from(storage.canonicalize(original.into()).unwrap()))
                     .unwrap();
-            let mut checkpoints = Vec::new();
+            let mut outcomes = Vec::new();
             for combination in [original, canonical] {
                 let result = apply(evaluator.runtime(), combination);
-                checkpoints.push(storage.canonicalize(result).unwrap());
-                let result = evaluator.eval(Thunk::try_from(result).unwrap().strict().into());
+                outcomes.push(storage.canonicalize(result).unwrap());
+                let result = match Thunk::try_from(result) {
+                    Ok(thunk) => evaluator.eval(thunk.strict().into()),
+                    Err(_) => result,
+                };
                 assert_eq!(
                     storage
                         .get_blob(Blob::try_from(result).unwrap())
@@ -2036,7 +2069,7 @@ mod tests {
                     &42u64.to_le_bytes()
                 );
             }
-            assert_eq!(checkpoints[0], checkpoints[1]);
+            assert_eq!(outcomes[0], outcomes[1]);
         }
     }
 

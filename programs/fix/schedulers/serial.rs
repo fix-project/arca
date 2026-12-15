@@ -12,9 +12,12 @@ pub struct Serial {
 }
 
 impl Scheduler for Serial {
+    fn linear_continuations(&self) -> bool {
+        true
+    }
+
     fn complete(&self, result: &Value) -> Result<(), Error> {
-        fixscheduler::storage::persist(result)?;
-        Ok(())
+        fixscheduler::storage::persist_completion(result)
     }
 
     /// For eval, reuse a coupon or execute inline.
@@ -69,18 +72,14 @@ impl Scheduler for Serial {
             }
         }
         let cluster = self.cluster().await?;
-        let mut failures = alloc::vec::Vec::new();
-        for (location, name) in cluster.sources(value)? {
-            match cluster.request_transfer(location, value).await {
-                Ok(Some(value)) => return Ok(value),
-                Ok(None) => (),
-                Err(error) => failures.push(alloc::format!("{name}: {error:?}")),
+        match cluster.load_backing(value).await {
+            Ok(Some(value)) => Ok(value),
+            Ok(None) => Err(Error::OutOfBounds),
+            Err(error) => {
+                fixscheduler::io::log(&alloc::format!("could not load data: {error}"))?;
+                Err(Error::OutOfBounds)
             }
         }
-        if !failures.is_empty() {
-            panic!("could not load data: {}", failures.join("; "));
-        }
-        Err(Error::OutOfBounds)
     }
 }
 
@@ -93,7 +92,7 @@ impl Serial {
             return Ok(cluster);
         }
         let cluster = alloc::rc::Rc::new(
-            fixscheduler::remote::Cluster::connect(&fixscheduler::io::Io, true).await?,
+            fixscheduler::remote::Cluster::connect(&fixscheduler::io::Io).await?,
         );
         Ok(self.cluster.borrow_mut().get_or_insert(cluster).clone())
     }

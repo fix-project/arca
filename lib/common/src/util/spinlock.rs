@@ -47,7 +47,9 @@ impl<T: ?Sized> SpinLock<T> {
             if let Some(guard) = self.try_lock() {
                 return guard;
             }
-            core::hint::spin_loop();
+            while self.lock.load(Ordering::Relaxed) {
+                core::hint::spin_loop();
+            }
         }
     }
 

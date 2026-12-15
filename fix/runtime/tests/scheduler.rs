@@ -35,6 +35,43 @@ fn scheduler_tcp_listener_round_trip() {
 }
 
 #[kernel::test]
+fn discarded_advice_releases_admission_credit() {
+    use fixruntime::user_scheduler_driver::{PersistenceOnly, start};
+    use kernel::{memory, prelude::Arc};
+
+    let runtime = Arc::new(test_runtime());
+    let storage = runtime.storage();
+    let program = test_program(storage, kernel::testing::fixture("FIX_DISCARD_ADVICE"));
+    let budget: Handle = storage.add_blob(&(64u64 << 20).to_le_bytes()).into();
+    let application = storage.add_tree(&[budget, program.into()]);
+    let run = storage.add_tree(&[storage.add_blob(b"callable_run").into(), application.into()]);
+    let request = storage.add_tree(&[
+        storage.add_blob(b"application_start_live").into(),
+        run.into(),
+    ]);
+    let discard = storage.add_tree(&[
+        storage.add_blob(b"effect_discard").into(),
+        storage.add_blob(&0u64.to_le_bytes()).into(),
+    ]);
+    let ready = storage.add_tree(&[storage.add_blob(b"effect_ready").into()]);
+    let combination = storage.add_tree(&[
+        budget,
+        program.into(),
+        request.into(),
+        discard.into(),
+        ready.into(),
+    ]);
+    let available = memory::available();
+    let report = start(runtime.clone(), combination, 1, PersistenceOnly(Ok)).unwrap();
+    let result = Blob::try_from(report.result.unwrap()).unwrap();
+    assert_eq!(
+        storage.get_blob(result).unwrap().as_ref(),
+        &1u64.to_le_bytes()
+    );
+    assert_eq!(memory::available(), available);
+}
+
+#[kernel::test]
 fn scheduler_evicts_only_with_a_saved_copy_and_a_matching_coupon() {
     use fixruntime::{
         Storage,

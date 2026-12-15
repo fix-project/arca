@@ -196,11 +196,40 @@ impl Control {
             Request::NodeIdentity => Response::NodeIdentity(self.session.node_identity),
             Request::GetArgs => Response::Args(self.argv.clone()),
             Request::CpuTime => Response::CpuTime(cpu_time()),
+            Request::SystemCpuTime => Response::SystemCpuTime(system_cpu_time()),
+            Request::EvaluationCounters { offset } => {
+                if let Some(broker) = &self.session.broker {
+                    broker.register_counters(offset);
+                }
+                Response::Ack
+            }
+            Request::EvaluationStatusPipe => {
+                let Some(broker) = self.session.broker.clone() else {
+                    return Response::Err(std::io::ErrorKind::Unsupported.into());
+                };
+                let (p, q) = new_pipe(&self.vm, 8192, &self.next_pipe_idx, &self.doorbell);
+                self.session.spawn(move || {
+                    let (mut reader, _writer) = q.split();
+                    while let Ok(message) = reader.recv::<EvaluationStatus>() {
+                        match message {
+                            EvaluationStatus::Snapshot(snapshot) => broker.progress(snapshot),
+                            EvaluationStatus::Activity {
+                                sample_ns,
+                                id,
+                                task,
+                            } => {
+                                broker.activity(sample_ns, id, task.map(|task| *task));
+                            }
+                        }
+                    }
+                });
+                Response::Pipe(decompose_pipe(p))
+            }
             Request::EvaluationStep(step) => {
                 if let Some(broker) = &self.session.broker {
-                    broker.step(step);
+                    broker.step(*step);
                 } else {
-                    common::progress::evaluation_step(step);
+                    common::progress::evaluation_step(*step);
                 }
                 Response::Ack
             }
@@ -941,12 +970,22 @@ impl Seek for Diagnostics {
     }
 }
 
-fn cpu_time() -> Option<u64> {
+pub(crate) fn cpu_time() -> Option<u64> {
     let mut time = core::mem::MaybeUninit::<libc::timespec>::uninit();
     unsafe {
         (libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, time.as_mut_ptr()) == 0).then(|| {
             let time = time.assume_init();
             time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+        })
+    }
+}
+
+pub(crate) fn system_cpu_time() -> Option<u64> {
+    let mut usage = core::mem::MaybeUninit::<libc::rusage>::uninit();
+    unsafe {
+        (libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) == 0).then(|| {
+            let time = usage.assume_init().ru_stime;
+            time.tv_sec as u64 * 1_000_000_000 + time.tv_usec as u64 * 1_000
         })
     }
 }

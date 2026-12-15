@@ -1,6 +1,8 @@
 extern crate alloc;
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use crate::buffer::Region;
 use serde::{Deserialize, Serialize};
@@ -15,6 +17,7 @@ pub enum EvaluationOperation {
     Apply,
     Select,
     Load,
+    Schedule,
 }
 
 impl core::fmt::Display for EvaluationOperation {
@@ -26,6 +29,7 @@ impl core::fmt::Display for EvaluationOperation {
             Self::Apply => "Apply",
             Self::Select => "Select",
             Self::Load => "Load",
+            Self::Schedule => "Schedule",
         })
     }
 }
@@ -34,6 +38,46 @@ impl core::fmt::Display for EvaluationOperation {
 pub struct EvaluationSnapshot {
     pub machines: Vec<MachineProgress>,
     pub steps: Vec<EvaluationStep>,
+    pub tasks: Option<Vec<ActiveEvaluation>>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TopSnapshot {
+    pub machines: Vec<MachineProgress>,
+    pub tasks: Vec<ActiveEvaluation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EvaluationIdentity {
+    pub node: [u8; 16],
+    pub id: [u8; 32],
+    pub operation: EvaluationOperation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EvaluationState {
+    Pending,
+    Running,
+    Blocked,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActiveEvaluation {
+    pub node: [u8; 16],
+    pub location: Vec<String>,
+    pub task: EvaluationTask,
+    pub elapsed_ns: u64,
+    pub state: EvaluationState,
+    pub parents: Vec<EvaluationIdentity>,
+    pub progress: Option<(u64, u64)>,
+    pub anonymous: bool,
+    pub memory: Option<EvaluationMemory>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EvaluationMemory {
+    Pending { requested: u64 },
+    Admitted { used: u64, reserved: u64 },
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -65,9 +109,10 @@ impl MachineProgress {
         let node = other.node.or(self.node);
         let availability = other.availability.clone().or(self.availability.clone());
         if other.runtime.as_ref().is_some_and(|incoming| {
-            self.runtime
-                .as_ref()
-                .is_none_or(|previous| incoming.elapsed_ns >= previous.elapsed_ns)
+            self.runtime.as_ref().is_none_or(|previous| {
+                (incoming.sample_ns, incoming.elapsed_ns)
+                    >= (previous.sample_ns, previous.elapsed_ns)
+            })
         }) {
             *self = other.clone();
         }
@@ -100,17 +145,68 @@ pub enum RemoteAvailability {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RuntimeStats {
+    pub sample_ns: u64,
     pub elapsed_ns: u64,
     pub workers: u64,
+    pub busy_workers: u64,
+    pub queued: u64,
     pub peak_busy_workers: u64,
     pub peak_queued: u64,
     pub completed: u64,
     pub coupons_collected: u64,
     pub cpu_ns: Option<u64>,
+    pub system_cpu_ns: Option<u64>,
     pub bytes_sent: u64,
     pub bytes_received: u64,
     pub peak_memory: u64,
     pub memory_total: u64,
+    pub memory_used: u64,
+    pub memory_reserved: u64,
+    pub memory_reserved_used: u64,
+    pub memory_unreserved_used: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct EvaluationCounters {
+    pub observed: AtomicBool,
+    pub busy: AtomicU64,
+    pub queued: AtomicU64,
+    pub reserved_used: AtomicU64,
+    reserved: AtomicU64,
+    unreserved_used: AtomicU64,
+    revision: AtomicU64,
+}
+
+impl EvaluationCounters {
+    /// Writers serialize capacity updates with the kernel's admission lock.
+    pub fn set_capacity(&self, reserved: u64, unreserved_used: u64) {
+        let revision = self.revision.load(Ordering::Relaxed);
+        self.revision
+            .store(revision.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.reserved.store(reserved, Ordering::Relaxed);
+        self.unreserved_used
+            .store(unreserved_used, Ordering::Relaxed);
+        self.revision
+            .store(revision.wrapping_add(2), Ordering::Release);
+    }
+
+    pub fn capacity(&self) -> Option<(u64, u64, u64)> {
+        let start = self.revision.load(Ordering::Acquire);
+        if !start.is_multiple_of(2) {
+            return None;
+        }
+        let reserved = self.reserved.load(Ordering::Relaxed);
+        let reserved_used = self.reserved_used.load(Ordering::Relaxed);
+        let unreserved_used = self.unreserved_used.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        (start == self.revision.load(Ordering::Relaxed)).then_some((
+            reserved,
+            reserved_used,
+            unreserved_used,
+        ))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,6 +227,14 @@ pub enum EvaluationPhase {
         bytes: Option<u64>,
     },
     Log(String),
+    Progress {
+        completed: u64,
+        total: u64,
+    },
+    Memory(EvaluationMemory),
+    ScheduleStarted {
+        root: Option<([u8; 32], EvaluationOperation)>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -157,7 +261,9 @@ pub struct EvaluationTask {
     pub operation: Option<EvaluationOperation>,
     pub transfer: Option<(Vec<String>, Vec<String>)>,
     pub transfer_peer: Option<[u8; 16]>,
+    pub transfer_size: Option<u64>,
     pub name: String,
+    pub callable: Option<([u8; 32], String)>,
 }
 
 /// A control message and the id that pairs a response with its request.
@@ -180,7 +286,7 @@ pub enum Request<B = Region> {
     GetArgs,
     ObserveEvaluation,
     CpuTime,
-    EvaluationStep(EvaluationStep),
+    EvaluationStep(Box<EvaluationStep>),
     EvaluationProgress(EvaluationSnapshot),
     Sleep(u64),
     Exit(i32),
@@ -229,6 +335,21 @@ pub enum Request<B = Region> {
         namespace: String,
         message: B,
     },
+    SystemCpuTime,
+    EvaluationCounters {
+        offset: usize,
+    },
+    EvaluationStatusPipe,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum EvaluationStatus {
+    Snapshot(EvaluationSnapshot),
+    Activity {
+        sample_ns: u64,
+        id: [u8; 32],
+        task: Option<Box<ActiveEvaluation>>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -251,6 +372,7 @@ pub enum Response {
     DirectoryEntries(Vec<DirectoryEntry>),
     Signature(String),
     SignatureError(String),
+    SystemCpuTime(Option<u64>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]

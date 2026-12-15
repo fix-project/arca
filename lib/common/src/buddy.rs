@@ -683,15 +683,19 @@ impl BuddyAllocatorImpl {
         assert_ne!(self.inner.meta.level_range.start, 0);
         let size_log2 = core::cmp::max(self.inner.meta.level_range.start, level);
         let index = address >> size_log2;
-        self.inner.meta.request_count[size_log2 as usize].fetch_add(1, Ordering::SeqCst);
+        if !cfg!(feature = "no_memory_accounting") {
+            self.inner.meta.request_count[size_log2 as usize].fetch_add(1, Ordering::SeqCst);
+        }
         let ptr = self
             .inner
             .reserve(self.base, index, size_log2)
             .inspect(|x| log::debug!("reserved {x:#x}@{size_log2}"))
             .inspect(|_| {
-                let size = 1 << size_log2;
-                let used = self.inner.meta.used_size.fetch_add(size, Ordering::SeqCst) + size;
-                self.inner.meta.peak_size.fetch_max(used, Ordering::SeqCst);
+                if !cfg!(feature = "no_memory_accounting") {
+                    let size = 1 << size_log2;
+                    let used = self.inner.meta.used_size.fetch_add(size, Ordering::SeqCst) + size;
+                    self.inner.meta.peak_size.fetch_max(used, Ordering::SeqCst);
+                }
             })
             .map_or(core::ptr::null_mut(), |i| {
                 self.base.wrapping_byte_add(i * (1 << size_log2))
@@ -782,15 +786,19 @@ impl BuddyAllocatorImpl {
         let level = size.next_power_of_two().ilog2();
         assert_ne!(self.inner.meta.level_range.start, 0);
         let size_log2 = core::cmp::max(self.inner.meta.level_range.start, level);
-        self.inner.meta.request_count[size_log2 as usize].fetch_add(1, Ordering::SeqCst);
+        if !cfg!(feature = "no_memory_accounting") {
+            self.inner.meta.request_count[size_log2 as usize].fetch_add(1, Ordering::SeqCst);
+        }
         let ptr = self
             .inner
             .allocate_unchecked(self.base, size_log2)
             .inspect(|x| log::debug!("allocated {x:#x}@{size_log2}"))
             .inspect(|_| {
-                let size = 1 << size_log2;
-                let used = self.inner.meta.used_size.fetch_add(size, Ordering::SeqCst) + size;
-                self.inner.meta.peak_size.fetch_max(used, Ordering::SeqCst);
+                if !cfg!(feature = "no_memory_accounting") {
+                    let size = 1 << size_log2;
+                    let used = self.inner.meta.used_size.fetch_add(size, Ordering::SeqCst) + size;
+                    self.inner.meta.peak_size.fetch_max(used, Ordering::SeqCst);
+                }
             })
             .map_or(core::ptr::null_mut(), |i| {
                 self.base.wrapping_byte_add(i * (1 << size_log2))
@@ -850,14 +858,18 @@ impl BuddyAllocatorImpl {
         let level = size.next_power_of_two().ilog2();
         assert_ne!(self.inner.meta.level_range.start, 0);
         let size_log2 = core::cmp::max(self.inner.meta.level_range.start, level);
-        self.inner.meta.request_count[size_log2 as usize].fetch_add(1, Ordering::SeqCst);
+        if !cfg!(feature = "no_memory_accounting") {
+            self.inner.meta.request_count[size_log2 as usize].fetch_add(1, Ordering::SeqCst);
+        }
         let index = (ptr as usize - self.base as usize) >> size_log2;
         log::debug!("freed {index:#x}@{size_log2}");
         self.inner.free_unchecked(self.base, index, size_log2, None);
-        self.inner
-            .meta
-            .used_size
-            .fetch_sub(1 << size_log2, Ordering::SeqCst);
+        if !cfg!(feature = "no_memory_accounting") {
+            self.inner
+                .meta
+                .used_size
+                .fetch_sub(1 << size_log2, Ordering::SeqCst);
+        }
     }
 
     pub fn to_offset<T: ?Sized>(&self, allocation: *const T) -> usize {
@@ -879,6 +891,33 @@ impl BuddyAllocatorImpl {
         }
         let offset = self.to_offset(allocation) / Self::MIN_ALLOCATION;
         &raw const self.refcnt[offset]
+    }
+
+    #[cfg(feature = "no_memory_accounting")]
+    pub fn available_size(&self) -> usize {
+        unsafe {
+            assert!(self.inner.lock());
+            let available = self
+                .inner
+                .meta
+                .level_range
+                .clone()
+                .into_iter()
+                .map(|order| {
+                    self.inner.with_level(self.base, order, |level| {
+                        let mut block = *level.free;
+                        let mut count = 0;
+                        while let Some(index) = block {
+                            count += 1;
+                            block = (*level.node(index)).next;
+                        }
+                        count << order
+                    })
+                })
+                .sum();
+            self.inner.unlock();
+            available
+        }
     }
 
     pub fn used_size(&self) -> usize {
@@ -1006,8 +1045,24 @@ pub fn ioaddr() -> u64 {
     MEM_BASE + BuddyAllocator.len() as u64
 }
 
+#[cfg(feature = "core_local_cache")]
+pub struct DeallocationObserver {
+    /// Returns true to free directly to Buddy and receive a completion notification.
+    pub before: fn(*mut u8) -> bool,
+    pub after: fn(usize),
+}
+
+#[cfg(feature = "core_local_cache")]
+static DEALLOCATIONS: crate::util::initcell::OnceLock<DeallocationObserver> =
+    crate::util::initcell::OnceLock::new();
+
 impl BuddyAllocator {
     pub const MIN_ALLOCATION: usize = BuddyAllocatorImpl::MIN_ALLOCATION;
+
+    #[cfg(feature = "core_local_cache")]
+    pub fn observe_deallocations(observer: DeallocationObserver) {
+        assert!(DEALLOCATIONS.set(observer).is_ok());
+    }
 }
 
 impl Deref for BuddyAllocator {
@@ -1262,6 +1317,15 @@ unsafe impl Allocator for BuddyAllocatorImpl {
         let size = layout.size();
         let align = layout.align();
         let size = core::cmp::max(size, align);
+
+        #[cfg(all(feature = "core_local_cache", not(feature = "no_memory_accounting")))]
+        if let Some(observer) = DEALLOCATIONS.get()
+            && (observer.before)(ptr.as_ptr())
+        {
+            self.free_raw(ptr.as_ptr().cast(), size);
+            (observer.after)(size.next_power_of_two().max(Self::MIN_ALLOCATION));
+            return;
+        }
 
         #[cfg(feature = "cache")]
         {
