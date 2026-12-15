@@ -76,6 +76,10 @@ pub fn handle_syscall(arca: &mut LoadedArca, argv: &mut VecDeque<Value>) -> Cont
         arcane::__NR_debug_show => sys_show(args, arca),
         arcane::__NR_debug_log => sys_log(args, arca),
         arcane::__NR_debug_log_int => sys_log_int(args, arca),
+        #[cfg(feature = "tracing")]
+        arcane::__NR_debug_trace => sys_trace(args),
+        #[cfg(not(feature = "tracing"))]
+        arcane::__NR_debug_trace => Ok(0),
 
         _ => {
             log::error!("invalid syscall {num}");
@@ -541,19 +545,21 @@ pub fn sys_mprotect(args: [u64; 6], arca: &mut LoadedArca) -> Result<usize> {
 pub fn sys_compat_mmap(args: [u64; 6], arca: &mut LoadedArca) -> Result<usize> {
     let addr = args[0] as usize;
     let len = args[1] as usize;
-    let mode = args[2] as u32;
+    let eager = args[2] as u32 & arcane::__MODE_eager != 0;
+    let mode = args[2] as u32 & !arcane::__MODE_eager;
 
     if !matches!(
         mode,
         arcane::__MODE_none | arcane::__MODE_read_only | arcane::__MODE_read_write
-    ) {
+    ) || (eager && mode != arcane::__MODE_read_write)
+    {
         return Err(SyscallError::BadArgument);
     }
 
     if mode != arcane::__MODE_none {
         return arca
             .cpu_mut()
-            .replace_zero_range(addr, len, mode == arcane::__MODE_read_write)
+            .replace_zero_range(addr, len, mode == arcane::__MODE_read_write, eager)
             .map_err(|_| SyscallError::BadArgument);
     }
 
@@ -630,6 +636,22 @@ pub fn sys_log_int(args: [u64; 6], _: &mut LoadedArca) -> Result<usize> {
         .map_err(|_| SyscallError::BadArgument)?;
 
     log::warn!("\"{msg}\": {val} ({val:#x})");
+    Ok(0)
+}
+
+#[cfg(feature = "tracing")]
+fn sys_trace(args: [u64; 6]) -> Result<usize> {
+    if !crate::host::trace_enabled() {
+        return Ok(0);
+    }
+    let ptr = args[0] as usize;
+    let source = args[2];
+    let mut buffer = [MaybeUninit::uninit(); arcane::ARCA_TRACE_MAX_MESSAGE as usize];
+    let len = (args[1] as usize).min(buffer.len());
+    if len != 0 {
+        let bytes = copy_user_to_kernel(&mut buffer[..len], ptr)?;
+        crate::host::trace(source, bytes);
+    }
     Ok(0)
 }
 

@@ -22,7 +22,10 @@ pub fn block_on<F: core::future::Future>(
     let mut task = task::Task::new(future);
     loop {
         let notification = io.listen()?;
-        if let core::task::Poll::Ready(value) = task.poll() {
+        let poll = task.poll();
+        crate::progress::release();
+        if let core::task::Poll::Ready(value) = poll {
+            crate::progress::flush();
             return Ok(value);
         }
         if !task.is_ready() {
@@ -76,9 +79,12 @@ pub fn run(
         let notification = io.listen()?;
         let progress = work(graph, policy, &mut tasks)?
             | crate::remote::server::work(policy, Some(graph), &mut requests)?;
-        if let core::task::Poll::Ready(value) = result.poll() {
-            let value = value?;
+        let poll = result.poll();
+        crate::progress::release();
+        if let core::task::Poll::Ready(value) = poll {
+            let value = value?.force()?;
             policy.complete(&value)?;
+            crate::progress::flush();
             return Ok(value);
         }
         if !progress && !result.is_ready() {
@@ -106,7 +112,7 @@ pub fn run_inline(
         return serving(load(policy, &input), policy, io)?;
     }
     let node = operation(&capture(mode)?, &input)?;
-    let result = serving(node.dispatch(policy), policy, io)??;
+    let result = serving(node.dispatch(policy), policy, io)??.force()?;
     policy.complete(&result)?;
     Ok(result)
 }
@@ -134,7 +140,10 @@ pub(crate) fn drive<F: core::future::Future>(
         if let Some(graph) = graph {
             progress |= self::work(graph, policy, &mut work)?;
         }
-        if let core::task::Poll::Ready(value) = task.poll() {
+        let poll = task.poll();
+        crate::progress::release();
+        if let core::task::Poll::Ready(value) = poll {
+            crate::progress::flush();
             return Ok(value);
         }
         if !progress && !task.is_ready() {

@@ -1,19 +1,16 @@
 use crate::protocol::control::{
-    EvaluationOperation, EvaluationPhase, EvaluationSnapshot, EvaluationStep, EvaluationTask,
-    MachineProgress, RemoteAvailability, location_path,
+    EvaluationPhase, EvaluationSnapshot, EvaluationStep, EvaluationTask, MachineProgress,
+    RemoteAvailability, location_path,
 };
 use std::{
-    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
 };
 
 static DISPLAY: OnceLock<Mutex<Option<Weak<Mutex<Evaluation>>>>> = OnceLock::new();
-static TRACE: AtomicBool = AtomicBool::new(false);
 static SUMMARIZE: AtomicBool = AtomicBool::new(false);
 static ABBREVIATE: AtomicBool = AtomicBool::new(true);
 
@@ -25,10 +22,6 @@ pub fn abbreviating() -> bool {
     ABBREVIATE.load(Ordering::Relaxed)
 }
 
-pub fn trace(enabled: bool) {
-    TRACE.store(enabled, Ordering::Relaxed);
-}
-
 pub fn summarize(enabled: bool) {
     SUMMARIZE.store(enabled, Ordering::Relaxed);
 }
@@ -36,7 +29,6 @@ pub fn summarize(enabled: bool) {
 #[derive(Default)]
 struct Evaluation {
     machines: BTreeMap<String, MachineDisplay>,
-    paths: BTreeMap<[u8; 16], Vec<String>>,
     closed: bool,
 }
 
@@ -137,52 +129,10 @@ impl Drop for Stderr {
     }
 }
 
-pub struct Progress(Option<Activity>);
-
-struct Activity {
-    label: String,
-    started: Instant,
-    evaluation: Option<Arc<Mutex<Evaluation>>>,
-    count: Option<(Cell<u64>, bool)>,
-}
+pub struct Progress(Option<Arc<Mutex<Evaluation>>>);
 
 impl Progress {
-    pub fn activity(label: impl Into<String>) -> Self {
-        if observing_evaluation() {
-            return Self(None);
-        }
-        Self::start(label, None)
-    }
-
-    pub fn items(label: impl Into<String>, total: usize) -> Self {
-        Self::counted(label, total as u64, false)
-    }
-
-    pub fn bytes(label: impl Into<String>, total: u64) -> Self {
-        if observing_evaluation() {
-            return Self(None);
-        }
-        Self::counted(label, total, true)
-    }
-
-    fn counted(label: impl Into<String>, total: u64, bytes: bool) -> Self {
-        if total == 0 {
-            return Self(None);
-        }
-        let mut progress = Self::start(label, None);
-        if let Some(activity) = &mut progress.0 {
-            activity.count = Some((Cell::new(0), bytes));
-        }
-        progress
-    }
-
-    pub fn inc(&self, amount: u64) {
-        if let Some((count, _)) = self.0.as_ref().and_then(|activity| activity.count.as_ref()) {
-            count.set(count.get() + amount);
-        }
-    }
-
-    pub fn advised(label: impl Into<String>) -> Self {
+    pub fn advised() -> Self {
         let Some(display) = DISPLAY.get() else {
             return Self(None);
         };
@@ -192,69 +142,19 @@ impl Progress {
         }
         let evaluation = Arc::new(Mutex::new(Evaluation::default()));
         *display = Some(Arc::downgrade(&evaluation));
-        let label = label.into();
-        Self::start(
-            if label.is_empty() {
-                "Evaluation".into()
-            } else {
-                label
-            },
-            Some(evaluation),
-        )
-    }
-
-    fn start(label: impl Into<String>, evaluation: Option<Arc<Mutex<Evaluation>>>) -> Self {
-        if DISPLAY.get().is_none() {
-            return Self(None);
-        }
-        let label = clean(&label.into());
-        if TRACE.load(Ordering::Relaxed) {
-            line(format!("START {label}"));
-        }
-        Self(Some(Activity {
-            label,
-            started: Instant::now(),
-            evaluation,
-            count: None,
-        }))
-    }
-
-    pub fn finish(mut self) {
-        self.close("END");
-    }
-
-    fn close(&mut self, outcome: &str) {
-        let Some(activity) = self.0.take() else {
-            return;
-        };
-        let elapsed = activity.started.elapsed().as_secs_f64();
-        let detail = match activity.count {
-            Some((count, true)) => transfer_detail(count.get(), elapsed),
-            Some((count, false)) => format!(", {} items", count.get()),
-            None => String::new(),
-        };
-        let evaluation = activity
-            .evaluation
-            .as_ref()
-            .map(|state| state.lock().unwrap());
-        if TRACE.load(Ordering::Relaxed) {
-            line(format!(
-                "{outcome} {} ({elapsed:.2}s{detail})",
-                activity.label
-            ));
-        }
-        if let Some(mut evaluation) = evaluation {
-            evaluation.closed = true;
-            if SUMMARIZE.load(Ordering::Relaxed) {
-                report_evaluation(&evaluation.machines);
-            }
-        }
+        Self(Some(evaluation))
     }
 }
 
 impl Drop for Progress {
     fn drop(&mut self) {
-        self.close("STOPPED");
+        if let Some(evaluation) = &self.0 {
+            let mut evaluation = evaluation.lock().unwrap();
+            evaluation.closed = true;
+            if SUMMARIZE.load(Ordering::Relaxed) {
+                report_evaluation(&evaluation.machines);
+            }
+        }
     }
 }
 
@@ -280,15 +180,23 @@ pub fn display_task_name(task: &EvaluationTask) -> String {
     }
 }
 
-fn task_title(task: &EvaluationTask) -> String {
-    let title = if task.title.is_empty() {
-        display_task_name(task)
-    } else {
-        task.title.clone()
+pub fn display_task_title(task: &EvaluationTask) -> String {
+    let title = clean(&task.title);
+    let Some((_, callable)) = &task.callable else {
+        return title;
     };
-    let title = clean(&title);
-    task.operation
-        .map_or_else(|| title.clone(), |operation| format!("{operation} {title}"))
+    let callable = clean(callable);
+    if callable.is_empty()
+        || title
+            .strip_prefix(&callable)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    {
+        title
+    } else if title.is_empty() {
+        callable
+    } else {
+        format!("{callable} · {title}")
+    }
 }
 
 fn location_name(location: &[String]) -> String {
@@ -303,50 +211,6 @@ fn location_name(location: &[String]) -> String {
         .collect()
 }
 
-fn transfer_location(
-    location: &[String],
-    endpoint: &[String],
-    peer: Option<[u8; 16]>,
-    paths: &BTreeMap<[u8; 16], Vec<String>>,
-) -> String {
-    if !endpoint.is_empty()
-        && let Some(path) = peer.and_then(|node| paths.get(&node))
-    {
-        return location_name(path);
-    }
-    location_name(&[location, endpoint].concat())
-}
-
-fn task_location(
-    task: &crate::protocol::control::EvaluationTask,
-    location: &[String],
-    paths: &BTreeMap<[u8; 16], Vec<String>>,
-) -> String {
-    match &task.transfer {
-        Some((_, destination)) => {
-            transfer_location(location, destination, task.transfer_peer, paths)
-        }
-        None => location_name(location),
-    }
-}
-
-fn reported_title(
-    task: &crate::protocol::control::EvaluationTask,
-    location: &[String],
-    paths: &BTreeMap<[u8; 16], Vec<String>>,
-) -> String {
-    let title = task_title(task);
-    if let Some((source, destination)) = &task.transfer {
-        if source == destination {
-            return title;
-        }
-        let source = transfer_location(location, source, task.transfer_peer, paths);
-        format!("{title} (from {source})")
-    } else {
-        title
-    }
-}
-
 fn byte_unit(bytes: u64) -> (f64, &'static str) {
     for (scale, unit) in [
         (1u64 << 40, "TiB"),
@@ -359,17 +223,6 @@ fn byte_unit(bytes: u64) -> (f64, &'static str) {
         }
     }
     (1.0, "B")
-}
-
-fn transfer_detail(bytes: u64, elapsed: f64) -> String {
-    let (scale, unit) = byte_unit(bytes);
-    let amount = number(bytes as f64 / scale);
-    if elapsed == 0.0 {
-        return format!(", {amount} {unit}");
-    }
-    let rate = bytes as f64 / elapsed;
-    let (scale, rate_unit) = byte_unit(rate as u64);
-    format!(", {amount} {unit}, {} {rate_unit}/s", number(rate / scale))
 }
 
 fn number(value: f64) -> String {
@@ -530,19 +383,10 @@ pub fn evaluation_progress(snapshot: EvaluationSnapshot) {
         machine.stats.runtime.is_some() || locations.contains(location)
     });
     for stats in machines {
-        if let Some(node) = stats.node {
-            let preferred = state
-                .paths
-                .entry(node)
-                .or_insert_with(|| stats.location.clone());
-            if (stats.location.len(), &stats.location) < (preferred.len(), preferred) {
-                *preferred = stats.location.clone();
-            }
-        }
         update_machine(&mut state.machines, stats);
     }
     for step in snapshot.steps {
-        log_step(&state, step);
+        evaluation_step(step);
     }
 }
 
@@ -581,49 +425,6 @@ fn update_machine(machines: &mut BTreeMap<String, MachineDisplay>, mut stats: Ma
             .is_some_and(|(now, old)| now.elapsed_ns < old.elapsed_ns)
     {
         return;
-    }
-    let connection = match (&stats.availability, &machine.stats.availability) {
-        (
-            Some(RemoteAvailability::Available { .. }),
-            Some(RemoteAvailability::Available { .. }),
-        ) => None,
-        (Some(RemoteAvailability::Available { workers, .. }), _) => {
-            Some((true, format!("{workers} workers")))
-        }
-        (Some(RemoteAvailability::Unavailable(error)), previous) if !matches!(previous, Some(RemoteAvailability::Unavailable(old)) if old == error) => {
-            Some((
-                false,
-                error
-                    .chars()
-                    .filter(|character| !character.is_control())
-                    .collect(),
-            ))
-        }
-        _ => None,
-    };
-    if TRACE.load(Ordering::Relaxed)
-        && !stats.location.is_empty()
-        && let Some((success, result)) = connection
-    {
-        if !matches!(
-            machine.stats.availability,
-            Some(RemoteAvailability::Connecting)
-        ) {
-            line(format!("START Connect {location}"));
-        }
-        line(format!(
-            "{} Connect {location} ({result})",
-            if success { "END" } else { "FAILED" }
-        ));
-    }
-    if TRACE.load(Ordering::Relaxed)
-        && matches!(stats.availability, Some(RemoteAvailability::Connecting))
-        && !matches!(
-            machine.stats.availability,
-            Some(RemoteAvailability::Connecting)
-        )
-    {
-        line(format!("START Connect {location}"));
     }
     let Some(runtime) = &stats.runtime else {
         machine.stats.node = stats.node.or(machine.stats.node);
@@ -668,57 +469,8 @@ fn update_machine(machines: &mut BTreeMap<String, MachineDisplay>, mut stats: Ma
 }
 
 pub fn evaluation_step(step: EvaluationStep) {
-    if step.task.operation == Some(EvaluationOperation::Schedule) {
-        return;
-    }
-    if let EvaluationPhase::Log(message) = &step.phase {
+    if let EvaluationPhase::Log(message) = step.phase {
         let _ = write_stderr(message.as_bytes());
-        return;
-    }
-    if TRACE.load(Ordering::Relaxed)
-        && let Some(state) = advised()
-    {
-        let state = state.lock().unwrap();
-        if !state.closed {
-            log_step(&state, step);
-        }
-    }
-}
-
-fn log_step(state: &Evaluation, step: EvaluationStep) {
-    let original = location_path(step.location.iter().map(String::as_str));
-    let location = if step.task.transfer.is_none() || step.task.transfer_peer.is_some() {
-        step.node
-            .and_then(|node| state.paths.get(&node))
-            .unwrap_or(&original)
-    } else {
-        &original
-    };
-    let location_name = task_location(&step.task, location, &state.paths);
-    let title = reported_title(&step.task, location, &state.paths);
-    match step.phase {
-        EvaluationPhase::Started => {
-            let size = step.task.transfer_size.map_or_else(String::new, |bytes| {
-                let (scale, unit) = byte_unit(bytes);
-                format!(" ({} {unit})", number(bytes as f64 / scale))
-            });
-            line(format!("START {location_name}: {title}{size}"));
-        }
-        EvaluationPhase::Finished {
-            elapsed_ns,
-            outcome,
-            bytes,
-        } => {
-            let elapsed = elapsed_ns as f64 / 1e9;
-            let detail = bytes.map_or_else(String::new, |bytes| transfer_detail(bytes, elapsed));
-            line(format!(
-                "{outcome} {location_name}: {title} ({elapsed:.2}s{detail})"
-            ));
-        }
-        EvaluationPhase::Log(_) => unreachable!(),
-        EvaluationPhase::Progress { .. }
-        | EvaluationPhase::Memory(_)
-        | EvaluationPhase::ScheduleStarted { .. } => (),
     }
 }
 

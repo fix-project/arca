@@ -2,6 +2,7 @@
   (import "fix" "access_blob" (func $read (param i32 i32 i32 i32) (result i32)))
   (import "fix" "get_tree_element" (func $get (param i32 i32) (result i32)))
   (import "fix" "create_blob" (func $blob (param i32 i32) (result i32)))
+  (import "fix" "create_blob_from_range" (func $range (param i32 i32 i32) (result i32)))
   (import "fix" "create_blob_i64" (func $literal (param i64) (result i32)))
   (import "fix" "effect" (func $effect (param i32) (result i32)))
   (memory 2)
@@ -53,9 +54,9 @@
       (i32.store8 (local.get $index) (i32.rem_u (local.get $index) (i32.const 251)))
       (local.set $index (i32.add (local.get $index) (i32.const 1)))
       (br_if $initialize (i32.lt_u (local.get $index) (i32.const 8193))))
-    (local.set $local (call $blob (i32.const 0) (i32.const 8193)))
+    (local.set $local (call $range (i32.const 0) (i32.const 0) (i32.const 8193)))
     (memory.fill (i32.const 0) (i32.const 255) (i32.const 8193))
-    (drop (call $effect (call $blob (i32.const 0) (i32.const 0))))
+    (drop (call $effect (call $range (i32.const 0) (i32.const 0) (i32.const 0))))
     (call $assert (i32.eqz (i32.load (i32.const 100000))))
     (i32.store (i32.const 100000) (i32.const 1))
     (call $check (local.get $input))
@@ -63,7 +64,7 @@
     (call $assert
       (i32.eqz
         (call $read
-          (call $blob (i32.const 0) (i32.const 0))
+          (call $range (i32.const 0) (i32.const 0) (i32.const 0))
           (i32.const 0)
           (i32.const 131072)
           (i32.const -1))))

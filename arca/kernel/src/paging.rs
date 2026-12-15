@@ -793,6 +793,54 @@ impl<T: HardwarePageTable> AugmentedPageTable<T> {
         read
     }
 
+    /// Writes through writable entries only, stopping at the first other entry, so no mapping
+    /// changes.
+    pub fn write_unique(&mut self, mut offset: usize, mut bytes: &[u8]) -> usize {
+        let mut written = 0;
+        let span = T::SIZE / 512;
+        while offset < T::SIZE && !bytes.is_empty() {
+            let Some(entry) = self.entry(offset / span) else {
+                break;
+            };
+            if !entry.0.writeable() {
+                break;
+            }
+            let requested = bytes.len().min(span - offset % span);
+            let count = if entry.0.leaf() {
+                let descriptor = unsafe {
+                    <T::Entry as HardwarePageTableEntry>::PageDescriptor::from_bits(entry.0.bits())
+                };
+                if descriptor.global() {
+                    break;
+                }
+                let page = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        entry.0.get_page().cast::<u8>().cast_mut(),
+                        span,
+                    )
+                };
+                page[offset % span..offset % span + requested].copy_from_slice(&bytes[..requested]);
+                requested
+            } else {
+                let table = unsafe {
+                    &mut *entry
+                        .0
+                        .get_table()
+                        .cast::<AugmentedPageTable<<T::Entry as HardwarePageTableEntry>::Table>>()
+                        .cast_mut()
+                };
+                table.write_unique(offset % span, &bytes[..requested])
+            };
+            written += count;
+            offset += count;
+            bytes = &bytes[count..];
+            if count < requested {
+                break;
+            }
+        }
+        written
+    }
+
     pub fn entry_mut(&mut self, index: usize) -> &mut AugmentedEntry<T::Entry> {
         assert!(index < 512);
         let bounds = self.bounds();
@@ -1259,11 +1307,14 @@ impl AugmentedPageTable<PageTable2MB> {
         range: Range<usize>,
         base: usize,
         writable: bool,
+        eager: bool,
         retire: &mut impl FnMut(usize, RetiredLeaf),
     ) -> bool {
         for index in range.start / 4096..range.end / 4096 {
             let entry = self.entry_mut(index);
-            let original = if writable {
+            let original = if eager {
+                entry.map_unique(unsafe { UniquePage::new_zeroed_in(BuddyAllocator).assume_init() })
+            } else if writable {
                 entry.map_cow(SharedPage::zero())
             } else {
                 entry.map_shared(SharedPage::zero())
@@ -1342,6 +1393,7 @@ macro_rules! zero_range_table {
                 range: Range<usize>,
                 base: usize,
                 writable: bool,
+                eager: bool,
                 retire: &mut impl FnMut(usize, RetiredLeaf),
             ) -> bool {
                 let span = Self::SIZE / 512;
@@ -1353,7 +1405,13 @@ macro_rules! zero_range_table {
                     let previous = entry.0.get_address();
                     changed |= writable && entry.present() && !entry.0.writeable();
                     changed |= entry.with_table_mut(writable, |child| {
-                        child.replace_zero_range(start..end, base + index * span, writable, retire)
+                        child.replace_zero_range(
+                            start..end,
+                            base + index * span,
+                            writable,
+                            eager,
+                            retire,
+                        )
                     });
                     changed |= previous.is_some() && previous != entry.0.get_address();
                 }

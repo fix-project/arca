@@ -17,7 +17,15 @@ pub(super) struct CapturedFrame {
     function: Function,
     credit: kernel::memory::FreeMemory,
 }
-type Resumable = (Function, usize, Tree, kernel::memory::Budget);
+type Resumable = (
+    Function,
+    usize,
+    Tree,
+    kernel::memory::Budget,
+    Option<[u8; 32]>,
+);
+
+type ResumedCapture = (Function, Arc<kernel::memory::Admission>, Option<[u8; 32]>);
 
 pub(super) struct Frame {
     pub function: Function,
@@ -31,11 +39,28 @@ pub(super) struct Frame {
 struct CaptureEntry {
     state: Captured<Weak<[ObjectOwner]>>,
     issued_clone: bool,
+    producer: Option<Thunk>,
+    trace_task: Option<[u8; 32]>,
 }
 
 enum AttachmentBacking {
     Stored(Handle),
     Captured(ImmutableBytes),
+}
+
+struct Recovery {
+    input: Tree,
+    witness: Tree,
+    _owners: [Option<ObjectOwner>; 2],
+}
+
+impl core::fmt::Debug for Recovery {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Recovery")
+            .field("input", &self.input)
+            .field("witness", &self.witness)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -47,8 +72,10 @@ pub(super) struct Store<S> {
     pub(super) images: KMutex<hashbrown::HashMap<[u8; 32], Resident>>,
     pub(super) applications: KMutex<hashbrown::HashMap<ProfileKey, ProfileTiming>>,
     continuations: KMutex<hashbrown::HashMap<[u8; 32], CaptureEntry>>,
+    recoveries: KMutex<hashbrown::HashMap<[u8; 32], Recovery>>,
     captures: AtomicUsize,
     capture_backing: AtomicUsize,
+    reclaimed_captures: AtomicUsize,
     elf_loads: AtomicUsize,
     elf_load_ns: core::sync::atomic::AtomicU64,
     kernel_calls: AtomicUsize,
@@ -86,8 +113,10 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     .expect("runtime identity exhausted")
             },
             continuations: KMutex::new(hashbrown::HashMap::new()),
+            recoveries: KMutex::new(hashbrown::HashMap::new()),
             captures: AtomicUsize::new(0),
             capture_backing: AtomicUsize::new(0),
+            reclaimed_captures: AtomicUsize::new(0),
             elf_loads: AtomicUsize::new(0),
             elf_load_ns: core::sync::atomic::AtomicU64::new(0),
             kernel_calls: AtomicUsize::new(0),
@@ -107,10 +136,11 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         }
     }
 
-    pub(super) fn capture_profile(&self) -> (usize, usize) {
+    pub(super) fn capture_profile(&self) -> (usize, usize, usize) {
         (
             self.captures.load(Ordering::Relaxed),
             self.capture_backing.load(Ordering::Relaxed),
+            self.reclaimed_captures.load(Ordering::Relaxed),
         )
     }
 
@@ -219,6 +249,9 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         frame: Frame,
         memory: &mut kernel::memory::Budget,
         private: bool,
+        continuing: bool,
+        producer: Option<Thunk>,
+        trace_task: Option<[u8; 32]>,
     ) -> Result<Option<Tree>, StorageError> {
         let Frame {
             mut function,
@@ -229,8 +262,6 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         } = frame;
         #[cfg(not(feature = "no_continuation_serialization"))]
         use fixhandle::accounting::{BUDGET, tree_encoding};
-        #[cfg(feature = "no_continuation_serialization")]
-        let _ = private;
 
         let mut captured_budget = memory.checkpoint();
         captured_budget.release(INVOCATION_COST);
@@ -292,15 +323,33 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
             records.push((address, backing, length.read(), writable.read()));
         }
         let arena = handles::backing(&mut function, handles::HANDLE_BASE, used);
-        let credit = memory
-            .retain(captured_budget.used())
-            .expect("capture has an admission");
+        // A continuing frame keeps its own charge, so its checkpoint needs separate credit.
+        let mut credit = if continuing {
+            match kernel::memory::FreeMemory::new(captured_budget.used()) {
+                Ok(credit) => credit,
+                Err(_) => return Ok(None),
+            }
+        } else {
+            memory
+                .retain(captured_budget.used())
+                .expect("capture has an admission")
+        };
         self.captures.fetch_add(1, Ordering::Relaxed);
         if kernel::memory::ACCOUNTING_ENABLED {
             self.capture_backing.fetch_add(
                 captured_budget.used().saturating_add(metadata_bytes),
                 Ordering::Relaxed,
             );
+            if !private {
+                let checkpoint = Value::Function(function);
+                if credit.try_transfer_backing(&checkpoint) {
+                    credit = kernel::memory::FreeMemory::default();
+                }
+                let Value::Function(checkpoint) = checkpoint else {
+                    unreachable!()
+                };
+                function = checkpoint;
+            }
         }
         #[cfg(not(feature = "no_continuation_serialization"))]
         addresses.push(handles::HANDLE_BASE);
@@ -449,9 +498,80 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     captured_budget,
                 ),
                 issued_clone: false,
+                producer,
+                trace_task,
             },
         );
         Ok(Some(tree))
+    }
+
+    pub(super) fn checkpoint_producer(&self, continuation: Tree) -> Option<Thunk> {
+        self.continuations
+            .lock()
+            .get(continuation.as_handle().as_bytes())?
+            .producer
+    }
+
+    pub(super) fn retire_checkpoint(
+        &self,
+        continuation: Tree,
+        state: TreeRef,
+        input: Tree,
+        witness: Tree,
+    ) -> Result<bool, StorageError> {
+        let owners = [
+            self.own(input.into())?.owner,
+            self.own(witness.into())?.owner,
+        ];
+        let mut recoveries = self.recoveries.lock();
+        let key = *state.as_handle().as_bytes();
+        if recoveries.contains_key(&key) {
+            return Ok(false);
+        }
+        recoveries.insert(
+            key,
+            Recovery {
+                input,
+                witness,
+                _owners: owners,
+            },
+        );
+        if !unsafe { self.memory().retire_deferred_tree(state) } {
+            recoveries.remove(&key);
+            return Ok(false);
+        }
+        drop(recoveries);
+        let captured = self
+            .continuations
+            .lock()
+            .remove(continuation.as_handle().as_bytes());
+        if captured.is_some() {
+            self.reclaimed_captures.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(captured);
+        Ok(true)
+    }
+
+    pub(super) fn checkpoint_replay(&self, state: TreeRef) -> Option<(Tree, Tree)> {
+        let recoveries = self.recoveries.lock();
+        let recovery = recoveries.get(state.as_handle().as_bytes())?;
+        Some((recovery.input, recovery.witness))
+    }
+
+    pub(super) fn restore_checkpoint(
+        &self,
+        state: TreeRef,
+        replacement: TreeRef,
+    ) -> Result<bool, StorageError> {
+        let Some((_, _)) = self.checkpoint_replay(state) else {
+            return Ok(false);
+        };
+        let backing = self.get_tree_backing(replacement.object_descriptor())?;
+        let restored = unsafe { self.memory().restore_deferred_tree(state, backing) };
+        if restored {
+            self.recoveries.lock().remove(state.as_handle().as_bytes());
+        }
+        Ok(restored)
     }
 
     pub(super) fn continuation(
@@ -484,6 +604,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                         *reply,
                         *combination,
                         memory.take().unwrap(),
+                        entry.trace_task,
                     )));
                 }
                 captures.remove(key);
@@ -498,8 +619,11 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         {
             let payload = payload.object_descriptor();
             owners.extend(self.memory().own(self, payload.into())?);
-            let payload = self.get_tree(payload).map_err(|_| {
-                ExecutionError::InvalidExecution("continuation payload backing is unavailable")
+            let payload = self.get_tree(payload).map_err(|error| match error {
+                StorageError::Recomputable => ExecutionError::CheckpointRetired,
+                _ => {
+                    ExecutionError::InvalidExecution("continuation payload backing is unavailable")
+                }
             })?;
             assert_eq!(payload.len(), 6);
             let memory = if let Some(memory) = memory {
@@ -557,6 +681,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                 self.integer(payload[3]) as usize,
                 Tree::try_from(payload[4]).unwrap(),
                 memory,
+                None,
             )))
         }
     }
@@ -582,8 +707,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         tree: Tree,
         resident: &Arc<KMutex<Option<CapturedFrame>>>,
         memory: &mut kernel::memory::Budget,
-    ) -> Result<Option<(Function, Arc<kernel::memory::Admission>)>, kernel::memory::AdmissionError>
-    {
+    ) -> Result<Option<ResumedCapture>, kernel::memory::AdmissionError> {
         let mut captures = self.continuations.lock();
         let key = tree.as_handle().as_bytes();
         let Some(entry) = captures.get(key) else {
@@ -598,8 +722,9 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         };
         let admission = memory.resume_retained(&mut frame.credit)?;
         let frame = resident.take().unwrap();
+        let trace_task = entry.trace_task;
         captures.remove(key);
-        Ok(Some((frame.function, admission)))
+        Ok(Some((frame.function, admission, trace_task)))
     }
 
     pub(super) fn continuation_payload(

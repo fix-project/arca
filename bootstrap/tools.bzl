@@ -1,31 +1,23 @@
-"""LLVM utilities and the programs carried by the bootstrap seed."""
+"""Bootstrap commands and host tools for WALI cross-builds."""
 
-LLVM_TOOLS = {
-    "llvm-ar": ["llvm-dlltool", "llvm-lib", "llvm-ranlib"],
-    "llvm-as": [],
-    "llvm-cvtres": [],
-    "llvm-cxxfilt": [],
-    "llvm-dis": [],
-    "llvm-dwarfdump": [],
-    "llvm-dwarfutil": [],
-    "llvm-dwp": [],
-    "llvm-link": [],
-    "llvm-mc": [],
-    "llvm-ml": ["llvm-ml64"],
-    "llvm-nm": [],
-    "llvm-objcopy": ["llvm-strip", "llvm-bitcode-strip", "llvm-install-name-tool", "llvm-extract-bundle-entry"],
-    "llvm-objdump": ["llvm-otool"],
-    "llvm-readobj": ["llvm-readelf"],
-    "llvm-size": [],
-    "llvm-strings": [],
-    "llvm-symbolizer": ["llvm-addr2line"],
-    "llvm-undname": [],
-}
-
-LLVM_TOOL_NAMES = [name for tool, aliases in LLVM_TOOLS.items() for name in [tool] + aliases]
 COMMANDS = {
-    "clang": "commands/clang.wasm",
+    "clang": "usr/bin/clang",
     "lld": "usr/bin/ld.lld",
     "wasm2c": "commands/wasm2c.wasm",
-    "wasm-merge": "commands/wasm-merge.wasm",
-} | {name: "usr/bin/" + name for name in LLVM_TOOLS}
+}
+
+WALI_GUEST_TOOLS = [
+    "//bootstrap:wali_guest.sh",
+    "@local_tools//:make",
+    "@local_tools//:nproc",
+    "@llvm_host//:bin/clang",
+    "@llvm_host//:bin/clang-23",
+    "@llvm_host//:bin/lld",
+    "@llvm_host//:bin/llvm-ar",
+    "@llvm_host//:bin/llvm-nm",
+    "@llvm_host//:bin/llvm-ranlib",
+    "@llvm_host//:bin/wasm-ld",
+    "@llvm_host//:headers",
+]
+WALI_GUEST_DRIVER = "$(execpath @llvm_host//:bin/clang) $(execpath @local_tools//:make) $(execpath @local_tools//:nproc) "
+WALI_GUEST_TAGS = ["manual", "no-sandbox", "no-remote-exec", "requires-network"]

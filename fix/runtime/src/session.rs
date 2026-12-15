@@ -38,7 +38,11 @@ struct Activity {
 static SCHEDULING: KMutex<BTreeMap<[u8; 32], Activity>> = KMutex::new(BTreeMap::new());
 
 impl Scheduling {
-    fn start(storage: &dyn Storage, fields: &[Handle]) -> Option<Self> {
+    fn start(
+        storage: &dyn Storage,
+        fields: &[Handle],
+        command: Option<(common::protocol::session::Id, u64)>,
+    ) -> Option<Self> {
         let [_, scheduler, mode, input] = fields else {
             return None;
         };
@@ -54,13 +58,22 @@ impl Scheduling {
             Some(b"select") => Some(EvaluationOperation::Select),
             _ => None,
         };
-        Some(Self::start_scope(
+        Some(Self::start_request(
             *scheduler.as_bytes(),
             operation.map(|operation| (*input.as_bytes(), operation)),
+            command,
         ))
     }
 
     pub(crate) fn start_scope(scheduler: [u8; 32], root: Option<Root>) -> Self {
+        Self::start_request(scheduler, root, None)
+    }
+
+    fn start_request(
+        scheduler: [u8; 32],
+        root: Option<Root>,
+        command: Option<(common::protocol::session::Id, u64)>,
+    ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let activity = Self {
             scheduler,
@@ -76,7 +89,7 @@ impl Scheduling {
             })
             .requests
             .insert(activity.sequence, root);
-        activity.event(EvaluationPhase::ScheduleStarted { root });
+        activity.event(EvaluationPhase::ScheduleStarted { root, command });
         activity
     }
 
@@ -124,8 +137,10 @@ impl Scheduling {
 
     fn event(&self, phase: EvaluationPhase) {
         kernel::host::os::evaluation_step(EvaluationStep {
+            cause: None,
             node: None,
             sequence: self.sequence,
+            parents: Vec::new(),
             location: Vec::new(),
             task: Self::task(self.scheduler),
             phase,
@@ -155,6 +170,7 @@ impl Drop for Scheduling {
 struct Reply {
     value: KMutex<Option<Result>>,
     ready: KCondvar,
+    accepted_ns: AtomicU64,
 }
 impl Reply {
     fn finish(&self, result: Result) {
@@ -169,10 +185,16 @@ impl Reply {
         result.take().unwrap()
     }
 }
+pub struct ExecuteOptions {
+    pub profile: bool,
+    pub stdio: Option<u64>,
+    pub command: Option<(common::protocol::session::Id, u64)>,
+}
 pub(crate) struct Request {
     pub id: usize,
     pub combination: Tree,
     pub stdio: Option<u64>,
+    trace_timing: bool,
 }
 struct State {
     started: bool,
@@ -208,9 +230,13 @@ impl Scheduler {
         combination: Tree,
         workers: usize,
         mut services: RepositoryServices,
-        profile: bool,
-        stdio: Option<u64>,
+        options: ExecuteOptions,
     ) -> Result {
+        let ExecuteOptions {
+            profile,
+            stdio,
+            command,
+        } = options;
         let storage = &*services.storage;
         let mut fields = storage
             .get_tree(combination)
@@ -219,7 +245,7 @@ impl Scheduler {
         let callable = *fields
             .get(1)
             .ok_or("privileged combination needs a callable")?;
-        let _activity = Scheduling::start(storage, &fields);
+        let activity = Scheduling::start(storage, &fields, command);
         let resolve = |name: &str| {
             let bytes = storage
                 .resolve_name(name)
@@ -255,8 +281,10 @@ impl Scheduler {
         let reply = Arc::new(Reply {
             value: KMutex::new(None),
             ready: KCondvar::new(),
+            accepted_ns: AtomicU64::new(0),
         });
-        let start = {
+        let trace_timing = activity.is_some() && kernel::host::trace_enabled();
+        let (start, enqueued) = {
             let mut state = self.state.lock();
             if state.stopped.is_some() {
                 return Err("session scheduler has terminated".into());
@@ -264,15 +292,17 @@ impl Scheduler {
             let id = state.next;
             state.next = id.checked_add(1).ok_or("session request IDs exhausted")?;
             state.replies.insert(id, reply.clone());
+            let enqueued = trace_timing.then(kernel::tsc::read);
             state.pending.push_back(Request {
                 id,
                 combination,
                 stdio,
+                trace_timing,
             });
             state.todos.insert(id, core::mem::take(&mut services.todos));
             let start = !state.started;
             state.started = true;
-            start
+            (start, enqueued)
         };
         self.ready.notify_all();
         if start {
@@ -304,12 +334,34 @@ impl Scheduler {
                 }
             });
         }
-        reply.wait()
+        let result = { reply.wait() };
+        if let Some((activity, enqueued)) = activity.as_ref().zip(enqueued) {
+            let finished = kernel::tsc::read();
+            let accepted_ns = reply.accepted_ns.load(Ordering::Relaxed);
+            let accepted = (accepted_ns != 0).then(|| Duration::from_nanos(accepted_ns));
+            activity.event(EvaluationPhase::ScheduleTiming {
+                prepare_ns: enqueued.saturating_sub(activity.started).as_nanos() as u64,
+                queued_ns: accepted
+                    .unwrap_or(finished)
+                    .saturating_sub(enqueued)
+                    .as_nanos() as u64,
+                running_ns: accepted
+                    .map(|started| finished.saturating_sub(started).as_nanos() as u64),
+            });
+        }
+        result
     }
     pub(crate) fn next(&self) -> Option<Request> {
         let mut state = self.state.lock();
         loop {
             if let Some(request) = state.pending.pop_front() {
+                if request.trace_timing
+                    && let Some(reply) = state.replies.get(&request.id)
+                {
+                    reply
+                        .accepted_ns
+                        .store(kernel::tsc::read().as_nanos() as u64, Ordering::Relaxed);
+                }
                 return Some(request);
             }
             if state.stopped.is_some() {

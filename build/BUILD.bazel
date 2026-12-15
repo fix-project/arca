@@ -31,8 +31,18 @@ config_setting(
 )
 
 config_setting(
+    name = "no_wali_coherence",
+    define_values = {"fix_wali_coherence": "off"},
+)
+
+config_setting(
     name = "no_user_scheduler",
     define_values = {"fix_user_scheduler": "off"},
+)
+
+config_setting(
+    name = "no_tracing",
+    define_values = {"fix_tracing": "off"},
 )
 
 exports_files([

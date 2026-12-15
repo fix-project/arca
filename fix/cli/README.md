@@ -22,6 +22,43 @@ pass stored handles or labels. For example, `fix plumbing read-blob --u64 VALUE`
 reads a stored integer as decimal. `fix plumbing repository` prints the
 repository path. Use `fix plumbing --help` to list these commands. [Plumbing reference](../runtime/README.md)
 
+`fix flatware add PATH [NAME]` stores a host file or directory as a Flatware
+descriptor, preserving permissions. Use `--file-refs` to store regular-file contents by reference.
+For staged package inputs, `--file-mode 0644` assigns that mode to regular files
+and 0755 to directories.
+`fix flatware export EXPR PATH` writes a descriptor to a new host path.
+
+`fix flatware run -- COMMAND [ARG ...]` runs a command through the adapter
+installed as `wali`. The CLI supplies the adapter name at `argv[0]` and the
+guest command starts at `argv[1]`. The repository label `system` supplies `/` unless
+you pass an explicit root mount. Use `--mount DEST=VALUE` to mount a directory. A value can be a
+repository label, a Fix object name, or a Fix expression that produces a
+directory descriptor or a Tree of directory entries. For example,
+`--mount '/tmp=()'` mounts an empty directory and
+`--mount '.=@file(".")'` snapshots and mounts the current directory.
+The command forwards the guest's stdout and stderr and returns its exit status.
+
+Use `fix flatware run --mount /=base -- ls /` to run against the base
+filesystem. The default `PATH` is `/usr/bin:/bin`. Set variables with
+`--env NAME=VALUE` and override the command's argv[0] with `--argv0 NAME`.
+To run a shell command string, use `fix flatware run -- sh -c 'echo hello'`.
+Input from a pipe is collected through EOF, and output is returned when the
+command finishes. The adapter uses `/bin/ld.wasm` to resolve the program's
+imports from `/lib`.
+
+For WALI guests, `--env PWD=/path` selects the initial working directory
+when that path resolves to a mounted directory.
+
+A Fix script can call a Flatware runner in its shebang. Pass `$0` as the
+stdin descriptor's contents and invoke the shell with `sh -s`. The shebang
+is a shell comment, so the runner can read the entire script unchanged.
+This script uses a `shell` binding for the installed `wali` callable.
+
+```sh
+#! *#($limit $shell ("wali" "sh" "-s") () (("stdin" () $0) ("stdout" () "") ("stderr" () "")) 0u64 0u64)
+echo 'hello from Fix'
+```
+
 `fix label delete NAME` (also `fix label remove NAME`) deletes a local label
 without removing its value or backing data. A missing label is an error.
 
@@ -108,15 +145,16 @@ overrides:
 
 ```fix
 flags = ("-O2" "-g")
-@script("build.fix" @file("main.c") compiler=$compiler flags=flags)
+@script("compute.fix" @file("main.c") compiler=$compiler flags=flags)
 ```
 
 Argument expressions use the caller's scope. A child inherits named arguments,
 but never its caller's positional arguments or private local variables.
 Recursive imports and missing or excess positional arguments are errors.
 
-`fix run FILE` parses and evaluates a Fix script by default. If the first line
-starts with `#!`, Fix evaluates the expression on that line. In a shebang,
+`fix run FILE` and `@script("FILE" ...)` both accept a Fix script or a
+file whose first line starts with `#!`. Fix uses the expression on that
+line for a shebang invocation. In a shebang,
 `$0` is a Blob containing the entire file, including the shebang. Use `*#(...)`
 to apply an interpreter and choose its argument order explicitly.
 
@@ -130,8 +168,9 @@ script receives them starting at `$0`. A shebang receives them starting at
 use the file's directory, and imports in CLI arguments use the current directory.
 `fix run -` reads stdin and uses the current directory for relative imports.
 
-`$limit` is the application budget in bytes supplied by `fix run --limit`.
-It defaults to 512 MiB. The global `--memory` option sets the VM budget in MiB.
+`$limit` is the application budget in bytes supplied by `fix run --limit`
+or an explicit `limit` binding to `@script`. It defaults to 512 MiB.
+The global `--memory` option sets the VM budget in MiB.
 If a script returns a conventional Fix error Tree or an unhandled
 `Fix.error` effect, `fix run` prints the diagnostic to stderr and prints the
 result handle to stdout as usual.
@@ -161,6 +200,8 @@ These settings apply only to the current invocation:
 | Setting | Effect |
 | --- | --- |
 | `perf=PATH` | Write a guest call graph in Linux perf.data format. |
+| `trace=PATH` | Write a scheduler and diagnostic trace in OTLP JSON Lines. |
+| `telemetry=URL` | Send traces, logs, and runtime metrics to an OTLP HTTP receiver. |
 | `join=true` | Use the settings of an existing repository session. |
 | `remote.NAME.url=URL` | Add or override a remote. |
 | `remote.NAME.scheduler=FIX_NAME` | Select a scheduler for a remote. |
@@ -178,6 +219,36 @@ scheduler decides which coupons to reuse and persist. The supplied schedulers
 persist final evaluation coupons. Hint also persists Apply and Eval coupons
 whose input was explicitly marked with `fix::canonicalize` advice.
 
+## Monitoring a repository
+
+Run `fix top` in the repository before or during an evaluation. It refreshes
+every two seconds. The CPU bar shows process CPU in green and its system CPU
+portion in red (100% per core). The RAM bar shows used application credit in
+green, unused reservations in yellow and runtime/store charges in red. Its
+numeric label gives physical memory used and total.
+
+The work table uses ● for running work, ○ for pending work and ⧖ for blocked work. MEM shows bytes
+charged to the application. REQ shows its request while pending and its granted
+reservation while running. A dash means there is no individual memory sample.
+The scheduler row measures elapsed time from its first outstanding request
+until it becomes idle. Its operation and reservation fields are blank.
+
+OP uses E (Eval), A (Apply), L (Load), T (Think), F (Force) and S (Select).
+NAME identifies the input and follows the `abbreviate` setting. Apply rows
+include the callable label beside the reported title when available. The %
+column shows completed work as a percentage.
+
+Left and Right scroll horizontally. Enter opens the selected task's full handle,
+callable, progress counts, parents and transfer details. Enter or Esc returns
+to the list. Press `a`, `p` or `b` to cycle anonymous, pending or blocked work through
+shown, dimmed and hidden. Tab switches tables, Home and End move to the first
+and last row, and `q` quits.
+
+Ordinary commands share the running repository runtime when their worker,
+memory, scheduler, trust and remote settings match. The monitor observes the
+running settings. When it starts first, it starts a runtime with the repository
+defaults. The last client or network connection to disconnect shuts it down.
+
 ## Serving remote evaluations
 
 Start a TCP server for the current repository with:
@@ -189,13 +260,14 @@ fix -C /path/to/repository --config jobs=4 serve --listen 127.0.0.1:9000
 For SSH remotes, Fix starts the worker automatically on the remote machine.
 Each initiating session generates an SSH creation ID. Repeating a creation request
 with that ID joins the running repository session. A different creation ID cannot
-start another runtime in the same repository. `--config join=true` uses the settings of an existing session. TCP connections always
+start another runtime in the same repository. TCP connections always
 join the server at their endpoint; SSH creation IDs do not constrain TCP joins.
 
-A session owns one runtime and scheduler. Its creator selects CPU,
-memory and scheduler settings; joins use those settings. A private
-account socket and repository lock prevent duplicate runtimes. The session stops
-when its last client and network connection close.
+A session owns one runtime and scheduler. Its creator selects CPU, memory,
+scheduler, guest policy and capture settings. Automatic joins require matching
+settings. `--config join=true` uses the running session's settings. A private
+account socket and repository lock prevent duplicate runtimes. The session
+stops when its last client and network connection close.
 
 The remote URL supplies the repository path. See the
 [two-machine setup](../remote/README.md#ssh-clone-and-distributed-evaluation)
@@ -214,6 +286,49 @@ signed coupon certificates described in [remote runtimes](../remote/README.md).
 Use `--config summarize=true` for per-worker statistics on stderr.
 Stdout carries Fix values and protocol data.
 
+`fix --config trace=out.jsonl eval EXPRESSION` records scheduler spans and
+Arca and Fix diagnostics in an OTLP JSON Lines file. Use
+`--config telemetry=http://localhost:4318` to send traces, logs, and metrics
+to an OTLP HTTP receiver. A bare URL uses `/v1/traces`, `/v1/logs`, and
+`/v1/metrics`. An explicit trace path stays unchanged. A path ending in
+`/v1/traces` uses sibling paths for logs and metrics. Other explicit paths
+are the base for the log and metric paths. Metrics use the runtime statistics
+reported by `fix top`. In a distributed run, only the configured runtime
+connects to the endpoint. Workers report through their existing Fix
+connections. Metrics use a stable repository identity and node location across
+runtime sessions. The worker, CPU, and memory instruments group their related
+measurements by state or mode.
+
+To view a live capture, start `otel-tui --host 127.0.0.1` or
+`otel-desktop-viewer`, then run Fix with
+`--config telemetry=http://127.0.0.1:4318`. Both viewers list the service as
+`fix`. The desktop viewer opens its web UI at `http://localhost:8000`.
+To open a saved capture, use `otel-tui --from-json-file out.jsonl` or
+run `otel-desktop-viewer import out.jsonl` with the desktop viewer running.
+
+Captures contain scheduler task spans, with the same friendly titles as
+`fix top`. Each task carries its full and abbreviated Fix names, hostname, operation,
+progress, and available memory and transfer details. Work started by an
+evaluation appears in child spans. Shared dependencies link to the existing
+spans for their tasks. Queueing and placement changes appear as events on the
+original evaluation span, which stays open until the result arrives.
+Task events also record Arca function entry and newly issued advice. Advice
+already known for the task appears in attributes under `fix.advice`. An
+advised task links to the task that supplied its advice with an `advisor`
+link. The scheduler
+records command invocations and summarizes execution time across workers.
+Use the CPU stack sampler for time spent in specific guest or adapter
+functions.
+
+Event times and operation durations are in nanoseconds. The
+`schedule_timing` event reports preparation, queue wait, and elapsed time from
+scheduler pickup to the caller receiving the result. Records with target
+`fix.timing` summarize intervals between scheduler events.
+
+Tracing is compiled in by default. Use Bazel's `--config=no-tracing` to build
+without trace instrumentation. Live task status and trace recording operate
+independently. Use `--config perf=out.perf.data` to sample CPU call stacks.
+
 The expression parser returns a one-element Tree containing its parsed value.
 Panic and trap responses are reported as parser errors, with the source and
 parser name. The envelope lets expressions contain literal error-shaped values
@@ -226,10 +341,9 @@ configured execution remote. Parsing also uses the selected scheduler in this
 mode. A local-only policy reports an error if it needs to run an application.
 
 Labels and application titles name evaluation events. A new application title
-starts a new named phase. Load events show their destination and source, for
-example `START local: Load origin:program (from origin)`. Local repository
-reads and file remotes are attributed to the node reading them. Connections
-report the remote name and its worker count or failure reason.
+starts a new named phase. The trace identifies the source and destination of
+loads. Local repository reads and file remotes are attributed to the node
+reading them.
 
 `fix pull` evaluates the selected labels together as one Tree, allowing the
 scheduler to share and run dependencies concurrently. Label snapshots and

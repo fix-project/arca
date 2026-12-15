@@ -75,7 +75,7 @@ unsafe extern "C" fn _start(
 ) -> ! {
     let mut id = 0;
     core::arch::x86_64::__rdtscp(&mut id);
-    let id = id as usize;
+    let id = (id & crate::CPU_ID_MASK) as usize;
 
     if id == 0 {
         // one-time init
@@ -164,9 +164,7 @@ unsafe extern "C" fn _start(
         }
 
         BuddyAllocator.set_caching(true);
-        crate::kthread::spawn(|| {
-            kmain();
-        });
+        crate::kthread::spawn(|| kmain());
     }
     crate::kthread::run_scheduler();
     crate::shutdown();

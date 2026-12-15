@@ -76,12 +76,14 @@ fn read_blob(stream: &Stream, limit: usize) -> Result<Option<Handle<Any>>, Error
 fn descriptor(
     name: &[u8],
     filetype: u8,
+    mode: u64,
     size: u64,
     data: impl Value,
 ) -> Result<Handle<Any>, Error> {
     let stat = Stat {
         filetype,
         nlink: 1,
+        mode,
         size,
         ..Stat::default()
     };

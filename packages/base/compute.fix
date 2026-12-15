@@ -1,0 +1,6 @@
+busybox = *[*[$0 0u64] 1u64]
+flatware = *[*[$0 1u64] 1u64]
+llvm = *[*[$0 2u64] 1u64]
+make = *[*[$0 3u64] 1u64]
+merge = *[*[$0 4u64] 1u64]
+*#(268435456u64 merge busybox flatware llvm make)

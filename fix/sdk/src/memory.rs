@@ -1,4 +1,4 @@
-use crate::{Blob, Error, Handle, Object, Tree, Value, ffi};
+use crate::{Blob, Error, Handle, Object, Value, ffi};
 use core::marker::PhantomData;
 
 pub enum Unmapped {}
@@ -41,9 +41,10 @@ impl Memory<Unmapped> {
             state: PhantomData,
         }
     }
+    #[cfg(feature = "privileged")]
     pub fn attach_tree_bytes(
         self,
-        tree: &impl Value<Type = Object<Tree>>,
+        tree: &impl Value<Type = Object<crate::Tree>>,
     ) -> Result<Memory<ReadOnly>, Error> {
         let length = usize::try_from(tree.len()?)?
             .checked_mul(32)
@@ -121,12 +122,16 @@ impl Memory<ReadWrite> {
         self.length = length;
         Ok(())
     }
-    pub fn create_blob(&self, length: usize) -> Result<fix::Blob<crate::backend::Shell>, Error> {
+    pub fn create_blob(
+        self,
+        length: usize,
+    ) -> Result<(fix::Blob<crate::backend::Shell>, Memory<Unmapped>), Error> {
         if length > self.length {
             return Err(Error::OutOfBounds);
         }
         let value = unsafe { Handle::from_raw(ffi::create_blob(self.index, length.try_into()?)) };
-        Ok(fix::Blob::try_from(fix::Value::from_inner(value))?)
+        let blob = fix::Blob::try_from(fix::Value::from_inner(value))?;
+        Ok((blob, self.transition(0)))
     }
 }
 impl<S> Drop for Memory<S> {

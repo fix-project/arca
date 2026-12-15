@@ -1,0 +1,17 @@
+busybox = *[*[$0 0u64] 1u64]
+flatware = *[*[$0 1u64] 1u64]
+llvm = *[*[$0 2u64] 1u64]
+merge = *[*[$0 3u64] 1u64]
+shell = *[*[$0 4u64] 1u64]
+project = *[*[$0 5u64] 1u64]
+directory = (0u64 3u8 1u64 0u64 0u64 0u64 0u64 493u64)
+tools = #(268435456u64 merge "overlay" busybox flatware llvm)
+file = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 420u64)
+@script("flatware-shell.fix" project shell 2147483648u64
+  ("wali" "/bin/sh" "-s" "--") ("PATH=/bin" "LC_ALL=C" "TMPDIR=/tmp")
+  (("stdin" () @file("build.sh")) ("stdout" () "") ("stderr" () "")
+   ("/" directory tools 1u8) ("/build" directory ()) ("/tmp" directory ())
+   ("/inputs" directory (("source.tar.gz" file *'@script("sources.fix"))
+                         ("wali-config.h" file @file("wali-config.h"))))
+   ("/out" directory ()))
+  (("bin/make" "ref" 493u64)))

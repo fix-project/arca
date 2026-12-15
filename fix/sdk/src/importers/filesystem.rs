@@ -46,7 +46,8 @@ pub(super) fn directory(uri: &str) -> Result<Option<Handle<Any>>, Error> {
         let Some(contents) = contents else {
             return Ok(None);
         };
-        children.push(descriptor(&name, kind, contents.len()?, contents)?);
+        let mode = entry.get(3).read_u64()?;
+        children.push(descriptor(&name, kind, mode, contents.len()?, contents)?);
     }
     Ok(Some(Tree::from_iter(children).capture()?))
 }

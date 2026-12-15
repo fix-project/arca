@@ -29,7 +29,7 @@ execroot=$PWD
 tool="$execroot/"%s
 usr="$execroot/"%s/usr
 tool_dir=$(dirname "$tool")
-work=$(mktemp -d)
+work=$(mktemp -d "$execroot/.bootstrap.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 %s
 args=()
@@ -62,22 +62,25 @@ _EXECUTION = {
 
 def _merge_impl(ctx):
     output = ctx.actions.declare_file(ctx.attr.output)
-    merged = ctx.actions.declare_file(ctx.label.name + "/module.wasm")
     rootfs = ctx.file.wasm
-    staged = [(rootfs.path + "/" + ctx.attr.command_path, "guest.wasm"), (ctx.file.adapter.path, "adapter.wasm"), (ctx.file.control.path, "control.wasm")]
-    _invoke(ctx, [ctx.file.adapter, ctx.file.control], staged, [merged], ["{work}/adapter.wasm", "wasi_snapshot_preview1", "{work}/guest.wasm", "flatware_guest", "{work}/control.wasm", "flatware_control", "--all-features", "--disable-gc", "--rename-export-conflicts", "-o", "{work}/module.wasm"], "BootstrapMerge")
-    ctx.actions.run(executable = ctx.executable.checker, arguments = [merged.path, output.path], inputs = [merged], outputs = [output], mnemonic = "BootstrapCheck")
+    command = rootfs.path + "/" + ctx.attr.command_path
+    ctx.actions.run(
+        executable = ctx.executable.adapt,
+        arguments = ["--link", ctx.file.libraries.path, command, output.path],
+        inputs = [rootfs, ctx.file.libraries],
+        outputs = [output],
+        mnemonic = "BootstrapMerge",
+    )
     return [DefaultInfo(files = depset([output]))]
 
 merge = rule(
     implementation = _merge_impl,
     attrs = dict(
-        _EXECUTION,
+        wasm = _EXECUTION["wasm"],
         command_path = attr.string(mandatory = True),
         output = attr.string(),
-        adapter = attr.label(default = "//flatware:adapter_wasm", allow_single_file = True),
-        control = attr.label(default = "//flatware:control_wasm", allow_single_file = True),
-        checker = attr.label(default = "//flatware:check_resources", executable = True, cfg = "exec"),
+        libraries = attr.label(default = "//bootstrap:wali_libraries", allow_single_file = True),
+        adapt = attr.label(default = "//flatware:flatware_adapt_host", executable = True, cfg = "exec"),
     ),
 )
 
@@ -112,8 +115,6 @@ CFLAGS = [
     "-nostdinc",
     "-isystem",
     "{usr}/lib/clang/23/include",
-    "-isystem",
-    "{usr}/include/wasm32-wasip1",
     "-isystem",
     "{usr}/include",
     "-mcmodel=small",
@@ -165,7 +166,7 @@ compile = rule(
 def _link_impl(ctx):
     output = ctx.actions.declare_file(ctx.attr.output)
     staged = [(file.path, file.basename) for file in ctx.files.objects] + [(ctx.file.shell.path, "libfixshell.a"), (ctx.file.memmap.path, "memmap.ld")]
-    arguments = _NATIVE_FLAGS + ["-fuse-ld={execroot}/" + ctx.file.linker.path, "-Wl,--build-id=none", "-Wl,--threads=1", "-Wl,-T,{work}/memmap.ld", "-o", "{work}/" + output.basename] + ["{work}/" + file.basename for file in ctx.files.objects] + ["{work}/libfixshell.a"]
+    arguments = _NATIVE_FLAGS + ["-fuse-ld={execroot}/" + ctx.file.linker.path, "-Wl,--build-id=none", "-Wl,--no-relax", "-Wl,--threads=1", "-Wl,-T,{work}/memmap.ld", "-o", "{work}/" + output.basename] + ["{work}/" + file.basename for file in ctx.files.objects] + ["{work}/libfixshell.a"]
     _invoke(ctx, ctx.files.objects + [ctx.file.shell, ctx.file.memmap, ctx.file.linker, ctx.file.linker_binary], staged, [output], arguments, "BootstrapLink")
     return [DefaultInfo(files = depset([output]))]
 
@@ -177,14 +178,14 @@ link = rule(
         output = attr.string(),
         shell = attr.label(default = "//fix/shell:shell", allow_single_file = True),
         memmap = attr.label(default = "//fix/shell:memmap", allow_single_file = True),
-        linker = attr.label(default = "@llvm_sdk//:bin/ld.lld", allow_single_file = True),
-        linker_binary = attr.label(default = "@llvm_sdk//:bin/lld", allow_single_file = True),
+        linker = attr.label(default = "@llvm_host//:bin/ld.lld", allow_single_file = True),
+        linker_binary = attr.label(default = "@llvm_host//:bin/lld", allow_single_file = True),
     ),
 )
 
 def program(name, src, directory, partitions = UNITS, output = None):
     tools = {
-        "clang": {"tool": "@local_tools//:clang"},
+        "clang": {"tool": "@llvm_host//:bin/clang-23"},
         "wasm2c": {"tool": ":host_wasm2c", "tool_path": "/bin/wasm2c"},
     }
     translate(name = name + "_translate", src = src, directory = directory, partitions = partitions, tags = ["manual"], **tools["wasm2c"])
@@ -196,7 +197,7 @@ def generation(name):
     for command, command_path in COMMANDS.items():
         prefix = name + "_" + command
         directory = name + "/" + command
-        merge(name = prefix + "_merge", command_path = command_path, output = directory + "/module.wasm", tags = ["manual"], tool = "//tools:wasm_merge")
+        merge(name = prefix + "_merge", command_path = command_path, output = directory + "/module.wasm", tags = ["manual"])
         program(name = prefix, src = ":" + prefix + "_merge", directory = directory, output = name + "/commands/" + command + ".elf")
         outputs.append(":" + prefix + "_link")
-    stage(name = name, srcs = outputs + [":stage0", "//fix/shell:shell", "//fix/shell:wasm_rt", "//fix/shell:headers", "//fix/shell:memmap", "//flatware:adapter_wasm", "//flatware:control_wasm"], tags = ["manual"])
+    stage(name = name, srcs = outputs + [":stage0", "//fix/shell:shell", "//fix/shell:wasm_rt", "//fix/shell:headers", "//fix/shell:memmap"], tags = ["manual"])

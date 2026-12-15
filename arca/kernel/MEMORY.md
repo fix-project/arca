@@ -147,6 +147,13 @@ The saved application budget records the live frame charges at capture, less
 `I`. Each resumption uses that budget and pays its own `I`. Captured data retains
 its credit for as long as the backing remains live.
 
+A capture that continues execution keeps the frame's charge. Its checkpoint
+takes the saved budget from unreserved capacity; if none is available, the
+capture fails. A scheduler can retire a checkpoint that has a matching Apply
+coupon and replay witness. Retirement releases the checkpoint backing and its
+resident frame and keeps the producer and witness for replay. Resuming a
+retired checkpoint fails until it is restored.
+
 Checkpoint encoding runs when the stored checkpoint is demanded. The capture
 charge does not depend on traversing the page tables or estimating serialized
 size.

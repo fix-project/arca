@@ -1,0 +1,227 @@
+--- a/shell/ash.c
++++ b/shell/ash.c
+@@ -204,6 +204,9 @@
+ #define JOBS ENABLE_ASH_JOB_CONTROL
+ 
+ #include <fnmatch.h>
++#ifdef __wasm__
++# include <sched.h>
++#endif
+ #include <sys/times.h>
+ #include <sys/utsname.h> /* for setting $HOSTNAME */
+ #include "busybox.h" /* for applet_names */
+@@ -6264,6 +6267,45 @@
+ 	/* NOTREACHED */
+ }
+ 
++static void
++pipe_child_fds(int input, const int pipefd[2])
++{
++	if (pipefd[1] >= 0)
++		close(pipefd[0]);
++	if (input > 0) {
++		dup2(input, 0);
++		close(input);
++	}
++	if (pipefd[1] > 1) {
++		dup2(pipefd[1], 1);
++		close(pipefd[1]);
++	}
++}
++
++#ifdef __wasm__
++struct vforkexec_args {
++	struct job *job;
++	union node *node;
++	char **argv;
++	const char *path;
++	int index;
++	int input;
++	const int *pipefd;
++	int mode;
++};
++
++static int
++vforkexec_child(void *opaque)
++{
++	struct vforkexec_args *args = opaque;
++	forkchild(args->job, args->node, args->mode);
++	if (args->pipefd)
++		pipe_child_fds(args->input, args->pipefd);
++	sigclearmask();
++	shellexec(args->argv[0], args->argv, args->path, args->index);
++}
++#endif
++
+ static struct job*
+ vforkexec(union node *n, char **argv, const char *path, int idx)
+ {
+@@ -6275,6 +6317,11 @@
+ 	sigblockall(NULL);
+ 	vforked = 1;
+ 
++#ifdef __wasm__
++	struct vforkexec_args child = { jp, n, argv, path, idx, -1, NULL, FORK_FG };
++	pid = clone(vforkexec_child, NULL, CLONE_VM | CLONE_VFORK | SIGCHLD,
++			&child, NULL, NULL, NULL);
++#else
+ 	pid = vfork();
+ 
+ 	if (!pid) {
+@@ -6283,6 +6330,7 @@
+ 		shellexec(argv[0], argv, path, idx);
+ 		/* NOTREACHED */
+ 	}
++#endif
+ 
+ 	vforked = 0;
+ 	sigclearmask();
+@@ -6857,6 +6905,10 @@
+ 	/* NOTREACHED */
+ }
+ 
++#ifdef __wasm__
++static bool vfork_external(struct job *, union node *, int, int, const int [2]);
++#endif
++
+ static void FAST_FUNC
+ evalbackcmd(union node *n, struct backcmd *result
+ 				IF_BASH_PROCESS_SUBST(, int ctl))
+@@ -6885,7 +6937,11 @@
+ 		ash_msg_and_raise_perror("can't create pipe");
+ 	/* process substitution uses NULL job, like openhere() */
+ 	jp = (ctl == CTLBACKQ) ? makejob(1) : NULL;
+-	if (forkshell(jp, n, FORK_NOJOB) == 0) {
++	if (
++#ifdef __wasm__
++	    (ctl != CTLBACKQ || !vfork_external(jp, n, FORK_NOJOB, -1, pip)) &&
++#endif
++	    forkshell(jp, n, FORK_NOJOB) == 0) {
+ 		/* child */
+ 		reset_exception_handler();
+ 		FORCEINTON;
+@@ -9972,7 +10028,12 @@
+ 	if (backgnd == FORK_FG)
+ 		get_tty_state();
+ 	jp = makejob(1);
+-	if (forkshell(jp, n, backgnd) == 0) {
++	if (
++#ifdef __wasm__
++	    (backgnd || n->nredir.redirect
++	     || !vfork_external(jp, n->nredir.n, FORK_FG, -1, NULL)) &&
++#endif
++	    forkshell(jp, n, backgnd) == 0) {
+ 		/* child */
+ 		INTON;
+ 		flags |= EV_EXIT;
+@@ -10056,6 +10117,82 @@
+ 	}
+ }
+ 
++#ifdef __wasm__
++static bool
++literal_exec_word(const unsigned char *word)
++{
++	bool quoted = false;
++
++	if (*word == '~')
++		return false;
++	for (; *word; word++) {
++		if (*word == CTLESC) {
++			if (!*++word)
++				return false;
++		} else if (*word == CTLQUOTEMARK)
++			quoted = !quoted;
++		else if ((*word >= CTL_FIRST && *word <= CTL_LAST)
++		      || (!quoted && (*word == '*' || *word == '?' || *word == '[')))
++			return false;
++	}
++	return true;
++}
++
++static bool
++vfork_external(struct job *jp, union node *node, int mode, int input, const int pipefd[2])
++{
++	union node *arg;
++	struct stackmark mark;
++	struct cmdentry command;
++	size_t count = 0;
++	char **argv;
++	const char *path;
++	int pid, saved_status;
++
++	path = pathval();
++	if (iflag || mflag || xflag || may_have_traps || strchr(path, '%')
++	 || node->type != NCMD || node->ncmd.assign || node->ncmd.redirect
++	 || !node->ncmd.args)
++		return false;
++	for (arg = node->ncmd.args; arg; arg = arg->narg.next) {
++		if (!literal_exec_word((const unsigned char *)arg->narg.text))
++			return false;
++		count++;
++	}
++	setstackmark(&mark);
++	argv = (char **)stalloc((count + 2) * sizeof(*argv)) + 1;
++	count = 0;
++	for (arg = node->ncmd.args; arg; arg = arg->narg.next)
++		argv[count++] = rmescapes(arg->narg.text, RMESCAPE_ALLOC, NULL);
++	argv[count] = NULL;
++	find_command(argv[0], &command, 0, path);
++	if (command.cmdtype != CMDNORMAL
++#if ENABLE_FEATURE_SH_STANDALONE
++	 || (!strchr(argv[0], '/') && command.u.index < -1
++	     && APPLET_IS_NOEXEC(-2 - command.u.index))
++#endif
++	) {
++		popstackmark(&mark);
++		return false;
++	}
++
++	struct vforkexec_args child = { jp, node, argv, path, command.u.index, input, pipefd, mode };
++	saved_status = exitstatus;
++	sigblockall(NULL);
++	vforked = 1;
++	pid = clone(vforkexec_child, NULL, CLONE_VM | CLONE_VFORK | SIGCHLD,
++			&child, NULL, NULL, NULL);
++	vforked = 0;
++	exitstatus = saved_status;
++	sigclearmask();
++	popstackmark(&mark);
++	if (pid < 0)
++		return false;
++	forkparent(jp, node, mode, pid);
++	return true;
++}
++#endif
++
+ /*
+  * Evaluate a pipeline.  All the processes in the pipeline are children
+  * of the process creating the pipeline.  (This differs from some versions
+@@ -10091,21 +10228,15 @@
+ 				ash_msg_and_raise_perror("can't create pipe");
+ 			}
+ 		}
+-		if (forkshell(jp, lp->n, n->npipe.pipe_backgnd) == 0) {
++		if (
++#ifdef __wasm__
++		    (n->npipe.pipe_backgnd || !vfork_external(jp, lp->n, FORK_FG, prevfd, pip)) &&
++#endif
++		    forkshell(jp, lp->n, n->npipe.pipe_backgnd) == 0) {
+ 			/* child */
+ 			reset_exception_handler();
+ 			INTON;
+-			if (pip[1] >= 0) {
+-				close(pip[0]);
+-			}
+-			if (prevfd > 0) {
+-				dup2(prevfd, 0);
+-				close(prevfd);
+-			}
+-			if (pip[1] > 1) {
+-				dup2(pip[1], 1);
+-				close(pip[1]);
+-			}
++			pipe_child_fds(prevfd, pip);
+ 			evaltreenr(lp->n, flags);
+ 			/* never returns */
+ 		}

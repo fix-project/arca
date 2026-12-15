@@ -4,9 +4,6 @@
 #![feature(atomic_ptr_null)]
 #![feature(cstr_display)]
 
-extern crate alloc;
-
-use alloc::alloc::{Layout, alloc_zeroed, handle_alloc_error};
 use core::{
     arch::{asm, global_asm},
     ffi::c_void,
@@ -100,19 +97,15 @@ pub fn main() -> ! {
     let result = unsafe {
         let argument = descriptors::initialize(handle);
         wasm_rt_init();
-        let layout =
-            Layout::from_size_align(wasm_rt_module_size(), wasm_rt_module_alignment()).unwrap();
-        if memory::ACCOUNTING_ENABLED {
-            let module_bytes = fixhandle::accounting::allocation(layout.size());
-            memory::add_frame(
-                fixhandle::accounting::mapping(module_bytes),
-                fixhandle::accounting::encoded_metadata(module_bytes),
-            );
-        }
-        let module = alloc_zeroed(layout).cast::<c_void>();
-        if module.is_null() {
-            handle_alloc_error(layout);
-        }
+        let module = descriptors::PRIVATE_END;
+        let bytes = wasm_rt_module_size().next_multiple_of(4096).max(4096);
+        assert!(wasm_rt_module_alignment() <= 4096);
+        assert!(
+            module + bytes <= rt::PRIVATE_BASE.next_multiple_of(rt::SLOT_SIZE),
+            "module instance too large"
+        );
+        memory::map_private(module, bytes);
+        let module = module as *mut c_void;
 
         wasm_rt_module_instantiate(module, core::ptr::null());
 

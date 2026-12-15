@@ -47,7 +47,8 @@ async fn execute(
         graph.defer_detailed(&node).await?
     } else {
         node.dispatch(policy).await?
-    };
+    }
+    .force()?;
     policy.complete(&result)?;
     Ok(result)
 }
@@ -77,6 +78,7 @@ pub(crate) async fn serve(
             (2, message)
         }
     };
+    crate::progress::flush();
     effect(b"session_reply", &[id, capture(status)?, result])?;
     Ok(())
 }

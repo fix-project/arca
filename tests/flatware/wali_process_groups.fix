@@ -1,0 +1,11 @@
+directory = (0u64 3u8 1u64 0u64 0u64 0u64 0u64 493u64)
+regular = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 420u64)
+executable = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 493u64)
+command = (0u64 @compile("wali_adapter.wasm") @label("compile"))
+tools = ("/bin" directory (("groups" executable @file("wali_process_groups.wasm"))
+                            ("ld.wasm" executable @file("ld_guest.wasm"))))
+libs = ("/lib" directory (("wali" regular @file("wali.wasm"))) 1u8)
+mounts = (("stdin" () "") ("stdout" () "") ("stderr" () "") tools libs)
+result = *#(2147483648u64 command ("wali" "/bin/groups") () mounts 0u64 0u64)
+stdout = *[*[result 0u64] 1u64]
+*#(268435456u64 $check_result_native (*[result 1u64] *[stdout 2u64]) (0u32 "B"))

@@ -1,8 +1,4 @@
-use core::{
-    arch::{asm, global_asm},
-    sync::atomic::AtomicU64,
-    time::Duration,
-};
+use core::{arch::global_asm, sync::atomic::AtomicU64, time::Duration};
 
 #[unsafe(no_mangle)]
 static TSC_SYNCHRONIZE: AtomicU64 = AtomicU64::new(0);
@@ -55,7 +51,6 @@ pub(crate) unsafe fn init() {
         let khz = u32::MAX / 1000;
         *TSC_FREQUENCY_MHZ = khz;
         assert!(*TSC_FREQUENCY_MHZ != 0);
-        asm!("wrmsr", in("ecx")0xC0000103u32, in("edx")0, in("eax")id);
     }
 }
 
@@ -69,7 +64,7 @@ pub fn read_cycles() -> u64 {
     unsafe {
         let mut core: u32 = 0;
         let mut result = core::arch::x86_64::__rdtscp(&mut core);
-        result -= TSC_OFFSETS[core as usize];
+        result -= TSC_OFFSETS[(core & crate::CPU_ID_MASK) as usize];
         core::arch::x86_64::_mm_lfence();
         result
     }

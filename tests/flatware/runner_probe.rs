@@ -19,7 +19,8 @@ fn main() {
             .write(set_atime)
             .open("/work/input.txt")
             .unwrap();
-        let mut bytes = Vec::new();
+        let mut bytes = vec![0; 3];
+        file.read_exact(&mut bytes).unwrap();
         file.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"original");
         let metadata = file.metadata().unwrap();

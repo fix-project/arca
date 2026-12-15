@@ -81,15 +81,6 @@ Tree: preopen descriptor (directory)
     └─ ...
 ```
 
-```
-Tree: preopen descriptor (directory image)
-├─ Blob: name ("/home", also used as mount point)
-├─ Tree: stat info
-│	├─ Blob: st_dev (e.g., 1 for "cpio")
-│   └─ ...
-└─ Blob: contents (cpio format)
-```
-
 When using the "fix" format for nested directories, those directory entries are
 represented in the same format. The "contents" field may be a BlobRef or
 TreeRef rather than being an object.
@@ -104,7 +95,8 @@ Tree: stat info
 ├─ Blob: size
 ├─ Blob: atime
 ├─ Blob: mtime
-└─ Blob: ctime
+├─ Blob: ctime
+└─ Blob: mode
 ```
 
 Filetype is one byte, the other fields are eight-byte little-endian integers.
@@ -116,5 +108,4 @@ Device numbers:
 | Device Number | Meaning      |
 |---------------|--------------|
 | 0             | Fix-native   |
-| 1             | CPIO Archive |
-| 2             | I/O Effects  |
+| 1             | I/O Effects  |

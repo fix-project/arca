@@ -65,6 +65,7 @@ pub enum ExecutionError {
     NativeException(CanonicalHandle),
     InvalidMemoryLimit,
     Admission(kernel::memory::AdmissionError),
+    CheckpointRetired,
     Storage(StorageError),
 }
 
@@ -125,6 +126,7 @@ impl ExecutionError {
                 error.required,
                 error.available
             ),
+            Self::CheckpointRetired => "continuation backing must be replayed".into(),
             Self::InvalidExecution(reason) => {
                 alloc::format!(
                     "combination {} failed during execution: {reason}",

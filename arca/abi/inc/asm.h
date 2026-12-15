@@ -46,6 +46,10 @@
 #define __NR_debug_log 26
 #define __NR_debug_log_int 27
 #define __NR_debug_show 28
+#define __NR_debug_trace 33
+
+#define ARCA_TRACE_USER 0
+#define ARCA_TRACE_MAX_MESSAGE 512
 
 #define __ERR_bad_syscall 0
 #define __ERR_bad_index 1
@@ -65,5 +69,6 @@
 #define __MODE_none 0
 #define __MODE_read_only 1
 #define __MODE_read_write 2
+#define __MODE_eager 4
 
 #endif

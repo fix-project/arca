@@ -112,49 +112,6 @@ fn memory_limits_cover_startup_scratch_objects_and_descriptors() {
 }
 
 #[kernel::test]
-fn checkpoint_branches_budget_their_frames_and_preserve_private_writes() {
-    let runtime = runtime();
-    let storage = runtime.storage();
-    let number = |value: u64| storage.add_blob(&value.to_le_bytes()).into();
-    let run = |combination| {
-        let fixruntime::arca::Execution::Complete(result) =
-            runtime.run_observed(combination).unwrap()
-        else {
-            panic!("unexpected advice");
-        };
-        result
-    };
-    let limit = number(64 << 20);
-    let procedure = program(storage, "MEMORY_LIMITS");
-    let initial = storage.add_tree(&[limit, procedure.into(), number(17), number(320)]);
-    let available = kernel::memory::available();
-    let result = run(initial);
-    let after_capture = kernel::memory::available();
-    assert!(available - after_capture >= 20 << 20);
-    let pair = storage.get_tree(Tree::try_from(result).unwrap()).unwrap();
-    let mut branches = Vec::new();
-    let mut charges = Vec::new();
-    for value in [1, 7] {
-        let before = kernel::memory::available();
-        let resume = storage.add_tree(&[limit, pair[1], number(value)]);
-        let result = run(resume);
-        let pair = storage.get_tree(Tree::try_from(result).unwrap()).unwrap();
-        assert!(storage.equals(pair[0], number(value)).unwrap());
-        branches.push((pair[1], value));
-        charges.push(before - kernel::memory::available());
-    }
-    assert_eq!(charges[0], charges[1]);
-    assert!(charges[0] >= 20 << 20);
-    for (continuation, value) in branches {
-        let resume = storage.add_tree(&[limit, continuation, number(0)]);
-        assert!(storage.equals(run(resume), number(value)).unwrap());
-    }
-    let before_drop = kernel::memory::available();
-    drop(runtime);
-    assert!(kernel::memory::available() - before_drop >= 20 << 20);
-}
-
-#[kernel::test]
 fn resumed_frames_exclude_memory_transferred_to_storage() {
     use fixruntime::arca::Execution;
 

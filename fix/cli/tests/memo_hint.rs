@@ -10,7 +10,7 @@ fn apply(combination: &Handle<Object<Tree>>) -> Result<Handle<Any>, Error> {
         return combination.get(4).capture();
     }
     if mode.equals(Blob::create(b"probe"))? {
-        fixwasm::advise(combination, advice::TITLE, b"memoization probe")?;
+        fixwasm::advise(combination, advice::LOG, b"memoization probe")?;
         return combination.get(3).capture();
     }
     let probe = tree![

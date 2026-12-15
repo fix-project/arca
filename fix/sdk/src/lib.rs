@@ -23,6 +23,8 @@ pub use entry::{Argument, apply_remaining, error, normalize_argument, visit_argu
 pub use entry::{apply_excess, fixed_arguments};
 #[cfg(feature = "alloc")]
 pub use entry::{call, normalize_arguments, reapply};
+#[cfg(feature = "privileged")]
+pub use value::coordinate;
 pub use value::{
     Any, Blob, Choice, Encode, Evaluated, Evaluation, Handle, Object, RawHandle, Ref, Thunk, Tree,
     Value, choose,
@@ -35,6 +37,7 @@ pub mod backend;
 pub mod files;
 #[cfg(feature = "alloc")]
 pub mod importers;
+#[cfg(feature = "privileged")]
 pub mod map;
 pub mod stream;
 mod value;
@@ -125,6 +128,7 @@ pub mod advice {
     pub const PROGRESS: &str = "fix::progress";
     pub const CANONICALIZE: &str = "fix::canonicalize";
     pub const LOG: &str = "fix::log";
+    pub const TRACE: &str = "fix::trace";
 }
 
 /// Completes the invocation with `value` without running destructors.

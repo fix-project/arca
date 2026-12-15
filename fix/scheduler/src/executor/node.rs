@@ -78,7 +78,7 @@ impl Node {
     pub(crate) async fn dispatch(
         &self,
         policy: &(impl super::Scheduler + ?Sized),
-    ) -> Result<Value, Error> {
+    ) -> Result<crate::collector::Coupon, Error> {
         let evaluation = crate::progress::evaluation(self.key.0, &self.input);
         let result = match self.key.0 {
             1 => policy.eval(&self.input).await,

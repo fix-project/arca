@@ -135,6 +135,8 @@ pub fn override_argument(argument: &str) -> Result<(String, String), String> {
 pub struct Overrides {
     pub settings: BTreeMap<String, String>,
     pub perf: Option<PathBuf>,
+    pub trace_file: Option<PathBuf>,
+    pub telemetry: Option<String>,
     pub join: bool,
     pub remotes: Vec<Remote>,
     pub remote_schedulers: Vec<(String, String)>,
@@ -150,6 +152,14 @@ impl Overrides {
             }
             match key.as_str() {
                 "perf" => overrides.perf = Some(value.into()),
+                "trace" => match value.as_str() {
+                    "false" => overrides.trace_file = None,
+                    "true" => return Err("trace requires an output path".into()),
+                    _ if vmm::TRACING_ENABLED => overrides.trace_file = Some(value.into()),
+                    _ => return Err("this build does not support saving traces".into()),
+                },
+                "telemetry" if vmm::TRACING_ENABLED => overrides.telemetry = Some(value),
+                "telemetry" => return Err("this build does not support sending telemetry".into()),
                 "join" => {
                     overrides.join = value.parse().map_err(|_| "join must be true or false")?;
                 }

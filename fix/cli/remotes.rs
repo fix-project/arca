@@ -18,59 +18,20 @@ fn configured<'a>(remotes: &'a [Remote], name: &str) -> Result<&'a Remote> {
 }
 
 fn receive(stream: &mut RemoteConnection) -> Result<Message> {
-    let waiting = common::progress::Progress::activity("Waiting for remote response");
-    let mut transfer = None;
-    let mut previous = 0;
-    let result =
-        protocol::receive_observed(stream, protocol::MAX_MESSAGE_SIZE, |received, total| {
-            if received == 0 && total >= 1024 * 1024 {
-                transfer = Some(common::progress::Progress::bytes(
-                    "Receiving remote data",
-                    total,
-                ));
-            }
-            if let Some(progress) = &transfer {
-                progress.inc(received - previous);
-            }
-            previous = received;
-            if received == total
-                && let Some(progress) = transfer.take()
-            {
-                progress.finish();
-            }
-        })
+    protocol::receive(stream, protocol::MAX_MESSAGE_SIZE)
         .map_err(|error| format!("remote protocol: {error}"))?
         .ok_or_else(|| {
             "remote closed without a response; check its scheduler and protocol version".into()
-        });
-    if result.is_ok() {
-        waiting.finish();
-    }
-    result
+        })
 }
 
 fn send(stream: &mut RemoteConnection, message: Message) -> Result<()> {
-    let encoding = common::progress::Progress::activity("Preparing remote request");
     let bytes = protocol::encode(message)?;
-    encoding.finish();
-    let progress = (bytes.len() >= 1024 * 1024)
-        .then(|| common::progress::Progress::bytes("Sending remote data", bytes.len() as u64));
-    let mut previous = 0;
-    fixremote::transport::complete(fixremote::transport::asynchronous::send_observed(
+    fixremote::transport::complete(fixremote::transport::asynchronous::send(
         &mut fixremote::transport::Blocking(stream),
         &bytes,
-        &mut |written, _| {
-            if let Some(progress) = &progress {
-                progress.inc(written - previous);
-            }
-            previous = written;
-        },
     ))
-    .map_err(|error| format!("remote transport: {error}"))?;
-    if let Some(progress) = progress {
-        progress.finish();
-    }
-    Ok(())
+    .map_err(|error| format!("remote transport: {error}").into())
 }
 
 fn file_repository(remote: &Remote) -> Result<Option<Repository>> {
@@ -93,8 +54,6 @@ pub(crate) fn file_refs(repository: &Repository) -> Result<Vec<(String, [u8; 32]
 }
 
 fn fetch_refs(remote: &Remote, repository: Option<&Repository>) -> Result<Vec<(String, [u8; 32])>> {
-    let _progress =
-        common::progress::Progress::activity(format!("Reading labels from {}", remote.name));
     let result = (|| -> Result<_> {
         if let Some(repository) = file_repository(remote)? {
             return file_refs(&repository);
@@ -267,8 +226,7 @@ pub fn pull(
         }
     }
     if !selected.is_empty() {
-        let progress =
-            common::progress::Progress::advised(format!("Pull {} labels", selected.len()));
+        let _progress = common::progress::Progress::advised();
         let values = selected
             .iter()
             .map(|(reference, _, _)| shell.label_value(reference))
@@ -290,7 +248,6 @@ pub fn pull(
             }
             Shell::with(|client| client.label_imported(&target, value.inner()))?;
         }
-        progress.finish();
     }
     if failures.is_empty() {
         Ok(())

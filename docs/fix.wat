@@ -34,6 +34,6 @@
 
   ;; Continuation Capture
   (import "fix" "call_cc"   (func $call_cc   (param $handle i32) (result i32)))
-  (import "fix" "get_cc"    (func $get_cc    (param $handle i32) (result i32)))
+  (import "fix" "get_cc"    (func $get_cc    (result i32)))
   (import "fix" "return_cc" (func $return_cc (param $handle i32) (result i32)))
   (import "fix" "eval"      (func $eval      (param $handle i32) (result i32))))

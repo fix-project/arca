@@ -28,6 +28,7 @@ mod continuation;
 mod handles;
 mod images;
 mod locals;
+mod trace;
 use continuation::Store;
 use core::sync::atomic::{AtomicUsize, Ordering};
 pub use fixtrust as trust;
@@ -78,6 +79,20 @@ pub struct Advice {
 }
 
 impl Advice {
+    pub(crate) fn trace(&self, events: &mut Vec<common::protocol::control::AdviceEvent>) {
+        if kernel::host::trace_enabled()
+            && events.len() < 128
+            && !self.key.is_empty()
+            && self.key.len() <= 128
+        {
+            events.push(common::protocol::control::AdviceEvent {
+                timestamp_ns: kernel::kvmclock::now().unix_timestamp_nanos() as u64,
+                target: *self.target.as_bytes(),
+                key: self.key.to_vec(),
+                payload: self.payload[..self.payload.len().min(512)].to_vec(),
+            });
+        }
+    }
     pub fn title(&self) -> Option<&str> {
         if self.key != b"fix::title" {
             return None;
@@ -146,8 +161,10 @@ pub(crate) type OwnedExecution = Execution<OwnedValue>;
 pub(crate) fn report_advice_log(key: &[u8], payload: &[u8]) {
     if key == b"fix::log" && !payload.is_empty() {
         kernel::host::os::evaluation_step(EvaluationStep {
+            cause: None,
             node: None,
             sequence: 0,
+            parents: alloc::vec::Vec::new(),
             location: alloc::vec::Vec::new(),
             task: Default::default(),
             phase: EvaluationPhase::Log(
@@ -173,13 +190,17 @@ impl Suspended {
     }
 }
 
+type ApplicationObserver<'a> =
+    dyn FnMut(Option<Tree>, Option<[u8; 32]>, &Arc<kernel::memory::Admission>) + 'a;
+
 struct Invocation {
     runtime_id: usize,
     function: Function,
     combination: Tree,
     application: Option<Thunk>,
+    trace_task: Option<[u8; 32]>,
     privileged: bool,
-    pending: Option<(ArcaBlob, usize, Handle)>,
+    pending: Option<(ArcaBlob, usize, Option<Handle>)>,
     profiles: Vec<([u8; 32], usize)>,
     memory: kernel::memory::Budget,
     admission: Arc<kernel::memory::Admission>,
@@ -198,6 +219,12 @@ impl DescriptorOwners {
     fn write(&mut self, function: &mut Function, address: usize, value: OwnedValue) -> usize {
         self.replace(address, value.owner);
         handles::insert(function, address, value.value)
+    }
+
+    /// Forgets the owners of cells at or past `end`, which the guest has closed.
+    fn truncate(&mut self, end: usize) {
+        let closed = self.live.split_off(&end);
+        self.displaced.extend(closed.into_values());
     }
 
     fn replace(&mut self, address: usize, owner: Option<ObjectOwner>) {
@@ -225,7 +252,6 @@ pub struct FixOnArca<S = MemoryStorage> {
 const WASM_TRAP_UNREACHABLE: u32 = 5;
 
 type Coordinator<'a> = dyn FnMut(&[u8], &[Handle]) -> CoordinationAction + 'a;
-type ApplicationObserver<'a> = dyn FnMut(Option<Tree>, &Arc<kernel::memory::Admission>) + 'a;
 
 #[derive(Clone, Copy)]
 struct InvokeFlags {
@@ -328,7 +354,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
             .collect()
     }
 
-    pub(crate) fn capture_profile(&self) -> (usize, usize) {
+    pub(crate) fn capture_profile(&self) -> (usize, usize, usize) {
         self.storage.capture_profile()
     }
 
@@ -511,7 +537,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
     pub(crate) fn call_observed(
         &self,
         combination: Tree,
-        on_start: &mut dyn FnMut(Option<Tree>, &Arc<kernel::memory::Admission>),
+        on_start: &mut ApplicationObserver<'_>,
     ) -> Result<Execution, ExecutionError> {
         let owner = self
             .storage
@@ -715,6 +741,105 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         self.storage.memory().application_recovery(thunk)
     }
 
+    pub(crate) fn checkpoint_producer(&self, continuation: Tree) -> Option<Tree> {
+        let ThunkView::Application(reference) =
+            self.storage.checkpoint_producer(continuation)?.view()
+        else {
+            return None;
+        };
+        Some(reference.object_descriptor())
+    }
+
+    pub(crate) fn retire_checkpoint(&self, continuation: Tree, apply: Tree, witness: Tree) -> bool {
+        let Some(input) = self.checkpoint_producer(continuation) else {
+            return false;
+        };
+        let Some([producing, pair]) = self.storage.kernel_claim(apply, 2) else {
+            return false;
+        };
+        let Some(tag) = self.storage.memory().present_children(continuation) else {
+            return false;
+        };
+        let Ok(Some(state)) = Store::<S>::continuation_payload(continuation, &tag) else {
+            return false;
+        };
+        let Some(pair) = Tree::try_from(pair)
+            .ok()
+            .filter(|tree| !tree.is_tag())
+            .and_then(|tree| self.storage.memory().present_children(tree))
+        else {
+            return false;
+        };
+        if !producing.same_encoding(input.as_handle())
+            || pair.len() != 2
+            || !pair[1].same_encoding(continuation.as_handle())
+        {
+            return false;
+        }
+        let Some([old, expression]) = self.storage.kernel_claim(witness, 0) else {
+            return false;
+        };
+        if !old.same_encoding(state.as_handle()) {
+            return false;
+        }
+        let Ok(expression) = Encode::try_from(expression) else {
+            return false;
+        };
+        let EncodeView::Shallow(mut selection) = expression.view() else {
+            return false;
+        };
+        for _ in 0..2 {
+            let ThunkView::Selection(operands) = selection.view() else {
+                return false;
+            };
+            let Some(operands) = self
+                .storage
+                .memory()
+                .present_children(operands.object_descriptor())
+            else {
+                return false;
+            };
+            let [target, index] = operands.as_ref() else {
+                return false;
+            };
+            if !index.same_encoding(&Blob::literal(&1u64.to_le_bytes()).unwrap().into()) {
+                return false;
+            }
+            let Ok(target) = Encode::try_from(*target) else {
+                return false;
+            };
+            let EncodeView::Strict(inner) = target.view() else {
+                return false;
+            };
+            selection = inner;
+        }
+        if !selection
+            .as_handle()
+            .same_encoding(input.into_ref().application().as_handle())
+        {
+            return false;
+        }
+        self.storage
+            .retire_checkpoint(continuation, state, input, witness)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn checkpoint_replay(&self, state: TreeRef) -> Option<(Tree, Tree)> {
+        self.storage.checkpoint_replay(state)
+    }
+
+    pub(crate) fn restore_checkpoint(&self, state: TreeRef, witness: Tree) -> bool {
+        let Some([old, new]) = self.storage.kernel_claim(witness, 0) else {
+            return false;
+        };
+        let Ok(new) = TreeRef::try_from(new) else {
+            return false;
+        };
+        old.same_encoding(state.as_handle())
+            && !new.as_handle().same_encoding(state.as_handle())
+            && self.storage.restore_checkpoint(state, new).unwrap_or(false)
+    }
+
     #[doc(hidden)]
     pub fn resume_private_application(
         &self,
@@ -722,7 +847,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         recovery: Tree,
         evaluated_reply: Tree,
     ) -> Result<Option<Execution<OwnedValue>>, ExecutionError> {
-        self.resume_private_observed(thunk, recovery, evaluated_reply, None)
+        self.resume_private_observed(thunk, recovery, evaluated_reply, None, None)
     }
 
     pub(crate) fn resume_private_observed(
@@ -730,6 +855,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         thunk: Thunk,
         recovery: Tree,
         evaluated_reply: Tree,
+        trace_task: Option<[u8; 32]>,
         on_start: Option<&mut ApplicationObserver<'_>>,
     ) -> Result<Option<OwnedExecution>, ExecutionError> {
         let Some((replay, [limit, continuation, expression])) =
@@ -797,7 +923,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         if let Some(error) = admission_error {
             return Err(ExecutionError::Admission(error));
         }
-        let Some((mut function, admission)) = resumed else {
+        let Some((mut function, admission, resumed_from)) = resumed else {
             return Ok(None);
         };
         memory
@@ -806,7 +932,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         let mut descriptors = DescriptorOwners::default();
         let address = descriptors.write(&mut function, address, reply);
         if let Some(on_start) = on_start {
-            on_start(Some(author), &admission);
+            on_start(Some(author), resumed_from, &admission);
         }
         let execution = self.storage.resume(
             Invocation {
@@ -814,6 +940,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
                 function: function.apply(pack_reference(address)),
                 combination: author,
                 application: Some(replay),
+                trace_task,
                 privileged: false,
                 pending: None,
                 profiles: Vec::new(),
@@ -834,9 +961,10 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
         thunk: Thunk,
         recovery: Tree,
         evaluated_reply: Tree,
+        trace_task: Option<[u8; 32]>,
         on_start: Option<&mut ApplicationObserver<'_>>,
     ) -> Result<Option<OwnedExecution>, ExecutionError> {
-        self.resume_private_observed(thunk, recovery, evaluated_reply, on_start)?
+        self.resume_private_observed(thunk, recovery, evaluated_reply, trace_task, on_start)?
             .map(|execution| self.complete_observed(execution, Some(Certification::Think(thunk))))
             .transpose()
     }
@@ -1008,6 +1136,8 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         } = flags;
         let input_combination = combination;
         let application = Some(combination.into_ref().application());
+        let trace_task = (on_start.is_some() && kernel::host::trace_enabled())
+            .then(|| *combination.as_handle().as_bytes());
         let contents = self
             .get_tree(combination)
             .map_err(|_| ExecutionError::InvalidApplication)?;
@@ -1018,7 +1148,9 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
             kernel::memory::Admission::new(limit).map_err(ExecutionError::Admission)?
         });
         let mut owners: Vec<_> = owner.into_iter().collect();
-        let (function, combination, profiles, memory) = match self.callable_target(&contents)? {
+        let (function, combination, profiles, memory, resumed_from) = match self
+            .callable_target(&contents)?
+        {
             CallableTarget::Continuation(tag, payload) => {
                 let prepared = self.continuation(tag, payload, &mut owners, |memory| {
                     memory.enforce(!privileged);
@@ -1033,7 +1165,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     }
                     Ok(true)
                 })?;
-                let Some((mut function, address, author, memory)) = prepared else {
+                let Some((mut function, address, author, memory, resumed_from)) = prepared else {
                     return Ok(self.memory_failure(limit));
                 };
                 let reply = handles::insert(&mut function, address, contents[2]);
@@ -1047,6 +1179,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     author,
                     profiles,
                     memory,
+                    resumed_from,
                 )
             }
             CallableTarget::Runnable(tag, arguments) => {
@@ -1071,6 +1204,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     combination,
                     profiles,
                     memory,
+                    None,
                 )
             }
             CallableTarget::Error(tag) => {
@@ -1085,7 +1219,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                 .as_handle()
                 .same_encoding(input_combination.as_handle()))
             .then_some(combination);
-            on_start(origin, &admission);
+            on_start(origin, resumed_from, &admission);
         }
         self.resume(
             Invocation {
@@ -1093,6 +1227,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                 function,
                 combination,
                 application,
+                trace_task,
                 privileged,
                 pending: None,
                 profiles,
@@ -1204,7 +1339,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
         let (slots, rest) = changes.as_chunks::<4>();
         assert!(rest.is_empty());
         for slot in slots {
-            let address = handles::HANDLE_BASE + u32::from_le_bytes(*slot) as usize * HANDLE_SIZE;
+            let address = handles::descriptor(slot);
             let mut bytes = [0; HANDLE_SIZE];
             let owner = match handles::read(function, address, &mut bytes) {
                 0 => None,
@@ -1232,6 +1367,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
             function: mut f,
             combination,
             application,
+            trace_task,
             privileged,
             mut pending,
             profiles,
@@ -1241,12 +1377,19 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
             mut descriptors,
         } = invocation;
         let profile = self.profile.load(Ordering::Relaxed);
+        let mut execution_trace = trace::Execution::start();
         loop {
             let started = profile.then(kernel::tsc::read);
+            let active = execution_trace
+                .as_ref()
+                .map(|_| kernel::tsc::read().as_nanos() as u64);
             let value = match f.into_inner().force_with_memory(&mut memory) {
                 Ok(value) => value,
                 Err(_) => return self.allocation_failure(&memory),
             };
+            if let Some(active) = active {
+                execution_trace.as_mut().unwrap().add_active(active);
+            }
             self.record_force(started);
             let Value::Function(g) = value else {
                 return Err(ExecutionError::InvalidExecution(
@@ -1300,10 +1443,10 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                 0
             };
             f = match &*effect {
-                b"coordinate" | b"coordinate_handles" => {
-                    let callback = coordinator
-                        .as_mut()
-                        .expect("scheduler coordination requires scheduler mode");
+                b"coordinate" => {
+                    let Some(callback) = coordinator.as_mut().filter(|_| privileged) else {
+                        return Ok(self.trap(WASM_TRAP_UNREACHABLE));
+                    };
                     let Some(Value::Word(reply)) = args.pop_back() else {
                         panic!("missing coordination reply cell")
                     };
@@ -1318,20 +1461,12 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                             .map_err(|_| ExecutionError::InvalidApplication)?;
                         self.update_descriptors(&mut k, &changes, &mut descriptors)?;
                     }
-                    let arguments = if &*effect == b"coordinate_handles" {
-                        assert_eq!(bytes.len() % 8, 0);
-                        bytes
-                            .as_chunks::<8>()
-                            .0
-                            .iter()
-                            .map(|bytes| handles::resolve(&mut k, handles::reference(bytes)))
-                            .collect::<Vec<_>>()
-                    } else {
-                        let tree =
-                            Tree::try_from(handles::resolve(&mut k, unpack_reference(&bytes)))
-                                .expect("coordination arguments must be a Tree Object");
-                        self.get_tree(tree).unwrap().to_vec()
-                    };
+                    let (indices, rest) = bytes.as_chunks::<4>();
+                    assert!(rest.is_empty());
+                    let arguments = indices
+                        .iter()
+                        .map(|index| handles::resolve(&mut k, handles::descriptor(index)))
+                        .collect::<Vec<_>>();
                     let (status, result) = match callback(&name, &arguments) {
                         CoordinationAction::Resume(status, value) => (status, self.own(value)?),
                         CoordinationAction::ResumeOwned(status, value) => (status, value),
@@ -1407,6 +1542,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                                     function,
                                     combination,
                                     application,
+                                    trace_task,
                                     privileged,
                                     pending,
                                     profiles,
@@ -1462,7 +1598,15 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                             continue;
                         }
                     }
-                    pending = Some((effect, reply.read() as usize, value));
+                    pending = Some((effect, reply.read() as usize, Some(value)));
+                    k.apply(kernel::prelude::Null::new())
+                }
+                b"get_cc" => {
+                    assert!(pending.is_none(), "effect during capture preparation");
+                    let Some(Value::Word(reply)) = args.pop_back() else {
+                        panic!("missing reply cell")
+                    };
+                    pending = Some((effect, reply.read() as usize, None));
                     k.apply(kernel::prelude::Null::new())
                 }
                 b"capture" => {
@@ -1473,11 +1617,16 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     let Some(Value::Word(used)) = args.pop_back() else {
                         panic!("missing handle count")
                     };
+                    descriptors.truncate(handles::HANDLE_BASE + used.read() as usize);
 
                     memory.release(temporary);
                     let Some(Value::Word(_)) = args.pop_back() else {
                         panic!("missing capture allowance")
                     };
+                    let resumed = value.is_none().then(|| {
+                        k.inner_mut().arca_mut().unwrap().share_page_tables();
+                        k.clone()
+                    });
                     let Some(continuation) = self.capture(
                         continuation::Frame {
                             function: k,
@@ -1488,11 +1637,33 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                         },
                         &mut memory,
                         &*effect == b"eval",
+                        resumed.is_some(),
+                        if &*effect == b"return_cc" {
+                            application
+                        } else {
+                            None
+                        },
+                        trace_task,
                     )?
                     else {
                         return self.allocation_failure(&memory);
                     };
+                    let Some(value) = value else {
+                        let mut resumed = resumed.unwrap();
+                        let continuation = self.own(continuation.into())?;
+                        let address = descriptors.write(&mut resumed, reply, continuation);
+                        f = resumed.apply(pack_reference(address));
+                        continue;
+                    };
                     if &*effect == b"eval" {
+                        if kernel::host::trace_enabled() {
+                            kernel::host::os::report_scheduler_trace(
+                                common::protocol::control::EvaluationStatus::EvaluationRequested {
+                                    input: *value.as_bytes(),
+                                    application: *combination.as_handle().as_bytes(),
+                                },
+                            );
+                        }
                         let metadata = Blob::literal(&(memory.limit() as u64).to_le_bytes())
                             .unwrap()
                             .into();
@@ -1670,19 +1841,28 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                         let count = remaining
                             .min(source.len() - position)
                             .min(4096 - destination % 4096);
-                        let mappings = k.inner_mut().arca_mut().unwrap().mappings_mut();
-                        let base = destination & !4095;
-                        let Entry::RWPage(mut page) = mappings.unmap(base).unwrap() else {
-                            panic!("Blob read destination is not writable")
-                        };
-                        assert_eq!(page.len(), 4096);
-                        source.with_ref(|bytes| {
-                            assert_eq!(
-                                page.write(destination % 4096, &bytes[position..position + count]),
-                                count
-                            );
+                        let arca = k.inner_mut().arca_mut().unwrap();
+                        let written = source.with_ref(|bytes| {
+                            arca.write_unique(destination, &bytes[position..position + count])
                         });
-                        assert!(mappings.map(base, Entry::RWPage(page)).is_ok());
+                        if written != count {
+                            let mappings = arca.mappings_mut();
+                            let base = destination & !4095;
+                            let Entry::RWPage(mut page) = mappings.unmap(base).unwrap() else {
+                                panic!("Blob read destination is not writable")
+                            };
+                            assert_eq!(page.len(), 4096);
+                            source.with_ref(|bytes| {
+                                assert_eq!(
+                                    page.write(
+                                        destination % 4096,
+                                        &bytes[position..position + count]
+                                    ),
+                                    count
+                                );
+                            });
+                            assert!(mappings.map(base, Entry::RWPage(page)).is_ok());
+                        }
                         offset += count;
                         destination += count;
                         remaining -= count;
@@ -1751,7 +1931,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     let tree = Tree::try_from(handles::resolve(&mut k, unpack_reference(&source)))
                         .expect("expected Tree Object");
                     let offset = offset.read() as usize;
-                    let (cells, remainder) = destinations.as_chunks::<8>();
+                    let (cells, remainder) = destinations.as_chunks::<4>();
                     assert!(remainder.is_empty());
                     assert!(offset <= tree.len() && cells.len() <= tree.len() - offset);
                     let backing = match self.get_tree_backing(tree) {
@@ -1763,7 +1943,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     };
                     for (index, cell) in cells.iter().enumerate() {
                         let child = handles::read_backing(&backing, offset + index);
-                        handles::insert(&mut k, handles::reference(cell), child);
+                        handles::insert(&mut k, handles::descriptor(cell), child);
                     }
                     self.record_call_time(b"get_tree_element", started);
                     k.apply(kernel::prelude::Word::new(0))

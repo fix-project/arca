@@ -68,13 +68,14 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 static mut EXIT_CODE: u8 = 0;
 
 pub(crate) static NCORES: AtomicUsize = AtomicUsize::new(0);
+const CPU_ID_MASK: u32 = 0xffff;
 
 pub fn coreid() -> u32 {
     let mut id: u32 = 0;
     unsafe {
         core::arch::x86_64::__rdtscp(&mut id);
     }
-    id
+    id & CPU_ID_MASK
 }
 
 pub fn ncores() -> usize {

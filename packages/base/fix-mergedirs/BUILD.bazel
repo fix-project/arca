@@ -1,0 +1,7 @@
+load("//packages/base:defs.bzl", "fix_package")
+
+fix_package(
+    name = "fix-mergedirs",
+    kind = "fix",
+    programs = {"//programs/flatware/merge:merge": "program"},
+)

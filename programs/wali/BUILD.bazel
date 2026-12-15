@@ -1,0 +1,9 @@
+load("//packages/base:defs.bzl", "fix_package")
+
+fix_package(
+    name = "wali",
+    kind = "fix",
+    data = {"//flatware:wali_adapter": "wali_adapter.wasm"},
+    values = {"compiler": '@label("compile")'},
+    install_label = "wali",
+)

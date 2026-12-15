@@ -91,6 +91,7 @@ SECTIONS {
   __heap_start = ALIGN(__stack_top, 2M);
   ASSERT(__stack_top - ORIGIN(memory) < 0x80000000,
          "Fix small-PIC image exceeds the 2 GiB static address span")
-  __heap_end = ORIGIN(memory) + LENGTH(memory);
+  /* The shell does not allocate from a heap. */
+  __heap_end = __heap_start;
 
 }

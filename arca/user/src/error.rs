@@ -17,6 +17,13 @@ pub fn log_int(s: &str, x: u64) {
     }
 }
 
+pub fn trace(message: impl AsRef<[u8]>) {
+    let message = message.as_ref();
+    unsafe {
+        arca_debug_trace(message.as_ptr(), message.len(), ARCA_TRACE_USER.into());
+    }
+}
+
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     let mut buf: Buffer<1024> = Buffer::new();

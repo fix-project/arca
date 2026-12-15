@@ -1,0 +1,31 @@
+directory = (0u64 3u8 1u64 0u64 0u64 0u64 0u64 493u64)
+executable = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 493u64)
+regular = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 420u64)
+symlink = (0u64 7u8 1u64 7u64 0u64 0u64 0u64 511u64)
+command = (0u64 @compile("wali_adapter.wasm") @label("compile"))
+tools = ("/bin" directory (("busybox" executable @file("busybox_guest.wasm"))
+                          ("cat" symlink "busybox") ("install" symlink "busybox")
+                          ("ld.wasm" executable @file("ld_guest.wasm"))
+                          ("mkdir" symlink "busybox") ("sh" symlink "busybox")
+                          ("stat" symlink "busybox")) 1u8)
+libs = ("/lib" directory (("wali" regular @file("wali.wasm"))
+                          ("flatware_vfork" regular @file("flatware_vfork.wasm"))) 1u8)
+stdin = ("stdin" () "")
+stdout = ("stdout" () "")
+stderr = ("stderr" () "")
+source = ("/source" directory (("data" regular "payload\n")) 1u8)
+installed = *#(134217728u64 command ("wali" "/bin/sh" "-ec" "
+umask 027
+/bin/install /source/data /work/default
+/bin/install -m 0640 /source/data /work/explicit
+/bin/mkdir /work/sub
+echo created > /work/ordinary") ()
+  (stdin stdout stderr tools libs source ("/work" directory ())) 0u64 0u64)
+work = *[*[installed 0u64] 6u64]
+checked = *#(134217728u64 command ("wali" "/bin/sh" "-ec" "
+/bin/stat -c '%a' /work/default /work/explicit /work/sub /work/ordinary
+/bin/cat /work/default /work/explicit /work/ordinary") ()
+  (stdin stdout stderr tools libs work) 0u64 0u64)
+output = *[*[checked 0u64] 1u64]
+*#(268435456u64 $check_result_native (*[installed 1u64] *[checked 1u64] *[output 2u64])
+  (0u32 0u32 "755\n640\n750\n640\npayload\npayload\ncreated\n"))

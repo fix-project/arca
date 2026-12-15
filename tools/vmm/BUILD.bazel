@@ -2,6 +2,11 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
+TRACE_FEATURES = select({
+    "//build:no_tracing": [],
+    "//conditions:default": ["tracing"],
+})
+
 rust_library(
     name = "lib",
     srcs = glob(
@@ -9,6 +14,7 @@ rust_library(
         exclude = ["src/main.rs"],
     ),
     crate_name = "vmm",
+    crate_features = TRACE_FEATURES,
     deps = [
         "//arca/api",
         "//lib/common",
@@ -17,6 +23,7 @@ rust_library(
         "@crates//:clap",
         "@crates//:elf",
         "@crates//:env_logger",
+        "@crates//:hex",
         "@crates//:kvm-bindings",
         "@crates//:kvm-ioctls",
         "@crates//:libc",
@@ -28,7 +35,20 @@ rust_library(
         "@crates//:serde",
         "@crates//:vmm-sys-util",
         "@crates//:ureq",
-    ],
+    ] + select({
+        "//build:no_tracing": [],
+        "//conditions:default": [
+            "@crates//:tracing",
+            "@crates//:tracing-subscriber",
+            "@crates//:tracing-timing",
+            "@crates//:tracing-opentelemetry",
+            "@crates//:opentelemetry-appender-tracing",
+            "@crates//:opentelemetry",
+            "@crates//:opentelemetry_sdk",
+            "@crates//:opentelemetry-proto",
+            "@crates//:serde_json",
+        ],
+    }),
 )
 
 rust_binary(
@@ -47,4 +67,6 @@ rust_test(
     name = "tests",
     timeout = "short",
     crate = ":lib",
+    crate_features = TRACE_FEATURES,
+    deps = ["@crates//:serde_json"],
 )

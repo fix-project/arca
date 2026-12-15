@@ -16,7 +16,7 @@ struct Recompute<'a> {
 }
 impl Scheduler for Recompute<'_> {
     /// Resolve eval using this scheduler's evaluation and placement choices.
-    async fn eval(&self, input: &Value) -> Result<Value, Error> {
+    async fn eval(&self, input: &Value) -> Result<collector::Coupon, Error> {
         let node = Node::eval(input)?;
         if self.graph.current().is_some_and(|parent| parent.is_eval()) {
             return self.graph.defer(&node).await;
@@ -29,21 +29,21 @@ impl Scheduler for Recompute<'_> {
             .await
     }
     /// Resolve think using this scheduler's evaluation and placement choices.
-    async fn think(&self, input: &Value) -> Result<Value, Error> {
+    async fn think(&self, input: &Value) -> Result<collector::Coupon, Error> {
         let node = Node::think(input)?;
         self.graph
             .evaluate(&node, collector::think(self, input, &mut |_| Ok(())))
             .await
     }
     /// Resolve force using this scheduler's evaluation and placement choices.
-    async fn force(&self, input: &Value) -> Result<Value, Error> {
+    async fn force(&self, input: &Value) -> Result<collector::Coupon, Error> {
         let node = Node::force(input)?;
         self.graph
             .evaluate(&node, collector::force(self, input, &mut |_| Ok(())))
             .await
     }
     /// Resolve apply using this scheduler's evaluation and placement choices.
-    async fn apply(&self, input: Value) -> Result<Value, Error> {
+    async fn apply(&self, input: Value) -> Result<collector::Coupon, Error> {
         let node = Node::apply(&input)?;
         if self.graph.current().is_some() {
             return self.graph.defer(&node).await;
@@ -53,7 +53,7 @@ impl Scheduler for Recompute<'_> {
             .await
     }
     /// Resolve select using this scheduler's evaluation and placement choices.
-    async fn select(&self, input: &Value) -> Result<Value, Error> {
+    async fn select(&self, input: &Value) -> Result<collector::Coupon, Error> {
         let node = Node::select(input)?;
         if self.graph.current().is_some() {
             return self.graph.defer(&node).await;

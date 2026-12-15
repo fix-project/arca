@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 pub mod topology;
 
 pub type Name = [u8; 32];
-pub const VERSION: u32 = 21;
+pub const VERSION: u32 = 22;
 pub const MAX_MESSAGE_SIZE: usize = 512 << 20;
 
 pub fn encode_labels(labels: &[(String, Name)]) -> Result<Vec<u8>, postcard::Error> {
@@ -212,6 +212,7 @@ pub struct Information {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Inventory {
+    pub hostname: String,
     pub data: Vec<Name>,
     pub results: Vec<Task>,
 }

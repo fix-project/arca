@@ -9,11 +9,8 @@ use std::io::Write;
 
 fn main() {
     progress::enable();
-    if std::env::args().any(|arg| arg == "--trace") {
-        progress::trace(true);
-    }
     progress::summarize(true);
-    let evaluation = Progress::advised("Evaluate named batch");
+    let evaluation = Progress::advised();
     for (location, elapsed_ns, completed) in [
         ("relay!large", 20, 2),
         ("large", 30, 3),
@@ -47,8 +44,10 @@ fn main() {
         ..EvaluationTask::default()
     };
     progress::evaluation_step(EvaluationStep {
+        cause: None,
         node: None,
         sequence: 0,
+        parents: Vec::new(),
         location: Vec::new(),
         task: task.clone(),
         phase: EvaluationPhase::Started,
@@ -56,8 +55,10 @@ fn main() {
     let mut diagnostic = Stderr::default();
     write!(diagnostic, "unnamed diagnostic\n").unwrap();
     progress::evaluation_step(EvaluationStep {
+        cause: None,
         node: None,
         sequence: 1,
+        parents: Vec::new(),
         location: Vec::new(),
         task,
         phase: EvaluationPhase::Finished {
@@ -66,6 +67,6 @@ fn main() {
             bytes: Some(1 << 20),
         },
     });
-    evaluation.finish();
+    drop(evaluation);
     println!("result");
 }

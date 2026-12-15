@@ -1,0 +1,2 @@
+@script("recipe.fix" $0 @file("build.sh")
+  (("usr/bin/ffmpeg" "ref" 493u64)) @file("configuration"))

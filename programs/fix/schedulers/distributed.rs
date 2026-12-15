@@ -2,7 +2,9 @@ use crate::parallel::Parallel;
 use core::cell::RefCell;
 use fixscheduler::executor::Graph;
 use fixscheduler::executor::graph::Node;
-use fixscheduler::{executor::Scheduler, remote::Cluster, shell::Value, storage};
+use fixscheduler::{
+    collector::Coupon, executor::Scheduler, remote::Cluster, shell::Value, storage,
+};
 use fixwasm::Error;
 
 pub struct Distributed<'a> {
@@ -17,7 +19,7 @@ impl Scheduler for Distributed<'_> {
     }
 
     /// Delegate top-level Eval to a remote; use Parallel for local dependencies.
-    async fn eval(&self, input: &Value) -> Result<Value, Error> {
+    async fn eval(&self, input: &Value) -> Result<Coupon, Error> {
         let node = Node::eval(input)?;
         if self.graph.current().is_none() {
             self.schedule(&node).await
@@ -26,7 +28,7 @@ impl Scheduler for Distributed<'_> {
         }
     }
     /// Delegate top-level Think to a remote; use Parallel for local dependencies.
-    async fn think(&self, input: &Value) -> Result<Value, Error> {
+    async fn think(&self, input: &Value) -> Result<Coupon, Error> {
         let node = Node::think(input)?;
         if self.graph.current().is_none() {
             self.schedule(&node).await
@@ -35,15 +37,15 @@ impl Scheduler for Distributed<'_> {
         }
     }
     /// Use Parallel for local force work.
-    async fn force(&self, input: &Value) -> Result<Value, Error> {
+    async fn force(&self, input: &Value) -> Result<Coupon, Error> {
         self.parallel.force(input).await
     }
     /// Use Parallel for local apply work.
-    async fn apply(&self, input: Value) -> Result<Value, Error> {
+    async fn apply(&self, input: Value) -> Result<Coupon, Error> {
         self.parallel.apply(input).await
     }
     /// Use Parallel for local select work.
-    async fn select(&self, input: &Value) -> Result<Value, Error> {
+    async fn select(&self, input: &Value) -> Result<Coupon, Error> {
         self.parallel.select(input).await
     }
 
@@ -56,7 +58,7 @@ impl Scheduler for Distributed<'_> {
 impl<'a> Distributed<'a> {
     /// Delegate Eval and Think requests to the first reachable remote.
     /// Delegation failure is fatal; other requests remain local.
-    async fn schedule(&self, request: &Node) -> Result<Value, Error> {
+    async fn schedule(&self, request: &Node) -> Result<Coupon, Error> {
         let existing = self.cluster.borrow().clone();
         let cluster = if let Some(cluster) = existing {
             cluster
@@ -93,7 +95,7 @@ impl<'a> Distributed<'a> {
             .unwrap_or_else(|error| panic!("remote execution failed: {error:?}"))
             .expect("remote worker is unavailable");
         storage::cache(&coupon)?;
-        Ok(coupon)
+        Ok(coupon.into())
     }
 }
 

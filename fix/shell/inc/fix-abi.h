@@ -7,12 +7,12 @@ _Noreturn void w2c_fix_exit(struct w2c_fix *, uint32_t);
 void w2c_fix_advise(struct w2c_fix *, uint32_t, uint32_t, uint32_t, uint32_t,
                     uint32_t);
 uint32_t w2c_fix_coordinate(struct w2c_fix *, uint32_t, uint32_t, uint32_t,
-                            uint32_t);
-uint32_t w2c_fix_coordinate_handles(struct w2c_fix *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+                            uint32_t, uint32_t);
 uint32_t w2c_fix_get_type(struct w2c_fix *, uint32_t);
 void w2c_fix_close(struct w2c_fix *, uint32_t);
 uint32_t w2c_fix_create_blob(struct w2c_fix *, uint32_t, uint32_t);
-uint32_t w2c_fix_create_blob_from_range(struct w2c_fix *, uint32_t, uint32_t);
+uint32_t w2c_fix_create_blob_from_range(struct w2c_fix *, uint32_t, uint32_t,
+                                        uint32_t);
 uint32_t w2c_fix_attach_blob(struct w2c_fix *, uint32_t, uint32_t);
 uint32_t w2c_fix_access_blob(struct w2c_fix *, uint32_t, uint32_t, uint32_t,
                              uint32_t);
@@ -33,6 +33,7 @@ uint32_t w2c_fix_create_strict_encode(struct w2c_fix *, uint32_t);
 uint32_t w2c_fix_create_shallow_encode(struct w2c_fix *, uint32_t);
 uint32_t w2c_fix_get_encode_type(struct w2c_fix *, uint32_t);
 uint32_t w2c_fix_call_cc(struct w2c_fix *, uint32_t);
+uint32_t w2c_fix_get_cc(struct w2c_fix *);
 uint32_t w2c_fix_return_cc(struct w2c_fix *, uint32_t);
 uint32_t w2c_fix_eval(struct w2c_fix *, uint32_t);
 uint32_t w2c_fix_clone(struct w2c_fix *, uint32_t);
@@ -42,6 +43,7 @@ uint32_t w2c_fix_get_thunk_type(struct w2c_fix *, uint32_t);
 uint32_t w2c_fix_unsound_handle_bytes(struct w2c_fix *, uint32_t);
 void w2c_fix_read_handle_bytes(struct w2c_fix *, uint32_t, uint32_t);
 uint32_t w2c_fix_same_handle_bytes(struct w2c_fix *, uint32_t, uint32_t);
+uint64_t w2c_fix_clock(struct w2c_fix *);
 uint32_t w2c_fix_create_tag_unchecked(struct w2c_fix *, uint32_t);
 uint32_t w2c_fix_create_blob_i32(struct w2c_fix *, uint32_t);
 uint32_t w2c_fix_create_blob_i64(struct w2c_fix *, uint64_t);

@@ -9,7 +9,7 @@ use core::{
     cell::RefCell,
     task::{Context, Poll, Waker},
 };
-use fixscheduler::collector::{self, Exchange};
+use fixscheduler::collector::{self, Coupon, Exchange};
 use fixscheduler::executor::Graph;
 use fixscheduler::executor::graph::Node;
 use fixscheduler::{
@@ -28,6 +28,7 @@ enum Retention {
 
 #[derive(Default)]
 struct CanonicalizationHints {
+    observe_advice: Option<fn(&Advice)>,
     retention: RefCell<BTreeMap<[u8; 32], Retention>>,
     durable_applies: RefCell<DurableApplies>,
 }
@@ -159,6 +160,9 @@ impl CouponPolicy for CanonicalizationHints {
     }
 
     fn on_advice(&self, advice: &Advice) -> Result<(), Error> {
+        if let Some(observe) = self.observe_advice {
+            observe(advice);
+        }
         if !advice.key_is(fixwasm::advice::CANONICALIZE)? {
             return Ok(());
         }
@@ -200,20 +204,22 @@ impl CouponPolicy for CanonicalizationHints {
         Ok(())
     }
 
-    fn retain(&self, coupon: &Value) -> Result<(), Error> {
-        let claim = collector::claim(coupon)?;
-        if matches!(child(&claim, 0)?.read_u64()?, 1 | 2) {
-            let key = self.retention_key(&child(&claim, 1)?)?;
-            let mut hints = self.retention.borrow_mut();
-            match hints
-                .entry(key)
-                .or_insert_with(|| Retention::Pending(Vec::new()))
-            {
-                Retention::Requested(public_input) => return self.persist(coupon, public_input),
-                Retention::Pending(coupons) => coupons.push(coupon.clone()),
-            }
+    fn retain(&self, operation: u64, input: &Value, coupon: &Coupon) -> Result<(), Error> {
+        if !onepass::saved(operation, input)? {
+            return Ok(());
         }
-        storage::cache(coupon).map(drop)
+        let key = self.retention_key(input)?;
+        let coupon = coupon.force()?;
+        let mut hints = self.retention.borrow_mut();
+        match hints
+            .entry(key)
+            .or_insert_with(|| Retention::Pending(Vec::new()))
+        {
+            Retention::Requested(public_input) => return self.persist(&coupon, public_input),
+            Retention::Pending(coupons) => coupons.push(coupon.clone()),
+        }
+        drop(hints);
+        storage::cache(&coupon).map(drop)
     }
 }
 
@@ -240,23 +246,23 @@ impl Scheduler for Hint<'_> {
     }
 
     /// Resolve eval using this scheduler's evaluation and placement choices.
-    async fn eval(&self, input: &Value) -> Result<Value, Error> {
+    async fn eval(&self, input: &Value) -> Result<Coupon, Error> {
         self.evaluate(&Node::eval(input)?).await
     }
 
-    async fn think(&self, input: &Value) -> Result<Value, Error> {
+    async fn think(&self, input: &Value) -> Result<Coupon, Error> {
         self.evaluate(&Node::think(input)?).await
     }
 
-    async fn force(&self, input: &Value) -> Result<Value, Error> {
+    async fn force(&self, input: &Value) -> Result<Coupon, Error> {
         self.evaluate(&Node::force(input)?).await
     }
 
-    async fn apply(&self, input: Value) -> Result<Value, Error> {
+    async fn apply(&self, input: Value) -> Result<Coupon, Error> {
         self.evaluate(&Node::apply(&input)?).await
     }
 
-    async fn select(&self, input: &Value) -> Result<Value, Error> {
+    async fn select(&self, input: &Value) -> Result<Coupon, Error> {
         self.evaluate(&Node::select(input)?).await
     }
 
@@ -458,7 +464,7 @@ pub fn spread_independent(
 }
 
 impl Hint<'_> {
-    async fn evaluate(&self, node: &Node) -> Result<Value, Error> {
+    async fn evaluate(&self, node: &Node) -> Result<Coupon, Error> {
         if self.graph.current().is_none() {
             let result = self
                 .onepass
@@ -466,7 +472,10 @@ impl Hint<'_> {
                     node,
                     || self.compute(node),
                     self.placement,
-                    |_, coupon| self.onepass.retain(coupon),
+                    |request, coupon| {
+                        self.onepass
+                            .retain(request.code(), request.input(), &coupon.clone().into())
+                    },
                 )
                 .await?;
             self.onepass.drain_durable_applies().await?;
@@ -476,14 +485,14 @@ impl Hint<'_> {
         }
     }
 
-    async fn compute(&self, node: &Node) -> Result<Value, Error> {
+    async fn compute(&self, node: &Node) -> Result<Coupon, Error> {
         let discover = self.discovering();
         let measurement = match self.memoize_by_rate {
             Some(memoize) if !discover => Some((memoize, worker::monotonic_nanos()?)),
             _ => None,
         };
         let input = node.input();
-        let retain = &mut |coupon: &fixwasm::backend::Tree| self.onepass.retain(coupon);
+        let retain = &mut |_: &Coupon| Ok(());
         let coupon = match node.code() {
             1 => Parallel::eval_using(self, input, retain).await,
             2 => collector::apply(self, input, retain).await,
@@ -493,15 +502,16 @@ impl Hint<'_> {
             _ => unreachable!(),
         }?;
         if !discover {
+            self.onepass.retain(node.code(), input, &coupon)?;
             let persist = match measurement {
                 Some((memoize, start)) => {
                     let elapsed = worker::monotonic_nanos()?.saturating_sub(start);
-                    memoize(storage::byte_size(&collector::result(&coupon)?)?, elapsed)
+                    memoize(storage::byte_size(&coupon.result()?)?, elapsed)
                 }
                 None => false,
             };
             if persist {
-                match storage::persist_hint(&coupon) {
+                match storage::persist_hint(&coupon.force()?) {
                     Ok(_) | Err(Error::OutOfBounds) => {}
                     Err(error) => return Err(error),
                 }
@@ -519,17 +529,21 @@ pub fn run_with(
     combination: &fixwasm::Handle<fixwasm::Object<fixwasm::Tree>>,
     memoize_by_rate: Option<fn(u64, u64) -> bool>,
 ) -> Result<Value, Error> {
-    run_with_placement(combination, memoize_by_rate, assign)
+    run_with_placement(combination, memoize_by_rate, assign, None)
 }
 
 pub fn run_with_placement(
     combination: &fixwasm::Handle<fixwasm::Object<fixwasm::Tree>>,
     memoize_by_rate: Option<fn(u64, u64) -> bool>,
     placement: Placement,
+    observe_advice: Option<fn(&Advice)>,
 ) -> Result<Value, Error> {
     let graph = Graph::default();
     let io = fixscheduler::io::Io;
-    let hints = CanonicalizationHints::default();
+    let hints = CanonicalizationHints {
+        observe_advice,
+        ..Default::default()
+    };
     let policy = Hint {
         graph: &graph,
         onepass: onepass::OnePass::new(

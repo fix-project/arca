@@ -96,6 +96,16 @@ impl Table {
         }
     }
 
+    /// Writes into memory this table owns alone, stopping where it would change a mapping.
+    pub fn write_unique(&mut self, offset: usize, bytes: &[u8]) -> usize {
+        match self {
+            Table::Table2MB(CowPage::Unique(table)) => table.write_unique(offset, bytes),
+            Table::Table1GB(CowPage::Unique(table)) => table.write_unique(offset, bytes),
+            Table::Table512GB(CowPage::Unique(table)) => table.write_unique(offset, bytes),
+            _ => 0,
+        }
+    }
+
     pub fn set(&mut self, index: usize, entry: Entry) -> Result<Entry, Entry> {
         Ok(match self {
             Table::Table2MB(table) => table.entry_mut(index).replace(entry.try_into()?).into(),

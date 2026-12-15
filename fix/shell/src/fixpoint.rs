@@ -1,3 +1,4 @@
+use crate::continuation::{Operation, operation};
 use core::ffi::c_void;
 
 use crate::handles::{self, Reference};
@@ -8,22 +9,31 @@ use crate::shell;
 pub struct w2c_fix(());
 
 pub extern "C" fn w2c_fix_effect(_: *mut w2c_fix, result: Reference, combination: Reference) {
-    crate::continuation::transfer(result, "effect", combination)
+    crate::continuation::transfer(result, Operation::Effect, combination)
 }
 
-pub(crate) fn memory_bytes(offset: u32, length: u32) -> alloc::vec::Vec<u8> {
-    unsafe {
-        let memory = crate::rt::MEMORIES[0];
-        assert!(!memory.is_null(), "memory 0 does not exist");
-        assert!(offset as u64 + length as u64 <= (*memory).size);
-        let mut bytes = alloc::vec![0; length as usize];
-        crate::rt::copy_guest_bytes(
-            (*memory).data as usize + offset as usize,
-            bytes.as_mut_ptr() as usize,
-            bytes.len(),
-        );
-        bytes
+fn is_utf8(mut address: usize, mut length: usize) -> bool {
+    let mut buffer = [0u8; 256];
+    let mut carried = 0;
+    while length != 0 {
+        let count = length.min(buffer.len() - carried);
+        unsafe {
+            crate::rt::copy_guest_bytes(address, buffer[carried..].as_mut_ptr() as usize, count)
+        };
+        address += count;
+        length -= count;
+        let filled = carried + count;
+        carried = match core::str::from_utf8(&buffer[..filled]) {
+            Ok(_) => 0,
+            Err(error) if error.error_len().is_none() && length != 0 => {
+                let valid = error.valid_up_to();
+                buffer.copy_within(valid..filled, 0);
+                filled - valid
+            }
+            Err(_) => return false,
+        };
     }
+    carried == 0
 }
 
 pub unsafe extern "C" fn w2c_fix_advise(
@@ -41,26 +51,36 @@ pub unsafe extern "C" fn w2c_fix_advise(
                 .saturating_add(fixhandle::accounting::allocation(payload_length as usize)),
         )
     });
-    let key = memory_bytes(key, key_length);
-    let payload = memory_bytes(payload, payload_length);
-    assert!(core::str::from_utf8(&key).is_ok());
-    crate::continuation::advise(value, &key, &payload);
+    let key = (
+        crate::abi::memory_range(0, key, key_length as usize, false),
+        key_length as usize,
+    );
+    let payload = (
+        crate::abi::memory_range(0, payload, payload_length as usize, false),
+        payload_length as usize,
+    );
+    assert!(is_utf8(key.0, key.1));
+    crate::continuation::advise(value, key, payload);
 }
 
 pub extern "C" fn w2c_fix_eval(_: *mut w2c_fix, result: Reference, value: Reference) {
     if unsafe { shell::fixpoint_is_value(value) } {
         unsafe { handles::transform(result, value, 0) };
     } else {
-        crate::continuation::transfer(result, "eval", value);
+        crate::continuation::transfer(result, Operation::Eval, value);
     }
 }
 
 pub extern "C" fn w2c_fix_return_cc(_: *mut w2c_fix, result: Reference, request: Reference) {
-    crate::continuation::transfer(result, "return_cc", request)
+    crate::continuation::transfer(result, Operation::ReturnCc, request)
+}
+
+pub extern "C" fn w2c_fix_get_cc(_: *mut w2c_fix, result: Reference) {
+    crate::continuation::get(result)
 }
 
 pub extern "C" fn w2c_fix_call_cc(_: *mut w2c_fix, result: Reference, callable: Reference) {
-    crate::continuation::transfer(result, "call_cc", callable)
+    crate::continuation::transfer(result, Operation::CallCc, callable)
 }
 
 pub unsafe extern "C" fn w2c_fix_read_blob(
@@ -114,8 +134,8 @@ pub unsafe extern "C" fn w2c_fix_read_blob(
                 .saturating_add(fixhandle::accounting::allocation(length)),
         )
     });
-    let count: Word<Runtime> = crate::continuation::operation("read_blob")
-        .blob(&crate::handles::bytes(handle))
+    let count: Word<Runtime> = operation(Operation::ReadBlob)
+        .reference(handle)
         .word(offset as u64)
         .word(destination as u64)
         .word(length as u64)
@@ -168,8 +188,8 @@ pub extern "C" fn w2c_fix_get_tree_element(
     }
     crate::continuation::receive(
         result,
-        crate::continuation::operation("get_tree_element")
-            .blob(&crate::handles::bytes(handle))
+        operation(Operation::GetTreeElement)
+            .reference(handle)
             .word(index as u64),
     )
 }
@@ -222,7 +242,7 @@ pub extern "C" fn w2c_fix_create_tag_unchecked(
 ) {
     use arca::{Blob, Word};
     use user::Runtime;
-    let allowed: Word<Runtime> = crate::continuation::operation("is_trusted_tagger")
+    let allowed: Word<Runtime> = operation(Operation::IsTrustedTagger)
         .call_with_current_continuation()
         .try_into()
         .expect("expected tagger permission");
@@ -236,7 +256,7 @@ pub extern "C" fn w2c_fix_create_tag_unchecked(
     crate::locals::lift(&[tree]);
     crate::continuation::receive(
         result,
-        crate::continuation::operation("create_tag_unchecked").blob(&crate::handles::bytes(tree)),
+        operation(Operation::CreateTagUnchecked).reference(tree),
     )
 }
 
@@ -267,7 +287,8 @@ pub unsafe extern "C" fn w2c_fix_create_blob(
         let memory = crate::rt::MEMORIES[memory_index as usize];
         assert!(!memory.is_null(), "memory does not exist");
         assert!(length as u64 <= (*memory).size);
-        shell::create_blob_from_memory(result, (*memory).data, length as usize, false)
+        shell::create_blob_from_memory(result, (*memory).data, length as usize, false);
+        w2c_fix_detach_blob(fixpoint, memory_index, 0);
     }
 }
 
@@ -339,6 +360,11 @@ pub unsafe extern "C" fn w2c_fix_read_handle_bytes(
             0,
         );
     }
+}
+
+pub extern "C" fn w2c_fix_clock(_: *mut w2c_fix) -> u64 {
+    shell::require_privilege();
+    unsafe { core::arch::x86_64::_rdtsc() }
 }
 
 pub extern "C" fn w2c_fix_same_handle_bytes(

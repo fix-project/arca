@@ -18,13 +18,16 @@ def fix_wat_program(name):
         artifact_visibility = ["//visibility:public"],
     )
 
-def fix_rust_program(name, alloc = False, importers = False, memories = 3, tables = None, artifact_visibility = ["//tests/fix:__pkg__"], deps = [], src = None, srcs = [], argument_modules = [], rustc_flags = []):
+def fix_rust_program(name, alloc = False, importers = False, privileged = False, memories = 3, tables = None, artifact_visibility = ["//tests/fix:__pkg__"], deps = [], src = None, srcs = [], argument_modules = [], rustc_flags = []):
     """Build a Rust procedure using the Fix SDK, a native Fix ELF, and a Fix runtime launcher."""
-    sdk = "//fix/sdk"
+    sdk = "sdk"
     if importers:
-        sdk = "//fix/sdk:sdk_import"
+        sdk = "sdk_import"
     elif alloc:
-        sdk = "//fix/sdk:sdk_alloc"
+        sdk = "sdk_alloc"
+    if privileged:
+        sdk += "_privileged"
+    sdk = "//fix/sdk:" + sdk
     rust_shared_library(
         name = name + "_wasm",
         visibility = ["//tests:__pkg__"],

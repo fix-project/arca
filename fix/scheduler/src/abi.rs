@@ -13,7 +13,7 @@ pub(crate) fn coordinate(name: &[u8], arguments: &[Value]) -> Result<(u64, Value
         .collect::<alloc::vec::Vec<_>>();
     let mut status = 0u64;
     let value = unsafe {
-        Handle::from_raw(fixwasm::ffi::coordinate_handles(
+        Handle::from_raw(fixwasm::ffi::coordinate(
             name.as_ptr() as u32,
             name.len().try_into()?,
             arguments.as_ptr() as u32,

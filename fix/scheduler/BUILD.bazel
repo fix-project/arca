@@ -9,7 +9,7 @@ rust_library(
     crate_name = "fixscheduler",
     edition = "2024",
     srcs = glob(["src/**/*.rs"]),
-    deps = ["//fix/handle", "//fix/sdk:sdk_import", "//fix/remote:transport", "//fix/remote:protocol", "@crates//:embedded-io", "@crates//:postcard", "@crates//:spin"],
+    deps = ["//fix/handle", "//fix/sdk:sdk_import_privileged", "//fix/remote:transport", "//fix/remote:protocol", "@crates//:embedded-io", "@crates//:postcard", "@crates//:spin"],
     target_compatible_with = ["@platforms//cpu:wasm32"],
 )
 
@@ -17,12 +17,13 @@ rust_test(
     name = "distributed_test",
     srcs = ["tests/distributed.rs"],
     edition = "2024",
-    deps = ["//fix/handle", "//fix/repository", "//fix/remote", "//fix/remote:testing", "//fix/certificates", "//lib/common", "//tools/vmm:lib", "@crates//:hex"],
-    data = ["//programs/fix/schedulers:parallel_elf", "//programs/fix/schedulers:distributed_elf", "//programs/fix/schedulers:serial_elf", "//programs/fix/schedulers:onepass_elf", "//programs/fix/schedulers:hint_elf", "//programs/fix/schedulers:advisor_elf", "//bootstrap:seed_tool", "//fix/cli:fix", "//programs/fix:compile_elf", "//programs/fix:addblob_elf", "//tests/fix:continuation_native", ":fanout_elf", ":work_elf"],
+    deps = ["//fix/handle", "//fix/repository", "//fix/remote", "//fix/remote:testing", "//fix/certificates", "//lib/common", "//tools/vmm:lib", "@crates//:hex", "@crates//:serde_json"],
+    data = ["//programs/fix/schedulers:parallel_elf", "//programs/fix/schedulers:distributed_elf", "//programs/fix/schedulers:serial_elf", "//programs/fix/schedulers:onepass_elf", "//programs/fix/schedulers:hint_elf", "//programs/fix/schedulers:wali_scheduler_elf", "//programs/fix/schedulers:advisor_elf", "//bootstrap:seed_tool", "//fix/cli:fix", "//programs/fix:compile_elf", "//programs/fix:addblob_elf", "//tests/fix:continuation_native", ":fanout_elf", ":work_elf"],
     rustc_env = {
         "DISTRIBUTED": "$(rootpath //programs/fix/schedulers:distributed_elf)",
         "ONEPASS": "$(rootpath //programs/fix/schedulers:onepass_elf)",
         "HINT": "$(rootpath //programs/fix/schedulers:hint_elf)",
+        "WALI_SCHEDULER": "$(rootpath //programs/fix/schedulers:wali_scheduler_elf)",
         "ADVISOR": "$(rootpath //programs/fix/schedulers:advisor_elf)",
         "SERIAL": "$(rootpath //programs/fix/schedulers:serial_elf)",
         "PARALLEL": "$(rootpath //programs/fix/schedulers:parallel_elf)",
@@ -73,6 +74,7 @@ fix_rust_program(
     src = "tests/recovery.rs",
     deps = [":sdk"],
     importers = True,
+    privileged = True,
     memories = 4,
     rustc_flags = ["-Clink-arg=-zstack-size=8388608"],
 )
@@ -106,6 +108,7 @@ fix_rust_program(
     name = "evict_run",
     src = "tests/evict_run.rs",
     importers = True,
+    privileged = True,
     artifact_visibility = ["//fix/runtime:__pkg__"],
     deps = [":sdk"],
 )

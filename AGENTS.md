@@ -37,7 +37,14 @@ the code itself does that.
 
 Tests should cover desired functionality. Tests should not test for the absence
 of prior functionality which was removed. Tests should be non-trivial. Prefer
-integration tests to unit tests.
+integration tests to unit tests. Tests should reflect documented contracts, not
+internal implementation details. As a rule of thumb, any implementation that
+matches the documented API contract should pass tests, regardless of how it's
+implemented.
+
+Your sandbox may not expose `/dev/kvm`. If it doesn't, request permission to
+run tests outside the sandbox. "It builds" is not sufficient evidence that a
+change is correct.
 
 ## Debugging
 
@@ -52,6 +59,12 @@ Put deviations or errors in a file `/ERRATA.md`.
 
 Do not introduce new dependencies or environment assumptions without explicit
 request or approval of a human.
+
+Do not introduce new abstractions unnecessarily. Reuse the core abstractions
+(documented in `docs`) where possible; they were expressly designed to be
+general and should serve most use cases already.  If they are not sufficient,
+clarify to the user what abstractions you intend to add and why they cannot be
+represented in the existing system.
 
 Do not add special-case behavior.
 

@@ -1,7 +1,7 @@
 extern crate alloc;
 use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, string::String};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use crate::buffer::Region;
@@ -173,6 +173,9 @@ pub struct EvaluationCounters {
     pub busy: AtomicU64,
     pub queued: AtomicU64,
     pub reserved_used: AtomicU64,
+    pub trace_arca_intervals: AtomicU64,
+    pub trace_arca_ns: AtomicU64,
+    pub trace_fix_ns: AtomicU64,
     reserved: AtomicU64,
     unreserved_used: AtomicU64,
     revision: AtomicU64,
@@ -216,6 +219,8 @@ pub struct EvaluationStep {
     pub location: Vec<String>,
     pub task: EvaluationTask,
     pub phase: EvaluationPhase,
+    pub cause: Option<EvaluationIdentity>,
+    pub parents: Vec<EvaluationIdentity>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -234,6 +239,12 @@ pub enum EvaluationPhase {
     Memory(EvaluationMemory),
     ScheduleStarted {
         root: Option<([u8; 32], EvaluationOperation)>,
+        command: Option<(super::session::Id, u64)>,
+    },
+    ScheduleTiming {
+        prepare_ns: u64,
+        queued_ns: u64,
+        running_ns: Option<u64>,
     },
 }
 
@@ -264,6 +275,40 @@ pub struct EvaluationTask {
     pub transfer_size: Option<u64>,
     pub name: String,
     pub callable: Option<([u8; 32], String)>,
+    pub advice: BTreeMap<Vec<u8>, KnownAdvice>,
+    pub issued_advice: Vec<AdviceEvent>,
+    pub resumed_from: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdviceEvent {
+    pub timestamp_ns: u64,
+    pub target: [u8; 32],
+    pub key: Vec<u8>,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownAdvice {
+    pub payload: Vec<u8>,
+    pub source: [u8; 32],
+}
+
+impl EvaluationTask {
+    pub fn record_advice(&mut self, key: &[u8], payload: &[u8], source: [u8; 32]) {
+        if !key.is_empty()
+            && key.len() <= 128
+            && (self.advice.len() < 32 || self.advice.contains_key(key))
+        {
+            self.advice.insert(
+                key.to_vec(),
+                KnownAdvice {
+                    payload: payload[..payload.len().min(512)].to_vec(),
+                    source,
+                },
+            );
+        }
+    }
 }
 
 /// A control message and the id that pairs a response with its request.
@@ -271,6 +316,14 @@ pub struct EvaluationTask {
 pub struct Tagged<T> {
     pub id: u64,
     pub message: T,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FileWithLink<B> {
+    pub destination: String,
+    pub bytes: B,
+    pub link: String,
+    pub target: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -340,6 +393,16 @@ pub enum Request<B = Region> {
         offset: usize,
     },
     EvaluationStatusPipe,
+    EvaluationTracePipe,
+    PeerHostname {
+        node: [u8; 16],
+        hostname: String,
+    },
+    /// Installs each missing file atomically, then creates its link. Stops at the first error.
+    InstallFilesWithLinks {
+        temporary_directory: String,
+        files: Vec<FileWithLink<B>>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -348,13 +411,29 @@ pub enum EvaluationStatus {
     Activity {
         sample_ns: u64,
         id: [u8; 32],
+        operation: EvaluationOperation,
+        cause: Option<EvaluationIdentity>,
+        graph: bool,
         task: Option<Box<ActiveEvaluation>>,
+    },
+    TraceDelegation {
+        remote: EvaluationIdentity,
+        parent: EvaluationIdentity,
+        started: bool,
+    },
+    EvaluationRequested {
+        input: [u8; 32],
+        application: [u8; 32],
+    },
+    EvaluationDependency {
+        parent: EvaluationIdentity,
+        child: EvaluationIdentity,
     },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Response {
-    NodeIdentity([u8; 16]),
+    NodeIdentity([u8; 16], String),
     SessionCommand(Option<super::session::Command>),
     Stream(u64),
     StreamBytes(Vec<u8>),
@@ -379,6 +458,7 @@ pub enum Response {
 pub struct DirectoryEntry {
     pub name: Vec<u8>,
     pub kind: DirectoryEntryKind,
+    pub mode: u32,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

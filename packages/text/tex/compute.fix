@@ -1,0 +1,7 @@
+@script("recipe.fix" $0 @file("build.sh")
+  (("usr/bin/tex" "ref" 493u64) ("usr/bin/dvitype" "ref" 493u64)
+   ("usr/bin/pltotf" "ref" 493u64) ("usr/bin/pooltype" "ref" 493u64)
+   ("usr/bin/tftopl" "ref" 493u64) ("usr/share/texmf/fonts/" "ref")
+   ("usr/share/texmf/tex/" "ref") ("usr/share/texmf/web2c/tex.fmt" "ref")
+   ("usr/share/texmf/web2c/tex.pool" "ref") ("usr/share/texmf/web2c/texmf.cnf" "object"))
+  @file("configuration"))

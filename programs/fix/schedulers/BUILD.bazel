@@ -6,7 +6,7 @@ package(default_visibility = ["//visibility:public"])
 
 TACTICS = ["serial", "parallel", "distributed", "onepass", "hint", "spacetime"]
 
-fix_rust_program(name = "recompute", importers = True, rustc_flags = ["-Clink-arg=-zstack-size=8388608"], memories = 4, src = "tests/recompute.rs", srcs = ["parallel.rs"], deps = ["//fix/scheduler:sdk"], artifact_visibility = ["//visibility:public"])
+fix_rust_program(name = "recompute", importers = True, privileged = True, rustc_flags = ["-Clink-arg=-zstack-size=8388608"], memories = 4, src = "tests/recompute.rs", srcs = ["parallel.rs"], deps = ["//fix/scheduler:sdk"], artifact_visibility = ["//visibility:public"])
 fix_scheduler(name = "serial")
 fix_scheduler(name = "parallel")
 [
@@ -17,17 +17,18 @@ fix_scheduler(name = "distributed", modules = ["parallel.rs"])
 fix_scheduler(name = "onepass", modules = ["parallel.rs"])
 fix_scheduler(name = "hint", modules = ["parallel.rs", "onepass.rs"])
 fix_scheduler(name = "spacetime", modules = ["parallel.rs", "onepass.rs", "hint.rs"])
+fix_scheduler(name = "wali_scheduler", modules = ["parallel.rs", "onepass.rs", "hint.rs"])
 
 
 fix_rust_program(name = "advisor", src = "tests/advise.rs", artifact_visibility = ["//visibility:public"])
 
 filegroup(
     name = "schedulers",
-    srcs = [":" + name + "_elf" for name in TACTICS],
+    srcs = [":" + name + "_elf" for name in TACTICS] + [":wali_scheduler_elf"],
 )
 
 fix_program_install(
     name = "install",
-    programs = {":" + name + "_elf": name for name in TACTICS},
+    programs = {":" + name + "_elf": name for name in TACTICS} | {":wali_scheduler_elf": "wali-scheduler"},
     tags = ["manual"],
 )

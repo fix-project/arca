@@ -56,6 +56,8 @@ returned children.
 
 `include/fix.h` contains the C imports. C callers own returned descriptors and
 release them with `fix_close`; `fix_clone` creates a separately owned slot.
+Imports that the runtime permits only in privileged invocations are declared
+only when `FIX_PRIVILEGED` is defined.
 `include/wasm.h` declares bulk-memory helpers synthesized by the postprocessor.
 
 The `fixwasm` crate implements those imports without a C bridge. The typed
@@ -93,8 +95,8 @@ use fixwasm::Memory;
 
 let mut memory = unsafe { Memory::from_index(2) }.initialize(1)?;
 memory.write(0, &42u64.to_le_bytes())?;
-let blob = memory.create_blob(8)?;
-let memory = memory.detach().attach(&blob);
+let (blob, memory) = memory.create_blob(8)?;
+let memory = memory.attach(&blob);
 let mut bytes = [0; 8];
 memory.read_into(0, &mut bytes)?;
 let mut memory = memory.make_mut();
@@ -106,11 +108,10 @@ memory.write(0, &43u64.to_le_bytes())?;
 creation require `ReadWrite`. `make_mut` preserves the contents and enables
 writes, with copying deferred until needed. Read-only length is the Blob's
 length; writable length includes the full mapped pages. `detach` returns an
-unmapped memory. Dropping any memory discards its mapping. A Blob created from
-a writable memory remains unchanged by later writes.
+unmapped memory. Dropping any memory discards its mapping. `create_blob` takes
+the memory's contents and returns the memory unmapped.
 
 Privileged code may use `attach_tree_bytes` to read packed handle encodings.
-This requires the runtime's existing privilege checks.
 
 ## Derived helpers
 
@@ -118,6 +119,13 @@ The Wasm library also provides procedure entry macros, argument decoding,
 Flatware file/stat codecs, advice, scheduler maps, and streams. The `alloc`
 feature enables iterator-based helpers and importers. `std` and `git` enable
 the corresponding host I/O and Git support.
+
+The `privileged` feature enables the APIs that the runtime permits only in
+privileged invocations: `attach_tree_bytes`, handle-encoding access and
+comparison, unchecked tags, thunk types, `coordinate`, `clock`, and scheduler
+maps.
+Each Wasm variant has a `_privileged` counterpart, such as
+`sdk_import_privileged`.
 
 ## Task advice
 

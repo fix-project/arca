@@ -338,7 +338,7 @@ async fn handle(
             } else {
                 node.dispatch(policy).await?
             };
-            collector::validate(result, task.operation, input)?
+            collector::validate(result.force()?, task.operation, input)?
                 .ok_or(ConnectionError::Shell(Error::WrongType))
         };
         let result = if matches!(&stream, Connection::Request(_)) {

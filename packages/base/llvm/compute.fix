@@ -1,0 +1,25 @@
+merge = *[*[$0 0u64] 1u64]
+project = *[*[$0 1u64] 1u64]
+bin = *[*[$0 2u64] 1u64]
+sysroot = *[*[$0 3u64] 1u64]
+resource = *[*[$0 4u64] 1u64]
+dir1 = (0u64 3u8 1u64 1u64 0u64 0u64 0u64 493u64)
+dir2 = (0u64 3u8 1u64 2u64 0u64 0u64 0u64 493u64)
+dir_bin = (0u64 3u8 1u64 14u64 0u64 0u64 0u64 493u64)
+link_clang = (0u64 7u8 1u64 5u64 0u64 0u64 0u64 511u64)
+link_tool = (0u64 7u8 1u64 7u64 0u64 0u64 0u64 511u64)
+aliases = (("cc" link_clang "clang") ("c++" link_clang "clang") ("clang++" link_clang "clang")
+           ("ld" link_tool "wasm-ld") ("ld.lld" link_tool "wasm-ld") ("lld" link_tool "wasm-ld")
+           ("ar" link_tool "llvm-ar") ("llvm-ranlib" link_tool "llvm-ar")
+           ("ranlib" link_tool "llvm-ar") ("nm" link_tool "llvm-nm"))
+fragment = (("bin" dir_bin *#(268435456u64 merge *[bin 2u64] aliases))
+            ("usr" dir2
+             (("lib" dir1 (("clang" dir1 (("23" *[resource 1u64] *[resource 2u64])))))
+              ("share" dir1 (("wali-sysroot" *[sysroot 1u64] *[sysroot 2u64]))))))
+*#(268435456u64 project "refs" fragment
+  (("usr/lib/clang/23" "directory")
+   ("usr/lib/clang/23/lib/**" "file")
+   ("usr/share/wali-sysroot" "directory")
+   ("usr/share/wali-sysroot/*" "directory")
+   ("usr/share/wali-sysroot/lib/**" "file")
+   ("usr/share/wali-sysroot/include/c++" "directory")))

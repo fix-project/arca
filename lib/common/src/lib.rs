@@ -65,6 +65,8 @@ pub mod hypercall {
     pub const SYMNAME: u64 = 2;
     pub const MEMSET: u64 = 3;
     pub const MEMCLR: u64 = 4;
+    pub const TRACE: u64 = 5;
+    pub const TRACE_ENABLED: u64 = 6;
 
     #[derive(Debug, Default)]
     pub struct TcpInfo {

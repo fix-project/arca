@@ -1,0 +1,19 @@
+load("//bootstrap:files.bzl", "mapped_directory")
+load("//packages/base:defs.bzl", "fix_package", "wali_cross_build")
+
+wali_cross_build(
+    name = "wali_busybox",
+    command = "busybox",
+    config = ":wali.config",
+    patches = [":buffered-patch.patch", ":wali-vfork.patch"],
+)
+
+alias(name = "raw_busybox", actual = ":wali_busybox", visibility = ["//packages:__pkg__", "//tests/flatware:__pkg__"])
+
+mapped_directory(
+    name = "root",
+    srcs = {":wali_busybox": "bin/busybox"},
+    tags = ["manual"],
+)
+
+fix_package(name = "busybox", root = ":root", directories = {"bin": ["refs", "0755"]})

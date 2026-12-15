@@ -1,0 +1,280 @@
+# GNU Hello 2.12.3 compiler and libc checks for the pinned WALI base.
+# configure.fix uses these settings to regenerate configuration/config.status.
+ac_cv_c_compiler_gnu=${ac_cv_c_compiler_gnu='yes'}
+ac_cv_c_inline=${ac_cv_c_inline='inline'}
+ac_cv_c_restrict=${ac_cv_c_restrict='__restrict__'}
+ac_cv_c_undeclared_builtin_options=${ac_cv_c_undeclared_builtin_options='none needed'}
+ac_cv_c_vararrays=${ac_cv_c_vararrays='yes'}
+ac_cv_func___fseterr=${ac_cv_func___fseterr='yes'}
+ac_cv_func__set_invalid_parameter_handler=${ac_cv_func__set_invalid_parameter_handler='no'}
+ac_cv_func_alloca_works=${ac_cv_func_alloca_works='yes'}
+ac_cv_func_error=${ac_cv_func_error='no'}
+ac_cv_func_fcntl=${ac_cv_func_fcntl='yes'}
+ac_cv_func_getdtablesize=${ac_cv_func_getdtablesize='yes'}
+ac_cv_func_getexecname=${ac_cv_func_getexecname='no'}
+ac_cv_func_getopt_long_only=${ac_cv_func_getopt_long_only='yes'}
+ac_cv_func_getprogname=${ac_cv_func_getprogname='no'}
+ac_cv_func_iswblank=${ac_cv_func_iswblank='yes'}
+ac_cv_func_iswcntrl=${ac_cv_func_iswcntrl='yes'}
+ac_cv_func_lstat=${ac_cv_func_lstat='yes'}
+ac_cv_func_malloc_0_nonnull=${ac_cv_func_malloc_0_nonnull='guessing yes'}
+ac_cv_func_mbrtowc=${ac_cv_func_mbrtowc='yes'}
+ac_cv_func_mbsinit=${ac_cv_func_mbsinit='yes'}
+ac_cv_func_mbslen=${ac_cv_func_mbslen='no'}
+ac_cv_func_mbsrtowcs=${ac_cv_func_mbsrtowcs='yes'}
+ac_cv_func_mempcpy=${ac_cv_func_mempcpy='yes'}
+ac_cv_func_mprotect=${ac_cv_func_mprotect='yes'}
+ac_cv_func_reallocarray=${ac_cv_func_reallocarray='yes'}
+ac_cv_func_strerror_r_char_p=${ac_cv_func_strerror_r_char_p='no'}
+ac_cv_func_strnlen_working=${ac_cv_func_strnlen_working='yes'}
+ac_cv_func_symlink=${ac_cv_func_symlink='yes'}
+ac_cv_func_towlower=${ac_cv_func_towlower='yes'}
+ac_cv_func_vasprintf=${ac_cv_func_vasprintf='yes'}
+ac_cv_func_wcwidth=${ac_cv_func_wcwidth='yes'}
+ac_cv_have_decl___argv=${ac_cv_have_decl___argv='no'}
+ac_cv_have_decl___fpending=${ac_cv_have_decl___fpending='yes'}
+ac_cv_have_decl_c32rtomb=${ac_cv_have_decl_c32rtomb='yes'}
+ac_cv_have_decl_ecvt=${ac_cv_have_decl_ecvt='yes'}
+ac_cv_have_decl_error_at_line=${ac_cv_have_decl_error_at_line='no'}
+ac_cv_have_decl_execvpe=${ac_cv_have_decl_execvpe='yes'}
+ac_cv_have_decl_fcloseall=${ac_cv_have_decl_fcloseall='no'}
+ac_cv_have_decl_fcvt=${ac_cv_have_decl_fcvt='yes'}
+ac_cv_have_decl_gcvt=${ac_cv_have_decl_gcvt='yes'}
+ac_cv_have_decl_getdtablesize=${ac_cv_have_decl_getdtablesize='yes'}
+ac_cv_have_decl_getw=${ac_cv_have_decl_getw='yes'}
+ac_cv_have_decl_iswblank=${ac_cv_have_decl_iswblank='yes'}
+ac_cv_have_decl_mbrtoc32=${ac_cv_have_decl_mbrtoc32='yes'}
+ac_cv_have_decl_memeq=${ac_cv_have_decl_memeq='no'}
+ac_cv_have_decl_program_invocation_name=${ac_cv_have_decl_program_invocation_name='yes'}
+ac_cv_have_decl_program_invocation_short_name=${ac_cv_have_decl_program_invocation_short_name='yes'}
+ac_cv_have_decl_putw=${ac_cv_have_decl_putw='yes'}
+ac_cv_have_decl_streq=${ac_cv_have_decl_streq='no'}
+ac_cv_have_decl_strerror_r=${ac_cv_have_decl_strerror_r='yes'}
+ac_cv_have_decl_strnlen=${ac_cv_have_decl_strnlen='yes'}
+ac_cv_have_decl_wcsdup=${ac_cv_have_decl_wcsdup='yes'}
+ac_cv_have_decl_wcwidth=${ac_cv_have_decl_wcwidth='yes'}
+ac_cv_header_bp_sym_h=${ac_cv_header_bp_sym_h='no'}
+ac_cv_header_crtdefs_h=${ac_cv_header_crtdefs_h='no'}
+ac_cv_header_error_h=${ac_cv_header_error_h='no'}
+ac_cv_header_features_h=${ac_cv_header_features_h='yes'}
+ac_cv_header_getopt_h=${ac_cv_header_getopt_h='yes'}
+ac_cv_header_iconv_h=${ac_cv_header_iconv_h='yes'}
+ac_cv_header_inttypes_h=${ac_cv_header_inttypes_h='yes'}
+ac_cv_header_limits_h=${ac_cv_header_limits_h='yes'}
+ac_cv_header_minix_config_h=${ac_cv_header_minix_config_h='no'}
+ac_cv_header_pthread_h=${ac_cv_header_pthread_h='yes'}
+ac_cv_header_stat_broken=${ac_cv_header_stat_broken='no'}
+ac_cv_header_stdbool_h=${ac_cv_header_stdbool_h='yes'}
+ac_cv_header_stdckdint_h=${ac_cv_header_stdckdint_h='yes'}
+ac_cv_header_stdcountof_h=${ac_cv_header_stdcountof_h='yes'}
+ac_cv_header_stdint_h=${ac_cv_header_stdint_h='yes'}
+ac_cv_header_stdio_ext_h=${ac_cv_header_stdio_ext_h='yes'}
+ac_cv_header_stdio_h=${ac_cv_header_stdio_h='yes'}
+ac_cv_header_stdlib_h=${ac_cv_header_stdlib_h='yes'}
+ac_cv_header_string_h=${ac_cv_header_string_h='yes'}
+ac_cv_header_strings_h=${ac_cv_header_strings_h='yes'}
+ac_cv_header_sys_mman_h=${ac_cv_header_sys_mman_h='yes'}
+ac_cv_header_sys_param_h=${ac_cv_header_sys_param_h='yes'}
+ac_cv_header_sys_process_h=${ac_cv_header_sys_process_h='no'}
+ac_cv_header_sys_socket_h=${ac_cv_header_sys_socket_h='yes'}
+ac_cv_header_sys_stat_h=${ac_cv_header_sys_stat_h='yes'}
+ac_cv_header_sys_time_h=${ac_cv_header_sys_time_h='yes'}
+ac_cv_header_sys_types_h=${ac_cv_header_sys_types_h='yes'}
+ac_cv_header_threads_h=${ac_cv_header_threads_h='yes'}
+ac_cv_header_uchar_h=${ac_cv_header_uchar_h='yes'}
+ac_cv_header_unistd_h=${ac_cv_header_unistd_h='yes'}
+ac_cv_header_wchar_h=${ac_cv_header_wchar_h='yes'}
+ac_cv_header_wctype_h=${ac_cv_header_wctype_h='yes'}
+ac_cv_header_xlocale_h=${ac_cv_header_xlocale_h='no'}
+ac_cv_lib_error_at_line=${ac_cv_lib_error_at_line='no'}
+ac_cv_lib_pthread_pthread_kill=${ac_cv_lib_pthread_pthread_kill='yes'}
+ac_cv_member_struct_stat_st_atim_tv_nsec=${ac_cv_member_struct_stat_st_atim_tv_nsec='yes'}
+ac_cv_member_struct_stat_st_birthtim_tv_nsec=${ac_cv_member_struct_stat_st_birthtim_tv_nsec='no'}
+ac_cv_member_struct_stat_st_birthtimensec=${ac_cv_member_struct_stat_st_birthtimensec='no'}
+ac_cv_member_struct_stat_st_birthtimespec_tv_nsec=${ac_cv_member_struct_stat_st_birthtimespec_tv_nsec='no'}
+ac_cv_objext=${ac_cv_objext='o'}
+ac_cv_path_GMSGFMT=${ac_cv_path_GMSGFMT=':'}
+ac_cv_path_MSGFMT=${ac_cv_path_MSGFMT=':'}
+ac_cv_path_MSGMERGE=${ac_cv_path_MSGMERGE=':'}
+ac_cv_path_XGETTEXT=${ac_cv_path_XGETTEXT=':'}
+ac_cv_prog_AWK=${ac_cv_prog_AWK='awk'}
+ac_cv_prog_cc_c11=${ac_cv_prog_cc_c11=''}
+ac_cv_prog_cc_g=${ac_cv_prog_cc_g='yes'}
+ac_cv_prog_cc_stdc=${ac_cv_prog_cc_stdc=''}
+ac_cv_prog_make_make_set=${ac_cv_prog_make_make_set='yes'}
+ac_cv_safe_to_define___extensions__=${ac_cv_safe_to_define___extensions__='yes'}
+ac_cv_should_define__xopen_source=${ac_cv_should_define__xopen_source='no'}
+ac_cv_sys_largefile_opts=${ac_cv_sys_largefile_opts='none needed'}
+ac_cv_type_blkcnt_t=${ac_cv_type_blkcnt_t='yes'}
+ac_cv_type_blksize_t=${ac_cv_type_blksize_t='yes'}
+ac_cv_type_mbstate_t=${ac_cv_type_mbstate_t='yes'}
+ac_cv_type_mode_t=${ac_cv_type_mode_t='yes'}
+ac_cv_type_nlink_t=${ac_cv_type_nlink_t='yes'}
+ac_cv_type_pid_t=${ac_cv_type_pid_t='yes'}
+ac_cv_type_size_t=${ac_cv_type_size_t='yes'}
+ac_cv_typeof_struct_stat_st_atim_is_struct_timespec=${ac_cv_typeof_struct_stat_st_atim_is_struct_timespec='yes'}
+ac_cv_working_alloca_h=${ac_cv_working_alloca_h='yes'}
+acl_cv_hardcode_direct=${acl_cv_hardcode_direct='no'}
+test ${acl_cv_hardcode_libdir_flag_spec+y} || acl_cv_hardcode_libdir_flag_spec='${wl}-rpath ${wl}$libdir'
+acl_cv_hardcode_libdir_separator=${acl_cv_hardcode_libdir_separator=''}
+acl_cv_hardcode_minus_L=${acl_cv_hardcode_minus_L='no'}
+acl_cv_libdirstems=${acl_cv_libdirstems='lib,lib,lib'}
+acl_cv_libext=${acl_cv_libext='a'}
+acl_cv_libname_spec=${acl_cv_libname_spec='lib$name'}
+acl_cv_library_names_spec=${acl_cv_library_names_spec='$libname$shrext'}
+acl_cv_path_LD=${acl_cv_path_LD='/bin/ld'}
+acl_cv_prog_gnu_ld=${acl_cv_prog_gnu_ld='yes'}
+acl_cv_rpath=${acl_cv_rpath='done'}
+acl_cv_shlibext=${acl_cv_shlibext='so'}
+acl_cv_wl=${acl_cv_wl='-Wl,'}
+am_cv_CC_dependencies_compiler_type=${am_cv_CC_dependencies_compiler_type='none'}
+am_cv_filesystem_timestamp_resolution=${am_cv_filesystem_timestamp_resolution='0.000000001'}
+am_cv_func_iconv=${am_cv_func_iconv='yes'}
+am_cv_func_iconv_summary=${am_cv_func_iconv_summary='yes, in libc'}
+am_cv_func_iconv_works=${am_cv_func_iconv_works='guessing yes'}
+am_cv_langinfo_codeset=${am_cv_langinfo_codeset='yes'}
+am_cv_lib_iconv=${am_cv_lib_iconv='no'}
+am_cv_make_support_nested_variables=${am_cv_make_support_nested_variables='no'}
+am_cv_prog_cc_c_o=${am_cv_prog_cc_c_o='yes'}
+am_cv_prog_tar_ustar=${am_cv_prog_tar_ustar='none'}
+am_cv_sleep_fractional_seconds=${am_cv_sleep_fractional_seconds='no'}
+am_cv_xargs_n_works=${am_cv_xargs_n_works='yes'}
+gl_cv_bitsizeof_wchar_t=${gl_cv_bitsizeof_wchar_t='32'}
+gl_cv_c_amsterdam_compiler=${gl_cv_c_amsterdam_compiler='no'}
+gl_cv_c_bool=${gl_cv_c_bool='no'}
+gl_cv_c_func_unreachable=${gl_cv_c_func_unreachable='no'}
+gl_cv_c_inline_effective=${gl_cv_c_inline_effective='yes'}
+gl_cv_c_multiarch=${gl_cv_c_multiarch='no'}
+gl_cv_cc_vis_werror=${gl_cv_cc_vis_werror='yes'}
+gl_cv_cc_visibility=${gl_cv_cc_visibility='yes'}
+gl_cv_cc_wallow=${gl_cv_cc_wallow='-Wno-error'}
+gl_cv_compiler_check_decl_option=${gl_cv_compiler_check_decl_option='-Werror=implicit-function-declaration'}
+gl_cv_compiler_clang=${gl_cv_compiler_clang='yes'}
+gl_cv_cxx_have_stdcountof_h=${gl_cv_cxx_have_stdcountof_h='no'}
+gl_cv_cxx_have_uchar_h=${gl_cv_cxx_have_uchar_h='no'}
+gl_cv_decl_null_works=${gl_cv_decl_null_works='yes'}
+gl_cv_double_slash_root=${gl_cv_double_slash_root='unknown, assuming no'}
+gl_cv_elf=${gl_cv_elf='no'}
+gl_cv_func___fpending=${gl_cv_func___fpending='yes'}
+gl_cv_func_c32rtomb=${gl_cv_func_c32rtomb='yes'}
+gl_cv_func_c32rtomb_sanitycheck=${gl_cv_func_c32rtomb_sanitycheck='guessing yes'}
+gl_cv_func_dup2_works=${gl_cv_func_dup2_works='guessing yes'}
+gl_cv_func_fcntl_f_dupfd_cloexec=${gl_cv_func_fcntl_f_dupfd_cloexec='guessing no'}
+gl_cv_func_fcntl_f_dupfd_works=${gl_cv_func_fcntl_f_dupfd_works='guessing yes'}
+gl_cv_func_free_preserves_errno=${gl_cv_func_free_preserves_errno='no'}
+gl_cv_func_getdtablesize_works=${gl_cv_func_getdtablesize_works='guessing yes'}
+gl_cv_func_getopt_gnu=${gl_cv_func_getopt_gnu='guessing no'}
+gl_cv_func_getopt_posix=${gl_cv_func_getopt_posix='guessing yes'}
+gl_cv_func_iswcntrl_works=${gl_cv_func_iswcntrl_works='guessing yes'}
+gl_cv_func_iswdigit_works=${gl_cv_func_iswdigit_works='guessing yes'}
+gl_cv_func_iswpunct_works=${gl_cv_func_iswpunct_works='guessing yes'}
+gl_cv_func_iswxdigit_works=${gl_cv_func_iswxdigit_works='guessing yes'}
+gl_cv_func_lstat_dereferences_slashed_symlink=${gl_cv_func_lstat_dereferences_slashed_symlink='guessing yes'}
+gl_cv_func_malloc_posix=${gl_cv_func_malloc_posix='yes'}
+gl_cv_func_mbrtoc32=${gl_cv_func_mbrtoc32='yes'}
+gl_cv_func_mbrtoc32_C_locale_sans_EILSEQ=${gl_cv_func_mbrtoc32_C_locale_sans_EILSEQ='guessing no'}
+gl_cv_func_mbrtoc32_empty_input=${gl_cv_func_mbrtoc32_empty_input='guessing yes'}
+gl_cv_func_mbrtoc32_sanitycheck=${gl_cv_func_mbrtoc32_sanitycheck='guessing yes'}
+gl_cv_func_mbrtoc32_utf8_locale_works=${gl_cv_func_mbrtoc32_utf8_locale_works='guessing no'}
+gl_cv_func_mbrtowc_C_locale_sans_EILSEQ=${gl_cv_func_mbrtowc_C_locale_sans_EILSEQ='guessing no'}
+gl_cv_func_mbrtowc_empty_input=${gl_cv_func_mbrtowc_empty_input='guessing yes'}
+gl_cv_func_mbrtowc_incomplete_state=${gl_cv_func_mbrtowc_incomplete_state='guessing yes'}
+gl_cv_func_mbrtowc_nul_retval=${gl_cv_func_mbrtowc_nul_retval='guessing yes'}
+gl_cv_func_mbrtowc_null_arg1=${gl_cv_func_mbrtowc_null_arg1='guessing yes'}
+gl_cv_func_mbrtowc_retval=${gl_cv_func_mbrtowc_retval='guessing yes'}
+gl_cv_func_mbrtowc_sanitycheck=${gl_cv_func_mbrtowc_sanitycheck='guessing yes'}
+gl_cv_func_mbrtowc_stores_incomplete=${gl_cv_func_mbrtowc_stores_incomplete='guessing no'}
+gl_cv_func_mbsrtowcs_works=${gl_cv_func_mbsrtowcs_works='guessing yes'}
+gl_cv_func_memchr_works=${gl_cv_func_memchr_works='guessing no'}
+gl_cv_func_open_slash=${gl_cv_func_open_slash='guessing yes'}
+gl_cv_func_printf_attribute_flavor=${gl_cv_func_printf_attribute_flavor='system'}
+gl_cv_func_realloc_0_nonnull=${gl_cv_func_realloc_0_nonnull='guessing yes'}
+gl_cv_func_realloc_posix=${gl_cv_func_realloc_posix='yes'}
+gl_cv_func_realloc_sanitize=${gl_cv_func_realloc_sanitize='no'}
+gl_cv_func_setlocale_null_all_mtsafe=${gl_cv_func_setlocale_null_all_mtsafe='no'}
+gl_cv_func_setlocale_null_one_mtsafe=${gl_cv_func_setlocale_null_one_mtsafe='yes'}
+gl_cv_func_stat_file_slash=${gl_cv_func_stat_file_slash='guessing yes'}
+gl_cv_func_strerror_0_works=${gl_cv_func_strerror_0_works='guessing yes'}
+gl_cv_func_va_copy=${gl_cv_func_va_copy='yes'}
+gl_cv_func_wcwidth_works=${gl_cv_func_wcwidth_works='guessing yes'}
+gl_cv_func_working_strerror=${gl_cv_func_working_strerror='guessing yes'}
+gl_cv_have___header_inline=${gl_cv_have___header_inline='no'}
+gl_cv_have_include_next=${gl_cv_have_include_next='yes'}
+gl_cv_have_weak=${gl_cv_have_weak='guessing no'}
+gl_cv_header_c_stdckdint_h=${gl_cv_header_c_stdckdint_h='yes'}
+gl_cv_header_c_stdckdint_h_works=${gl_cv_header_c_stdckdint_h_works='yes'}
+gl_cv_header_cxx_stdckdint_h=${gl_cv_header_cxx_stdckdint_h='no'}
+gl_cv_header_errno_h_complete=${gl_cv_header_errno_h_complete='yes'}
+gl_cv_header_limits_width=${gl_cv_header_limits_width='no'}
+gl_cv_header_locale_h_needs_xlocale_h=${gl_cv_header_locale_h_needs_xlocale_h='no'}
+gl_cv_header_locale_h_posix2001=${gl_cv_header_locale_h_posix2001='yes'}
+gl_cv_header_locale_has_locale_t=${gl_cv_header_locale_has_locale_t='yes'}
+gl_cv_header_locale_has_windows_locale_t=${gl_cv_header_locale_has_windows_locale_t='no'}
+gl_cv_header_stdint_width=${gl_cv_header_stdint_width='no'}
+gl_cv_header_stdint_without_STDC_macros=${gl_cv_header_stdint_without_STDC_macros='yes'}
+gl_cv_header_sys_cdefs_h=${gl_cv_header_sys_cdefs_h='no'}
+gl_cv_header_wchar_h_correct_inline=${gl_cv_header_wchar_h_correct_inline='yes'}
+gl_cv_header_working_fcntl_h=${gl_cv_header_working_fcntl_h='guessing no'}
+gl_cv_header_working_stdalign_h=${gl_cv_header_working_stdalign_h='yes, <stdalign.h> macros'}
+gl_cv_header_working_stdint_h=${gl_cv_header_working_stdint_h='guessing yes'}
+gl_cv_host_cpu_c_abi_32bit=${gl_cv_host_cpu_c_abi_32bit='yes'}
+gl_cv_iconv_nonconst=${gl_cv_iconv_nonconst='yes'}
+gl_cv_macro_MB_CUR_MAX_good=${gl_cv_macro_MB_CUR_MAX_good='guessing yes'}
+gl_cv_macro_O_CLOEXEC=${gl_cv_macro_O_CLOEXEC='yes'}
+gl_cv_malloc_ptrdiff=${gl_cv_malloc_ptrdiff='no'}
+gl_cv_minmax_in_limits_h=${gl_cv_minmax_in_limits_h='no'}
+gl_cv_minmax_in_sys_param_h=${gl_cv_minmax_in_sys_param_h='yes'}
+gl_cv_next_assert_h=${gl_cv_next_assert_h='<assert.h>'}
+gl_cv_next_error_h=${gl_cv_next_error_h='<error.h>'}
+gl_cv_next_fcntl_h=${gl_cv_next_fcntl_h='<fcntl.h>'}
+gl_cv_next_getopt_h=${gl_cv_next_getopt_h='<getopt.h>'}
+gl_cv_next_iconv_h=${gl_cv_next_iconv_h='<iconv.h>'}
+gl_cv_next_inttypes_h=${gl_cv_next_inttypes_h='<inttypes.h>'}
+gl_cv_next_limits_h=${gl_cv_next_limits_h='<limits.h>'}
+gl_cv_next_locale_h=${gl_cv_next_locale_h='<locale.h>'}
+gl_cv_next_stdckdint_h=${gl_cv_next_stdckdint_h='<stdckdint.h>'}
+gl_cv_next_stdcountof_h=${gl_cv_next_stdcountof_h='<stdcountof.h>'}
+gl_cv_next_stddef_h=${gl_cv_next_stddef_h='<stddef.h>'}
+gl_cv_next_stdint_h=${gl_cv_next_stdint_h='<stdint.h>'}
+gl_cv_next_stdio_h=${gl_cv_next_stdio_h='<stdio.h>'}
+gl_cv_next_stdlib_h=${gl_cv_next_stdlib_h='<stdlib.h>'}
+gl_cv_next_string_h=${gl_cv_next_string_h='<string.h>'}
+gl_cv_next_sys_stat_h=${gl_cv_next_sys_stat_h='<sys/stat.h>'}
+gl_cv_next_sys_types_h=${gl_cv_next_sys_types_h='<sys/types.h>'}
+gl_cv_next_time_h=${gl_cv_next_time_h='<time.h>'}
+gl_cv_next_uchar_h=${gl_cv_next_uchar_h='<uchar.h>'}
+gl_cv_next_unistd_h=${gl_cv_next_unistd_h='<unistd.h>'}
+gl_cv_next_wchar_h=${gl_cv_next_wchar_h='<wchar.h>'}
+gl_cv_next_wctype_h=${gl_cv_next_wctype_h='<wctype.h>'}
+gl_cv_nullptr_t_needs_stddef=${gl_cv_nullptr_t_needs_stddef='yes'}
+gl_cv_off64_t=${gl_cv_off64_t='no'}
+gl_cv_onwards_func___fseterr=${gl_cv_onwards_func___fseterr='yes'}
+gl_cv_onwards_func_error=${gl_cv_onwards_func_error='no'}
+gl_cv_onwards_func_getprogname=${gl_cv_onwards_func_getprogname='no'}
+gl_cv_onwards_func_iswblank=${gl_cv_onwards_func_iswblank='yes'}
+gl_cv_onwards_func_mempcpy=${gl_cv_onwards_func_mempcpy='yes'}
+gl_cv_onwards_func_reallocarray=${gl_cv_onwards_func_reallocarray='yes'}
+gl_cv_prog_c_ignore_unused_libraries=${gl_cv_prog_c_ignore_unused_libraries='-Wl,-z,ignore'}
+gl_cv_promoted_mode_t=${gl_cv_promoted_mode_t='mode_t'}
+gl_cv_rpl_alloca=${gl_cv_rpl_alloca='yes'}
+gl_cv_source_line_length_unlimited=${gl_cv_source_line_length_unlimited='yes'}
+gl_cv_ssize_t=${gl_cv_ssize_t='yes'}
+gl_cv_static_assert=${gl_cv_static_assert='no'}
+gl_cv_stddef_idempotent=${gl_cv_stddef_idempotent='guessing yes'}
+gl_cv_sys_struct_lconv_ok=${gl_cv_sys_struct_lconv_ok='yes'}
+gl_cv_sys_struct_timespec_in_time_h=${gl_cv_sys_struct_timespec_in_time_h='yes'}
+gl_cv_time_h_has_TIME_UTC=${gl_cv_time_h_has_TIME_UTC='yes'}
+gl_cv_type_char16_t_works=${gl_cv_type_char16_t_works='yes'}
+gl_cv_type_char32_t_works=${gl_cv_type_char32_t_works='yes'}
+gl_cv_type_char8_t_works=${gl_cv_type_char8_t_works='no'}
+gl_cv_type_max_align_t=${gl_cv_type_max_align_t='yes'}
+gl_cv_type_wctrans_t=${gl_cv_type_wctrans_t='yes'}
+gl_cv_type_wctype_t=${gl_cv_type_wctype_t='yes'}
+gl_cv_type_wint_t_large_enough=${gl_cv_type_wint_t_large_enough='yes'}
+gt_cv_c_wint_t=${gt_cv_c_wint_t='yes'}
+gt_cv_func_CFLocaleCopyCurrent=${gt_cv_func_CFLocaleCopyCurrent='no'}
+gt_cv_func_CFPreferencesCopyAppValue=${gt_cv_func_CFPreferencesCopyAppValue='no'}
+gt_cv_locale_en_utf8=${gt_cv_locale_en_utf8='en_US.UTF-8'}
+gt_cv_locale_fr=${gt_cv_locale_fr='none'}
+gt_cv_locale_ja=${gt_cv_locale_ja='none'}
+gt_cv_locale_zh_CN=${gt_cv_locale_zh_CN='none'}

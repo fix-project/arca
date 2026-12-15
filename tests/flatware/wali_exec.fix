@@ -1,0 +1,22 @@
+directory = (0u64 3u8 1u64 0u64 0u64 0u64 0u64 493u64)
+regular = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 420u64)
+executable = (0u64 4u8 1u64 0u64 0u64 0u64 0u64 493u64)
+symlink = (0u64 7u8 1u64 7u64 0u64 0u64 0u64 511u64)
+command = (0u64 @compile("wali_adapter.wasm") @label("compile"))
+libs = ("/lib" directory (("wali" regular @file("wali.wasm")) ("flatware_vfork" regular @file("flatware_vfork.wasm"))))
+script = "#! /bin/sh -e\ncase \"$-\" in *e*) ;; *) exit 24 ;; esac\ncase \"$1\" in x*z) /bin/echo \"length:${#1}\" ;; *) /bin/echo \"$0\" \"$1\" ;; esac\nexit 23\n"
+busybox = [(@file("busybox_guest.wasm")) 0u64]
+tools = ("/bin" directory (("ld.wasm" executable @file("ld_guest.wasm")) ("parent" executable @file("wali_exec_wasm.wasm")) ("busybox" executable busybox) ("echo" symlink "busybox") ("guest" executable script) ("sh" symlink "busybox")))
+interpreted = *#(2147483648u64 command ("wali" "/bin/parent") () (("stdin" () "") ("stdout" () "prefix:") ("stderr" () "") tools libs) 0u64 0u64)
+interpreted_descriptors = *[interpreted 0u64]
+interpreted_stdout = *[interpreted_descriptors 1u64]
+long = *#(2147483648u64 command ("wali" "/bin/parent" "long") () (("stdin" () "") ("stdout" () "") ("stderr" () "") tools libs) 0u64 0u64)
+long_descriptors = *[long 0u64]
+long_stdout = *[long_descriptors 1u64]
+mounts = (("stdin" () "") ("stdout" () "") ("stderr" () "") tools libs ("/input" directory (("lines" regular "A\nB\n"))))
+read_offsets = "exec 7</input/lines; exec /bin/sh -ec 'exec 8</input/lines; read -r a <&8; boundary=$(echo ready); read -r b <&8; read -r c <&7; echo \"$a $b $c\"'"
+offsets = *#(2147483648u64 command ("wali" "/bin/sh" "-ec" read_offsets) () mounts 0u64 0u64)
+offsets_stdout = *[*[offsets 0u64] 1u64]
+*#(268435456u64 $check_result_native
+  (*[interpreted_stdout 2u64] *[interpreted 1u64] *[long_stdout 2u64] *[long 1u64] *[offsets_stdout 2u64] *[offsets 1u64])
+  ("prefix:/bin/guest two words\n" 23u32 "length:8192\n" 23u32 "A B A\n" 0u32))

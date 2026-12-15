@@ -39,6 +39,7 @@ def fix_scheduler(name, modules = [], memories = 4, deps = []):
         src = ":" + name + "_entry",
         srcs = modules + [name + ".rs", ":" + name + "_sources"],
         importers = True,
+        privileged = True,
         rustc_flags = ["-Clink-arg=-zstack-size=8388608"],
         memories = memories,
         artifact_visibility = ["//visibility:public"],

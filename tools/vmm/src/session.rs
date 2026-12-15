@@ -14,9 +14,12 @@ use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 pub struct Session {
     pub(crate) node_identity: [u8; 16],
+    pub(crate) hostname: String,
     pub(crate) session_id: [u8; 16],
     pub(crate) broker: Option<Arc<crate::service::Broker>>,
     pub(crate) profile: Option<crate::profiling::Profile>,
+    #[cfg(feature = "tracing")]
+    pub(crate) trace: Option<crate::trace::Trace>,
     pub(crate) streams: crate::stream::Streams,
     status: AtomicU16,
     cancel: EventFd,
@@ -40,6 +43,14 @@ impl Session {
         Self::with_stdio(capture, None)
     }
     pub fn with_stdio(capture: bool, stdio: Option<UnixStream>) -> Arc<Self> {
+        Self::configured(capture, stdio, None).expect("unprofiled session setup")
+    }
+
+    fn configured(
+        capture: bool,
+        stdio: Option<UnixStream>,
+        broker: Option<Arc<crate::service::Broker>>,
+    ) -> io::Result<Arc<Self>> {
         let mut node_identity = [0; 16];
         let mut remaining = node_identity.as_mut_slice();
         while !remaining.is_empty() {
@@ -55,12 +66,65 @@ impl Session {
             assert!(count > 0);
             remaining = &mut remaining[count as usize..];
         }
-        Arc::new(Self {
+        let mut hostname = [0u8; 256];
+        let hostname =
+            if unsafe { libc::gethostname(hostname.as_mut_ptr().cast(), hostname.len()) } == 0 {
+                let end = hostname
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(hostname.len());
+                String::from_utf8_lossy(&hostname[..end]).into_owned()
+            } else {
+                String::new()
+            };
+        let session_id = match &broker {
+            Some(broker) => broker.settings.id,
+            None => crate::service::identity().expect("session identity"),
+        };
+        let profile = crate::profiling::Profile::start();
+        let recording = broker
+            .as_ref()
+            .filter(|broker| broker.settings.recording_trace());
+        #[cfg(not(feature = "tracing"))]
+        if recording.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this build does not support trace export",
+            ));
+        }
+        #[cfg(feature = "tracing")]
+        let trace = recording
+            .map(|broker| {
+                crate::trace::Trace::start(
+                    broker
+                        .settings
+                        .trace_file
+                        .as_deref()
+                        .map(std::path::Path::new),
+                    broker.settings.telemetry.as_deref(),
+                    std::path::Path::new(&broker.settings.repository),
+                    session_id,
+                    node_identity,
+                    &hostname,
+                )
+            })
+            .transpose()?;
+        if let Some(broker) = &broker {
+            broker.initialize_top(node_identity);
+            #[cfg(feature = "tracing")]
+            if let Some(trace) = &trace {
+                broker.set_trace(trace, node_identity, &hostname);
+            }
+        }
+        Ok(Arc::new(Self {
             node_identity,
-            session_id: crate::service::identity().expect("session identity"),
-            broker: None,
+            hostname,
+            session_id,
+            broker,
             streams: crate::stream::Streams::default(),
-            profile: crate::profiling::Profile::start(),
+            profile,
+            #[cfg(feature = "tracing")]
+            trace,
             status: AtomicU16::new(256),
             cancel: EventFd::new(EFD_NONBLOCK).expect("cancellation eventfd"),
             workers: Mutex::new(Vec::new()),
@@ -68,15 +132,10 @@ impl Session {
             output: capture.then(|| Mutex::new(Vec::new())),
             stdio,
             diagnostics: Mutex::new(common::progress::Stderr::default()),
-        })
+        }))
     }
-    pub(crate) fn with_broker(broker: Arc<crate::service::Broker>) -> Arc<Self> {
-        let mut session = Self::new(true);
-        let inner = Arc::get_mut(&mut session).unwrap();
-        inner.session_id = broker.settings.id;
-        broker.initialize_top(inner.node_identity);
-        inner.broker = Some(broker);
-        session
+    pub(crate) fn with_broker(broker: Arc<crate::service::Broker>) -> io::Result<Arc<Self>> {
+        Self::configured(true, None, Some(broker))
     }
     pub fn write_diagnostic(&self, bytes: &[u8]) {
         if let Some(broker) = &self.broker {

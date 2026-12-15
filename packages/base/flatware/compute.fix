@@ -1,0 +1,6 @@
+bin = *[*[$0 0u64] 1u64]
+lib = *[*[$0 1u64] 1u64]
+directory = (0u64 3u8 1u64 1u64 0u64 0u64 0u64 493u64)
+null = ("null" (0u64 2u8 1u64 0u64 0u64 0u64 0u64 438u64) 259u64)
+log = ("log" (0u64 2u8 1u64 0u64 0u64 0u64 0u64 146u64) 61440u64)
+(bin lib ("dev" directory (null)) ("proc" directory (("fix" directory (log)))))

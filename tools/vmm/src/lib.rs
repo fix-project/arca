@@ -14,6 +14,11 @@ pub mod profiling;
 pub mod runtime;
 pub mod session;
 
+mod scheduler_spans;
 mod stream;
+#[cfg(feature = "tracing")]
+mod trace;
 
 pub mod service;
+
+pub const TRACING_ENABLED: bool = cfg!(feature = "tracing");

@@ -1,6 +1,6 @@
 #![no_std]
 
-use fixscheduler::collector;
+use fixscheduler::collector::{self, Coupon};
 use fixscheduler::executor::{self, Scheduler};
 use fixscheduler::shell::{AsValue, Value, as_tree, capture, child};
 use fixwasm::{Error, Handle, Object, Tree};
@@ -9,30 +9,19 @@ static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 
 struct Recovery;
 impl Scheduler for Recovery {
-    async fn eval(&self, input: &Value) -> Result<Value, Error> {
-        collector::eval(self, input, &mut |_| Ok(())).await
-    }
-
-    async fn think(&self, input: &Value) -> Result<Value, Error> {
-        collector::think(self, input, &mut |_| Ok(())).await
-    }
-
-    async fn force(&self, input: &Value) -> Result<Value, Error> {
-        collector::force(self, input, &mut |_| Ok(())).await
-    }
-
-    async fn select(&self, input: &Value) -> Result<Value, Error> {
-        collector::select(self, input, &mut |_| Ok(())).await
-    }
-
-    async fn apply(&self, input: Value) -> Result<Value, Error> {
-        collector::apply(self, &input, &mut |applied| {
+    async fn apply(&self, input: Value) -> Result<Coupon, Error> {
+        let mut retired = None;
+        let result = collector::apply(self, &input, &mut |applied| {
+            let applied = &applied.force()?;
             let result = collector::result(applied)?;
             if as_tree(&result)?.len()? == 2 {
-                let state = child(&child(&result, 1)?, 1)?;
+                let tag = child(&result, 1)?;
+                let state = child(&tag, 1)?;
                 let witness =
                     collector::continuation_recovery(applied, &state)?.ok_or(Error::WrongType)?;
                 check_witness(&witness, &input, &state, &[1, 1])?;
+                fixscheduler::storage::retire_checkpoint(&tag, applied, &witness)?;
+                retired = Some(tag);
                 fixscheduler::io::log("recovery witness issued")?;
             } else {
                 let inner = child(&result, 2)?;
@@ -51,7 +40,15 @@ impl Scheduler for Recovery {
             }
             Ok(())
         })
-        .await
+        .await?;
+        if let Some(tag) = retired {
+            let resume = capture(fixwasm::tree![67108864u64, tag, 1u64])?;
+            let resumed = collector::apply(self, &resume, &mut |_| Ok(()))
+                .await?
+                .result()?;
+            assert_eq!(child(&resumed, 0)?.read_u64()?, 44);
+        }
+        Ok(result)
     }
 }
 

@@ -1,20 +1,28 @@
-load("@rules_rust//rust:defs.bzl", "rust_binary")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library")
 
 package(default_visibility = ["//visibility:public"])
 
 DEPS = ["@crates//:anyhow", "@crates//:wasm-encoder", "@crates//:wasmparser"]
 
-rust_binary(
-    name = "wasm_merge",
-    srcs = ["wasmlink.rs"],
+rust_library(
+    name = "wasm_link",
+    srcs = ["prune.rs", "wasmlink.rs"],
+    crate_root = "wasmlink.rs",
     edition = "2024",
     deps = DEPS,
 )
 
 rust_binary(
+    name = "wasm_merge",
+    srcs = ["main.rs"],
+    edition = "2024",
+    deps = [":wasm_link", "@crates//:anyhow"],
+)
+
+rust_binary(
     name = "wasm_merge_wasm",
-    srcs = ["wasmlink.rs"],
+    srcs = ["main.rs"],
     edition = "2024",
     platform = "//build/platforms:wasip1",
-    deps = DEPS,
+    deps = [":wasm_link", "@crates//:anyhow"],
 )

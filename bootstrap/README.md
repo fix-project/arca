@@ -1,18 +1,17 @@
 # Bootstrap
 
-The bootstrap downloads the Fix LLVM SDK and WASIp1 rootfs with pinned SHA-256
-hashes. It builds wasm2c and the Wasm merger, then converts the Fix compiler
-wrapper, tools, and scheduler into native Fix ELFs. The first
-native build uses Clang and the released LLD. CI selects Clang from the pinned
-native LLVM SDK; local builds discover Clang on the host. The SDK and WASIp1
-rootfs have separate release pins. A seeding tool writes these programs into a
-repository.
+The bootstrap cross-builds upstream Clang, LLD, and wasm2c for WALI on the
+host. The host and guest use the same linker to bind those modules to the
+WALI process library. The first native build uses Clang and LLD from the
+pinned host LLVM release, with Clang resource headers and x86-64 musl headers.
+A seeding tool writes the launcher, loader, and native tools into a repository.
 
 | Target | What it does |
 |---|---|
-| `//bootstrap:stage0` | Stages the released WASIp1 tools and sysroot with wasm2c and the Wasm merger |
-| `//bootstrap:stage1` | Merges the tools with Flatware, translates them to C, and compiles that output as C into native Fix ELFs |
-| `//bootstrap` (`:seed`) | Writes the seed repository archive |
+| `//bootstrap:stage0` | Stages WALI Clang, LLD, and wasm2c, the Wasm merger, and the native headers |
+| `//bootstrap:stage1` | Links WALI tools with the normal process library and builds their native ELFs |
+| `//bootstrap:seed_base` | Writes the initial repository with the compiled launcher, loader, and tools |
+| `//bootstrap` (`:seed`) | Evaluates the startup requests in Fix and archives the resulting coupons |
 | `//bootstrap:compilations` | Rebuilds the compiler inside Fix; its archive carries the compile coupon |
 | `//bootstrap:stability` | Opt-in test: two successive self-hosted compiler generations produce identical certificates |
 
@@ -28,6 +27,10 @@ setjmp/longjmp. Fix Shell uses a 32 MiB native stack for translated programs.
 
 `--//bootstrap:debug` builds the seed's dependencies in debug mode.
 
+The WALI sysroot accepts the upstream newline-delimited environment file.
+When a value contains a newline, Flatware sends a leading NUL followed by
+NUL-delimited entries. WALI musl recognizes both formats.
+
 ```sh
 bazel build //fix/cli:fix //bootstrap:seed
 fix="$PWD/bazel-bin/fix/cli/fix"
@@ -40,6 +43,9 @@ cd fix-repo
 "$fix" eval 42u64
 ```
 
+`bazel run //bootstrap:install` builds the seed and runs the same bootstrap
+command.
+
 `fix bootstrap` creates a store at `$XDG_DATA_HOME/fix/bootstrap/.fix` (default
 `~/.local/share/fix/bootstrap/.fix`), imports and signs the
 seed's compiler, parser, and scheduler, and trusts the compiler. `FIX_UNSIGNED=true` is for isolated staging builds; it leaves newly
@@ -49,26 +55,27 @@ the selections. The seed's scheduler is Hint.
 
 ## Seed
 
-`bootstrap/seed.rs` writes the seed: `seed create DIRECTORY COMPILER WASM2C
-CLANG TOOLCHAIN [NAME=ELF]...`. The trusted author, and the sole `.fix/trust`
-entry, is a Ref to the compiler wrapper ELF. The tool issues directly:
-
-- `fixpoint`, the wrapper's Runnable certificate authored by itself;
-- Runnables for clang, wasm2c, and each `NAME=ELF`;
-- the `compile-resources` Bootstrap tag, authored by the trusted author, over
-  `(wasm2c clang toolchain)`. `toolchain` is the `/toolchain` Flatware tree
-  (the linker and required headers from Stage0, plus `share/fix/` shell
-  resources), imported natively with symlinks followed.
+The trusted author, and the sole `.fix/trust` entry, is a Ref to the compiler
+wrapper ELF. The compiler's authenticated Bootstrap resources contain the
+launcher ELF, read-only filesystem mounts, and a table of exact linked Wasm
+names and their seeded native ELFs. The `/toolchain` bundle exposes Clang's
+resource headers, the native sysroot headers, and the Fix Shell files as Objects.
+The tool binaries are stored as Wasm Refs under `/toolchain/usr/bin`. The
+compiler starts them through the normal `wali` frontend. The loader and
+compiler requests can reuse the seeded results for those Refs.
 
 Seeds are unsigned staging artifacts. Import stores their Tags without authorizing
 them. `--sign` signs the imported Tags with the selected user identities;
 `fix sign --all` can sign them later. Compiler trust is a separate per-user
 setting. Build actions use explicit unsigned staging mode.
 
-The seed has no coupons. It labels `trusted-compiler`, `compile` (the closure
-`("" fixpoint compile-resources)`), `scheduler` and `fix-parser`.
-Additional tools can be compiled or imported later.
+The seed labels `trusted-compiler`, `compile`, `scheduler`, and `fix-parser`.
+It carries verified coupons for the stock tool header probes, Wasm links, and
+compilations. The startup requests use the same deferred file names as the WALI
+loader so the scheduler can reuse their results without fetching the Wasm.
 The enabled code-generation targets remain X86 and WebAssembly.
+The compiler wrapper compiles C with Clang's `cc1` entry point and links
+the objects with LLD.
 
 Use `fix '@compile("program.wasm")'` to compile a file with the configured
 compiler. The default is one translated C unit per 128 KiB of Wasm and a wrapper

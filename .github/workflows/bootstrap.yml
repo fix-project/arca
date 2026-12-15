@@ -39,6 +39,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake clang-format clang-tidy libclang-dev gcc-multilib binaryen cpio libzstd1 zlib1g
       - uses: ./.github/actions/llvm-sdk
+      - name: Enable KVM access
+        run: |
+          sudo modprobe kvm
+          test -c /dev/kvm
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Allow sparse guest memory reservations
+        run: |
+          sysctl vm.overcommit_memory
+          awk '/^(MemTotal|MemAvailable|SwapTotal|CommitLimit|Committed_AS):/' /proc/meminfo
+          sudo sysctl -w vm.overcommit_memory=1
       - name: Build bootstrap seed
         timeout-minutes: 330
         run: bazel build --config=ci //bootstrap:seed

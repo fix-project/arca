@@ -53,6 +53,12 @@ bool bytes_equal(const Bytes *bytes, const uint8_t *data, size_t n) {
       return false;
   return true;
 }
+uint32_t bytes_hash(const uint8_t *data, size_t len, uint32_t seed) {
+  uint32_t hash = seed ^ UINT32_C(2166136261);
+  for (size_t i = 0; i < len; ++i)
+    hash = (hash ^ data[i]) * UINT32_C(16777619);
+  return hash ^ (hash >> 16);
+}
 uint64_t load_le(const uint8_t *p, size_t n) {
   uint64_t value = 0;
   for (size_t i = 0; i < n; i++)

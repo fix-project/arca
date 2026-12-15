@@ -619,7 +619,11 @@ fn schedulers_evaluate_with_only_one_resource_eligible_node() {
     );
     sign_seed(&worker_dir, &worker_agent, true);
     let (_worker, address) = start_worker(&worker_dir, &worker_agent, 2, 2048);
-    for (index, scheduler) in [(0u64, env!("ONEPASS")), (1, env!("HINT"))] {
+    for (index, scheduler) in [
+        (0u64, env!("ONEPASS")),
+        (1, env!("HINT")),
+        (2, env!("WALI_SCHEDULER")),
+    ] {
         let source_dir = directory.join(format!("source-{index}"));
         seed(&source_dir, scheduler);
         configuration(

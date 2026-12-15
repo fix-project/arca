@@ -183,6 +183,7 @@ fn observed(
 ) -> Result<Value, Error> {
     match reply {
         (6, _) => Err(Error::MemoryUnavailable),
+        (8, _) => Err(Error::Busy),
         (0, value) => Ok(value),
         (2, reply) => {
             if as_tree(&reply)?.len()? != 2 {
@@ -238,12 +239,27 @@ pub mod worker {
         coordinated(b"worker_config", &[capture(field)?])?.read_u64()
     }
 
+    struct Constant(core::cell::Cell<Option<u64>>);
+    // One kernel thread polls this scheduler instance.
+    unsafe impl Sync for Constant {}
+    static COUNT: Constant = Constant(core::cell::Cell::new(None));
+    static MEMORY_CAPACITY: Constant = Constant(core::cell::Cell::new(None));
+
+    fn constant(cache: &Constant, field: u64) -> Result<u64, Error> {
+        if let Some(value) = cache.0.get() {
+            return Ok(value);
+        }
+        let value = config(field)?;
+        cache.0.set(Some(value));
+        Ok(value)
+    }
+
     pub fn id() -> Result<u64, Error> {
         config(0)
     }
 
     pub fn count() -> Result<u64, Error> {
-        config(1)
+        constant(&COUNT, 1)
     }
 
     pub fn available_memory() -> Result<u64, Error> {
@@ -251,7 +267,7 @@ pub mod worker {
     }
 
     pub fn memory_capacity() -> Result<u64, Error> {
-        config(4)
+        constant(&MEMORY_CAPACITY, 4)
     }
 
     pub fn monotonic_nanos() -> Result<u64, Error> {
@@ -310,16 +326,17 @@ pub mod queue {
         }
 
         pub fn pop(&self) -> Result<Option<Value>, Error> {
-            let (status, value) = tree![self.0].coordinate(b"queue_pop")?;
+            let (status, value) = crate::abi::coordinate(b"queue_pop", &[capture(self.0)?])?;
             match status {
-                0 => Ok(Some(Value::from_inner(value))),
+                0 => Ok(Some(value)),
                 1 => Ok(None),
                 _ => panic!("queue pop failed"),
             }
         }
 
         pub fn push(&self, value: &Value) -> Result<bool, Error> {
-            let (status, _) = tree![self.0, value].coordinate(b"queue_push")?;
+            let (status, _) =
+                crate::abi::coordinate(b"queue_push", &[capture(self.0)?, value.clone()])?;
             match status {
                 0 => Ok(true),
                 2 => Ok(false),

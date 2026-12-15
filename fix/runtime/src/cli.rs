@@ -114,7 +114,7 @@ pub fn run(arguments: &[String]) -> Result<u8, CliError> {
     } else {
         (false, arguments)
     };
-    let (status, output) = execute(arguments, &KMutex::new(None), None, None)
+    let (status, output) = execute(arguments, &KMutex::new(None), None, None, None)
         .unwrap_or_else(|error| (2, format!("{error}\n")));
     if !no_result || status == 2 {
         File::stdio(StandardStream::Stdout)?.try_write_all(output.as_bytes())?;
@@ -127,6 +127,7 @@ fn execute(
     retained: &KMutex<Option<Arc<crate::storage::repository::RepositoryStorage>>>,
     session: Option<Arc<crate::session::Scheduler>>,
     stdio: Option<u64>,
+    command_id: Option<(common::protocol::session::Id, u64)>,
 ) -> Result<(u8, String), CliError> {
     let mut trust = if let [flag, contents, rest @ ..] = arguments
         && flag == "--trust"
@@ -204,7 +205,7 @@ fn execute(
             .with_workers(workers)
             .with_profile(profile)
             .with_remotes(remotes)
-            .with_session(session, stdio);
+            .with_session(session, stdio, command_id);
         return report(&backend, backend.call(combination));
     }
     if command == "schedule" {
@@ -246,7 +247,7 @@ fn execute(
             .with_workers(workers)
             .with_profile(profile)
             .with_remotes(remotes)
-            .with_session(session, stdio);
+            .with_session(session, stdio, command_id);
         let result = backend
             .schedule(combination, todos)
             .map_err(CliError::Backend)?;
@@ -262,7 +263,7 @@ fn execute(
             .with_workers(workers)
             .with_profile(profile)
             .with_remotes(remotes)
-            .with_session(session, stdio);
+            .with_session(session, stdio, command_id);
         let result = backend.eval(value, scheduler).map_err(CliError::Backend)?;
         return report(&backend, result);
     }
@@ -286,8 +287,14 @@ pub fn daemon(arguments: &[String]) -> Result<(), CliError> {
         let scheduler = scheduler.clone();
         let storage = storage.clone();
         kernel::kthread::spawn(move || {
-            let (status, output) = execute(&arguments, &storage, Some(scheduler), command.stdio)
-                .unwrap_or_else(|error| (2, format!("{error}\n")));
+            let (status, output) = execute(
+                &arguments,
+                &storage,
+                Some(scheduler),
+                command.stdio,
+                Some((command.connection, command.request)),
+            )
+            .unwrap_or_else(|error| (2, format!("{error}\n")));
             kernel::host::session::reply(
                 command.connection,
                 command.request,

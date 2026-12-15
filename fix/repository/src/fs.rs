@@ -32,9 +32,6 @@ pub fn exists(path: &str) -> Result<bool, ErrorKind> {
 
 pub fn read(path: &str) -> Result<Vec<u8>, ErrorKind> {
     let mut file = fs::File::open(path).map_err(error)?;
-    let length = file.metadata().map_err(error)?.len();
-    let progress = (length >= 1024 * 1024)
-        .then(|| common::progress::Progress::bytes("Reading repository data", length));
     let mut bytes = Vec::new();
     let mut buffer = [0; 65536];
     loop {
@@ -43,12 +40,6 @@ pub fn read(path: &str) -> Result<Vec<u8>, ErrorKind> {
             break;
         }
         bytes.extend_from_slice(&buffer[..count]);
-        if let Some(progress) = &progress {
-            progress.inc(count as u64);
-        }
-    }
-    if let Some(progress) = progress {
-        progress.finish();
     }
     Ok(bytes)
 }
@@ -84,14 +75,9 @@ pub fn write_with(path: &str, bytes: &[u8], mode: FileMode) -> Result<(), ErrorK
         .truncate(mode.truncate)
         .open(path)
         .map_err(error)?;
-    let progress = (bytes.len() >= 1024 * 1024)
-        .then(|| common::progress::Progress::bytes("Writing repository data", bytes.len() as u64));
     let result = (|| {
         for chunk in bytes.chunks(65536) {
             file.write_all(chunk)?;
-            if let Some(progress) = &progress {
-                progress.inc(chunk.len() as u64);
-            }
         }
         Ok::<(), std::io::Error>(())
     })();
@@ -99,9 +85,6 @@ pub fn write_with(path: &str, bytes: &[u8], mode: FileMode) -> Result<(), ErrorK
         let _ = fs::remove_file(path);
     }
     result.map_err(error)?;
-    if let Some(progress) = progress {
-        progress.finish();
-    }
     Ok(())
 }
 

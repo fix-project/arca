@@ -14,6 +14,10 @@ pub mod commands;
 pub mod configuration;
 pub mod expressions;
 mod info;
+pub use info::{
+    ClaimFormat, TagIndex, coupon_claim_format, coupon_format, coupons_for_input,
+    kernel_coupon_claim, kernel_coupon_results, recorded_claim_format, related_tags, tag_subject,
+};
 pub mod remotes;
 pub mod shell;
 pub use shell::Shell;
@@ -99,6 +103,9 @@ pub struct Options {
     pub memory_mib: usize,
     pub session_id: Option<[u8; 16]>,
     pub join_session: bool,
+    pub trace_file: Option<PathBuf>,
+    pub telemetry: Option<String>,
+    pub trace_invocation: Option<String>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -116,6 +123,9 @@ impl Default for Options {
             memory_mib: 16384,
             session_id: None,
             join_session: false,
+            trace_file: None,
+            telemetry: None,
+            trace_invocation: None,
         }
     }
 }
@@ -194,8 +204,38 @@ impl Client {
     }
 
     fn ensure_session(&mut self) -> Result<&mut session::Session, Error> {
+        let mode = if self.options.join_session {
+            vmm::service::OpenMode::Join
+        } else if self.options.session_id.is_some() {
+            vmm::service::OpenMode::Explicit
+        } else {
+            vmm::service::OpenMode::Compatible
+        };
+        self.open_session(mode)
+    }
+
+    pub fn status(&mut self) -> Result<common::protocol::control::TopSnapshot, Error> {
+        self.open_session(vmm::service::OpenMode::Observe)?
+            .status()
+            .map_err(error)
+    }
+
+    fn open_session(
+        &mut self,
+        mode: vmm::service::OpenMode,
+    ) -> Result<&mut session::Session, Error> {
         if self.session.is_none() {
-            let remotes = self.remote_config()?;
+            let mut remotes = self.remote_config()?;
+            for names in [
+                &mut remotes.policy.trusted_compilers,
+                &mut remotes.policy.trusted_taggers,
+            ] {
+                for name in names.iter_mut() {
+                    name.make_ascii_lowercase();
+                }
+                names.sort_unstable();
+                names.dedup();
+            }
             let mut arguments = vec![
                 "--trust".into(),
                 remotes.policy.trusted_compilers.join("\n"),
@@ -234,20 +274,24 @@ impl Client {
                 arguments,
                 profile: vmm::profiling::output_directory()
                     .map(|path| path.to_string_lossy().into_owned()),
+                trace_file: self
+                    .options
+                    .trace_file
+                    .as_ref()
+                    .map(|path| {
+                        path.to_str()
+                            .map(String::from)
+                            .ok_or_else(|| message("non-UTF-8 trace path"))
+                    })
+                    .transpose()?,
+                telemetry: self.options.telemetry.clone(),
             };
-            let session = session::Session::open(
-                &self.options.executable,
-                &key,
-                settings,
-                if self.options.join_session {
-                    vmm::service::OpenMode::Join
-                } else if self.options.session_id.is_some() {
-                    vmm::service::OpenMode::Explicit
-                } else {
-                    vmm::service::OpenMode::Compatible
-                },
-            )
-            .map_err(error)?;
+            let mut session =
+                session::Session::open(&self.options.executable, &key, settings, mode)
+                    .map_err(error)?;
+            if session.settings.recording_trace() {
+                session.trace_invocation = self.options.trace_invocation.clone();
+            }
             self.options.session_id = Some(session.settings.id);
             self.options.jobs = session.settings.workers;
             self.options.memory_mib = session.settings.memory >> 20;
@@ -406,6 +450,47 @@ impl Client {
         })?;
         Ok(self.keep(handle))
     }
+    pub(crate) fn lookup_program(
+        &mut self,
+        name: &str,
+        bootstrap_label: &str,
+    ) -> Result<Value, Error> {
+        match self.lookup(name) {
+            Ok(value) => Ok(value),
+            Err(_)
+                if name == bootstrap_label
+                    && matches!(
+                        self.storage.repository().label_name(name),
+                        Err(RepositoryError::MissingLabel { .. })
+                    ) =>
+            {
+                let remote_label = format!("bootstrap:{bootstrap_label}");
+                if self.storage.repository().label_name(&remote_label).is_ok() {
+                    return self.lookup(&remote_label).map_err(|error| {
+                        message(&format!(
+                            "could not read bootstrap program {remote_label}: {error}"
+                        ))
+                    });
+                }
+                let source = bootstrap_store::repository()?;
+                let source_path = source
+                    .to_str()
+                    .ok_or_else(|| message("non-UTF-8 bootstrap path"))?;
+                let bootstrap = (|| {
+                    let repository = Repository::open(source_path).map_err(error)?;
+                    let handle = repository.label_name(bootstrap_label).map_err(error)?;
+                    self.lookup(&hex::encode(handle))
+                })();
+                bootstrap.map_err(|error| message(&format!(
+                    "could not resolve bootstrap program {bootstrap_label:?} in {}: {error}\nInstall the bootstrap store if needed, then run `fix pull bootstrap` in this repository.",
+                    source.display()
+                )))
+            }
+            Err(error) => Err(message(&format!(
+                "could not resolve configured program {name:?}: {error}"
+            ))),
+        }
+    }
     pub fn save(&mut self, value: &Value) -> Result<String, Error> {
         Ok(self
             .storage
@@ -557,7 +642,7 @@ impl Client {
                 .ok_or_else(|| message("compiler memory budget overflow"))?,
         };
         let limits = self.blob(&memory.to_le_bytes())?;
-        let compile = self.lookup(&self.options.compiler.clone())?;
+        let compile = self.lookup_program(&self.options.compiler.clone(), "compile")?;
         let mut fields = vec![limits, compile, module.clone()];
         if let Some(units) = options.units {
             fields.push(self.blob(&units.to_le_bytes())?);
@@ -572,9 +657,17 @@ impl Client {
         self.strict(&application)
     }
 
+    fn scheduler_value(&mut self) -> Result<Value, Error> {
+        if cfg!(feature = "no_user_scheduler") {
+            self.tree(&[])
+        } else {
+            self.lookup_program(&self.options.scheduler.clone(), "scheduler")
+        }
+    }
+
     fn scheduler_request(&mut self, mode: &str, input: &Value) -> Result<Value, Error> {
         let mode = self.blob(mode.as_bytes())?;
-        let scheduler = self.lookup(&self.options.scheduler.clone())?;
+        let scheduler = self.scheduler_value()?;
         let limits = self.blob(&(1u64 << 30).to_le_bytes())?;
         self.tree(&[limits, scheduler, mode, input.clone()])
     }
@@ -702,10 +795,7 @@ impl Client {
                     .is_ok_and(|value| value.trim() == input)
             })
         });
-        let progress = common::progress::Progress::advised(format!(
-            "{operation} {}",
-            label.as_deref().unwrap_or(input)
-        ));
+        let _progress = common::progress::Progress::advised();
         let configuration = self.remote_config()?;
         fixtrust::Trust::parse(&configuration.policy.trusted_compilers.join("\n"))
             .map_err(|failure| message(&failure.to_string()))?;
@@ -731,7 +821,6 @@ impl Client {
         let name = std::str::from_utf8(&output).map_err(error)?.trim();
         let value = self.lookup(name)?;
         if status == 0 {
-            progress.finish();
             return Ok(value);
         }
         let message = self.get(&value, 1)?;
@@ -891,7 +980,7 @@ impl Client {
         self.ensure_session()?;
         let start = std::time::Instant::now();
         let name = self.save(value)?;
-        let scheduler = self.lookup(&self.options.scheduler.clone())?;
+        let scheduler = self.scheduler_value()?;
         let scheduler = self.save(&scheduler)?;
         if self.profile {
             common::progress::println(format!("profile evaluate input: {:?}", start.elapsed()));

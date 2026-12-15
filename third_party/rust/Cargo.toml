@@ -57,11 +57,18 @@ regex = "=1.13.1"
 rustc-demangle = "=0.1.28"
 snafu = { version = "=0.9.2", features = ["std"] }
 syn = { version = "=3.0.5", features = ["full"] }
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "json"] }
+tracing-timing = { version = "=0.7.0", default-features = false, features = ["layer"] }
+tracing-opentelemetry = { version = "=0.34.0", default-features = false }
+opentelemetry-appender-tracing = { version = "=0.33.0", default-features = false }
+opentelemetry = { version = "=0.33.1", default-features = false, features = ["logs", "metrics", "trace"] }
+opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["logs", "metrics", "trace"] }
+opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "logs", "metrics", "trace", "with-serde"] }
 vmm-sys-util = "=0.15.0"
 
-[target.'cfg(target_os = "wasi")'.dependencies]
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tracing = { version = "=0.1.44", default-features = false, features = ["attributes"] }
 wasm-encoder = { version = "=0.245.1", features = ["std", "wasmparser"] }
 wasmparser = "=0.245.1"
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
 dlmalloc = { version = "=0.2.14", features = ["global"] }

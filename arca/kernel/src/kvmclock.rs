@@ -108,9 +108,8 @@ fn info_and_tsc_to_duration(info: CpuTimeInfo, tsc: u64) -> Duration {
     } else {
         time >> -info.tsc_shift
     };
-    let time = time.widening_mul(info.tsc_to_system_mul as u64);
-    let time = time.wrapping_add(info.system_time as u128);
-    Duration::from_nanos(time as u64)
+    let nanos = (time.widening_mul(info.tsc_to_system_mul as u64) >> 32) as u64;
+    Duration::from_nanos(info.system_time.wrapping_add(nanos))
 }
 
 #[inline]
@@ -121,15 +120,13 @@ pub fn time_since_boot() -> Duration {
 
 #[inline]
 pub fn now() -> OffsetDateTime {
-    let boot_time = read_boot_time();
-    let boot_time =
-        Duration::from_secs(boot_time.sec as u64) + Duration::from_nanos(boot_time.nsec as u64);
-    let current_time = time_since_boot();
-    let now = boot_time + current_time;
-    let sec = now.as_secs();
-    let nsec = now.subsec_nanos();
-    let timestamp = (sec as i128) * 1_000_000_000 + nsec as i128;
-    OffsetDateTime::from_unix_timestamp_nanos(timestamp).unwrap()
+    boot_time() + time_since_boot()
+}
+
+pub(crate) fn boot_time() -> OffsetDateTime {
+    let clock = read_boot_time();
+    let ns = i128::from(clock.sec) * 1_000_000_000 + i128::from(clock.nsec);
+    OffsetDateTime::from_unix_timestamp_nanos(ns).unwrap()
 }
 
 #[inline]
