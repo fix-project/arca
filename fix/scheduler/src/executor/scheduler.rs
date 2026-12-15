@@ -39,14 +39,9 @@ pub trait Scheduler {
         Ok(())
     }
 
-    /// Publish the result of a local session evaluation request.
-    fn session_result(&self, result: Value) -> Result<Value, Error> {
-        if crate::kernel::worker::returns_coupon()? {
-            crate::storage::cache(&result, true)?;
-            Ok(result)
-        } else {
-            crate::collector::result(&result)
-        }
+    /// Handle a completed evaluation request before returning its result.
+    fn complete(&self, _result: &Value) -> Result<(), Error> {
+        Ok(())
     }
 
     /// Supply the diagnostic for a failed local session request.

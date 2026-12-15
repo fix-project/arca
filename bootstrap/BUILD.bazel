@@ -102,7 +102,6 @@ wasm_tools(name = "stage0", tags = ["manual"])
 native_generation("stage1")
 native_program(name = "compile", src = "//programs/fix:compile_module", directory = "compile", partitions = COMPILER_UNITS)
 native_program(name = "scheduler", src = "//programs/fix:scheduler_module", directory = "scheduler")
-native_program(name = "collector", src = "//fix/proof/collector:module", directory = "collector")
 
 copy_to_directory(
     name = "simde_headers",
@@ -143,7 +142,6 @@ seed_repository(
     toolchain = ":toolchain_files",
     programs = {
         ":scheduler_link": "scheduler",
-        ":collector_link": "collector",
         "//programs/fix/parser:parser_elf": "fix-parser",
     },
     tags = ["manual"],

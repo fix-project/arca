@@ -7,7 +7,6 @@ use kernel::prelude::{Arc, format};
 pub(super) struct Evaluation {
     pub(super) runtime: Arc<FixOnArca>,
     scheduler: Tree,
-    collector: Tree,
     workers: usize,
 }
 
@@ -18,18 +17,15 @@ impl Evaluation {
 
     pub(super) fn with_scheduler(runtime: FixOnArca, workers: usize, fixture: &str) -> Self {
         let scheduler = test_program(runtime.storage(), kernel::testing::fixture(fixture));
-        let collector = test_program(runtime.storage(), kernel::testing::fixture("FIX_COLLECTOR"));
         let compiler = Blob::canonical(stdlib::PRIMITIVES[0].1)
             .unwrap()
             .object()
             .into_ref();
-        let mut trust =
+        let trust =
             fixruntime::arca::trust::Trust::parse(&format!("{}\n", compiler.as_handle())).unwrap();
-        trust.add_tagger(runtime.storage(), collector).unwrap();
         Self {
             runtime: Arc::new(runtime.with_trust(trust)),
             scheduler,
-            collector,
             workers,
         }
     }
@@ -44,7 +40,6 @@ impl Evaluation {
             Blob::literal(&(2u64 << 30).to_le_bytes()).unwrap().into(),
             self.scheduler.into(),
             mode.into(),
-            self.collector.into(),
             input,
         ]);
         let destination = self.runtime.clone();

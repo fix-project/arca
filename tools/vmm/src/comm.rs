@@ -382,7 +382,6 @@ impl Control {
                 host,
                 repository,
                 scheduler,
-                collector,
             } => {
                 if host.is_empty() || host.starts_with('-') || repository.is_empty() {
                     return Response::Err(IoErrorKind::InvalidInput);
@@ -393,28 +392,20 @@ impl Control {
                     .arg("-T")
                     .arg("--")
                     .arg(&host)
-                    .args(["fix", "-C", &path])
-                    .args([
-                        "--session-id",
-                        &self
-                            .session
-                            .session_id
-                            .iter()
-                            .map(|byte| format!("{byte:02x}"))
-                            .collect::<String>(),
-                    ]);
+                    .args(["fix", "-C", &path]);
+                let session_id = self
+                    .session
+                    .session_id
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
                 if let Some(scheduler) = scheduler {
                     command
-                        .arg("--scheduler")
-                        .arg(quote_remote_path(&scheduler));
-                }
-                if let Some(collector) = collector {
-                    command
-                        .arg("--collector")
-                        .arg(quote_remote_path(&collector));
+                        .arg("--config")
+                        .arg(quote_remote_path(&format!("scheduler={scheduler}")));
                 }
                 match command
-                    .args(["serve", "--stdio"])
+                    .args(["serve", "--stdio", "--session-id", &session_id])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())

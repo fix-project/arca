@@ -9,7 +9,7 @@ fn autoconfigure_pins_the_bootstrap_programs() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let repository = Repository::init(path.to_str().unwrap()).unwrap().unsigned();
     let mut names = Vec::new();
-    for (index, label) in ["scheduler", "collector", "fix-parser", "compile"]
+    for (index, label) in ["scheduler", "fix-parser", "compile"]
         .into_iter()
         .enumerate()
     {
@@ -22,9 +22,8 @@ fn autoconfigure_pins_the_bootstrap_programs() {
     fixcli::configuration::autoconfigure(&repository).unwrap();
     let config = read_config(&config_path.join("config")).unwrap();
     assert_eq!(config.scheduler.as_deref(), Some(names[0].as_str()));
-    assert_eq!(config.collector.as_deref(), Some(names[1].as_str()));
-    assert_eq!(config.parser.as_deref(), Some(names[2].as_str()));
-    assert_eq!(config.compiler.as_deref(), Some(names[3].as_str()));
+    assert_eq!(config.parser.as_deref(), Some(names[1].as_str()));
+    assert_eq!(config.compiler.as_deref(), Some(names[2].as_str()));
 
     let replacement = repository.create_blob(&[42; 40]).unwrap();
     repository

@@ -4,7 +4,10 @@ use fixscheduler::{
     io::Io,
     kernel::{Advice, worker},
 };
-use fixwasm::{Error, backend::Value};
+use fixwasm::{
+    Error,
+    backend::{Tree, Value},
+};
 use rustpython_vm::{
     PyObjectRef, PyRef, PyResult, VirtualMachine,
     builtins::{PyBaseExceptionRef, PyTuple, PyUtf8StrRef},
@@ -17,6 +20,7 @@ struct PythonScheduler<'vm> {
     policy: PyObjectRef,
     invoke: PyObjectRef,
     advice: PyObjectRef,
+    retain: PyObjectRef,
     exception: RefCell<Option<PyBaseExceptionRef>>,
 }
 
@@ -67,12 +71,13 @@ impl PythonScheduler<'_> {
             let operation: PyUtf8StrRef = operation.clone().try_into_value(vm)?;
             let value: PyRef<HandleValue> = value.clone().try_into_value(vm)?;
             let value = &value.0;
+            let mut retain = |coupon: &Tree| self.retain_coupon(coupon, false);
             let result = match operation.as_str() {
-                "eval" => self.default_eval(value).await,
-                "think" => self.default_think(value).await,
-                "force" => self.default_force(value).await,
-                "apply" => self.default_apply(value.clone()).await,
-                "select" => self.default_select(value).await,
+                "eval" => fixscheduler::collector::eval(self, value, &mut retain).await,
+                "think" => fixscheduler::collector::think(self, value, &mut retain).await,
+                "force" => fixscheduler::collector::force(self, value, &mut retain).await,
+                "apply" => fixscheduler::collector::apply(self, value, &mut retain).await,
+                "select" => fixscheduler::collector::select(self, value, &mut retain).await,
                 "load" => self.default_load(value).await,
                 _ => return Err(vm.new_value_error("unknown scheduler operation")),
             };
@@ -116,15 +121,40 @@ impl Scheduler for PythonScheduler<'_> {
         Ok(())
     }
 
-    fn session_result(&self, result: Value) -> Result<Value, Error> {
-        Ok(result)
-    }
-
     fn take_error_detail(&self) -> Option<String> {
         let exception = self.exception.take()?;
         let mut message = String::new();
         let _ = self.vm.write_exception(&mut message, &exception);
         Some(message)
+    }
+
+    fn complete(&self, result: &Value) -> Result<(), Error> {
+        let coupon = fixscheduler::collector::coupon(result.clone())?;
+        self.retain_coupon(&coupon, true)
+    }
+}
+
+impl PythonScheduler<'_> {
+    fn retain_coupon(&self, coupon: &Tree, complete: bool) -> Result<(), Error> {
+        let vm = self.vm;
+        let persist: bool = self.report(
+            self.retain
+                .call(
+                    (
+                        self.policy.clone(),
+                        HandleValue::wrap(coupon.as_value().clone(), vm),
+                        vm.ctx.new_bool(complete),
+                    ),
+                    vm,
+                )
+                .and_then(|value| value.try_into_value(vm)),
+        )?;
+        if persist {
+            fixscheduler::storage::persist(coupon)?;
+        } else {
+            fixscheduler::storage::cache(coupon)?;
+        }
+        Ok(())
     }
 }
 
@@ -132,20 +162,19 @@ pub(crate) fn run(
     policy: PyObjectRef,
     invoke: PyObjectRef,
     advice: PyObjectRef,
+    retain: PyObjectRef,
     vm: &VirtualMachine,
 ) -> PyResult<PyRef<HandleValue>> {
     let combination = fixwasm::backend::combination();
-    if combination.len() != 5 {
+    if combination.len() != 4 {
         return Err(vm.new_type_error("expected a scheduler invocation"));
-    }
-    if worker::returns_coupon().map_err(|e| fix_error(e, vm))? {
-        return Err(vm.new_value_error("Python schedulers require --memoize never"));
     }
     let policy = PythonScheduler {
         vm,
         policy,
         invoke,
         advice,
+        retain,
         exception: RefCell::new(None),
     };
     let combination =

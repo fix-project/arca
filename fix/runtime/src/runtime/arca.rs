@@ -7,8 +7,8 @@ use crate::storage::repository::RepositoryStorage;
 use crate::storage::{ImmutableBytes, Storage};
 use alloc::{collections::BTreeMap, sync::Arc};
 use common::protocol::control::{EvaluationPhase, EvaluationStep};
-use fix::Memoization;
 mod checkpoint;
+mod collector;
 mod continuation;
 mod handles;
 mod images;
@@ -156,8 +156,7 @@ pub enum CoordinationAction {
 #[derive(Debug)]
 pub struct FixOnArca<S = MemoryStorage> {
     storage: Store<S>,
-    memoization: Option<Arc<RepositoryStorage>>,
-    pub(crate) memoize: Memoization,
+    saved_claims: Option<Arc<RepositoryStorage>>,
 }
 
 const WASM_TRAP_UNREACHABLE: u32 = 5;
@@ -235,26 +234,8 @@ impl<S: Storage + AsRef<MemoryStorage>> Runtime for FixOnArca<S> {
             combination.as_handle().is_value(),
             "application requires an evaluated combination"
         );
-        if self.memoization.is_some() {
-            let contents = self.storage.get_tree(combination)?;
-            crate::runtime::memory_limit(&self.storage, &contents)?;
-            let apply = self.storage.add_blob(&2u64.to_le_bytes());
-            for coupon in self
-                .cached_claims(&[apply.into(), combination.into()])
-                .unwrap()
-            {
-                let fields = self.storage.get_tree(coupon).unwrap();
-                if fields.len() == 2 && trust::is_kernel_author(fields[0]) {
-                    return Ok(coupon);
-                }
-            }
-        }
         let result = self.storage.execute(combination, false)?;
-        let coupon = self.storage.certificate(2, combination.into(), result);
-        if self.memoization.is_some() {
-            self.index_claim(coupon.into()).unwrap();
-        }
-        Ok(coupon)
+        Ok(self.storage.certificate(2, combination.into(), result))
     }
 }
 
@@ -300,30 +281,10 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
             .map_err(|_| "could not index claim")
     }
 
-    pub(crate) fn persists_coupon(&self, recommendation: u64) -> bool {
-        match self.memoize {
-            Memoization::Always => true,
-            Memoization::Never => false,
-            Memoization::Auto => recommendation != 0,
-        }
-    }
-
-    pub(crate) fn cached_claims(&self, prefix: &[Handle]) -> Result<Vec<Tree>, &'static str> {
-        self.claims(prefix, None)
-    }
-
     pub fn cached_claims_in(
         &self,
         prefix: &[Handle],
         saved: &SavedClaims,
-    ) -> Result<Vec<Tree>, &'static str> {
-        self.claims(prefix, Some(saved))
-    }
-
-    fn claims(
-        &self,
-        prefix: &[Handle],
-        saved: Option<&SavedClaims>,
     ) -> Result<Vec<Tree>, &'static str> {
         let [operation, input] = prefix else {
             return Err("expected operation and input");
@@ -343,18 +304,12 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
                 }
             }
         }
-        if let Some(cache) = &self.memoization {
+        if let Some(cache) = &self.saved_claims {
             if !operation.is_canonical() {
                 return Ok(coupons);
             }
             let prefix = [*operation, canonical];
-            let stored = match saved {
-                Some(saved) => saved.get(cache.repository(), &prefix)?,
-                None => cache
-                    .repository()
-                    .claims(&prefix)
-                    .map_err(|_| "could not read saved claims")?,
-            };
+            let stored = saved.get(cache.repository(), &prefix)?;
             for coupon in stored {
                 if !coupons
                     .iter()
@@ -371,8 +326,7 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
     pub fn new(storage: S) -> Self {
         Self {
             storage: Store::new(storage),
-            memoization: None,
-            memoize: Memoization::Auto,
+            saved_claims: None,
         }
     }
 
@@ -419,10 +373,6 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
 
     pub(crate) fn keep_memory(&self, memory: kernel::memory::FreeMemory) {
         self.storage.memory().keep_memory(memory);
-    }
-
-    pub fn trusts_tagger(&self, callable: Tree) -> Result<bool, trust::TrustError> {
-        self.storage.trust.is_tagger(&self.storage, callable)
     }
 
     /// Runs an application or privileged callable, yielding each advice event to the caller.
@@ -561,6 +511,11 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
     }
 
     /// Runs outside deterministic Fix semantics and must not receive an application coupon.
+    /// Exchanges `[rule, lhs, rhs, witnesses]` for a kernel-authored coupon.
+    pub fn collect(&self, request: Tree) -> Option<Tree> {
+        collector::collect(&self.storage, request)
+    }
+
     pub fn execute_privileged(&self, combination: Tree) -> Result<Handle, ExecutionError> {
         self.storage.execute(combination, true)
     }
@@ -587,12 +542,9 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
 }
 
 impl FixOnArca<Arc<RepositoryStorage>> {
-    pub fn memoized(storage: Arc<RepositoryStorage>, mode: Memoization) -> Self {
+    pub fn with_saved_claims(storage: Arc<RepositoryStorage>) -> Self {
         let mut runtime = Self::new(storage.clone());
-        if mode != Memoization::Never {
-            runtime.memoization = Some(storage);
-        }
-        runtime.memoize = mode;
+        runtime.saved_claims = Some(storage);
         runtime
     }
 }
