@@ -57,29 +57,15 @@ impl Drop for Background {
     }
 }
 
-struct Pending {
-    token: u64,
-    consumed: bool,
-    application: bool,
-}
+struct Pending(u64);
+
 impl Drop for Pending {
     fn drop(&mut self) {
-        let registration = REGISTRATIONS.0.borrow_mut().remove(&self.token);
-        if !self.consumed {
-            if let Some(result) = registration.and_then(|registration| registration.result) {
-                if self.application {
-                    let _ = (|| -> Result<(), Error> {
-                        let reply = as_tree(&result)?;
-                        if reply.get(0).read_u64()? == 2 {
-                            let event = as_tree(&capture(reply.get(1))?)?;
-                            coordinate(b"callable_discard", &[capture(event.get(0))?])?;
-                        }
-                        Ok(())
-                    })();
-                }
-            } else {
-                let _ = coordinate(b"effect_discard", &[capture(self.token).unwrap()]);
-            }
+        let registration = REGISTRATIONS.0.borrow_mut().remove(&self.0);
+        if registration.is_some_and(|registration| registration.result.is_none())
+            && let Ok(token) = capture(self.0)
+        {
+            let _ = coordinate(b"effect_discard", &[token]);
         }
     }
 }
@@ -165,13 +151,9 @@ impl Io {
         if status != 0 {
             return Err(Error::WrongType);
         }
-        let mut pending = Pending {
-            token: token.read_u64()?,
-            consumed: false,
-            application: operation == b"application_start",
-        };
+        let pending = Pending(token.read_u64()?);
         REGISTRATIONS.0.borrow_mut().insert(
-            pending.token,
+            pending.0,
             Registration {
                 waker: None,
                 result: None,
@@ -179,9 +161,9 @@ impl Io {
         );
         poll_fn(|cx| {
             let mut registrations = REGISTRATIONS.0.borrow_mut();
-            let registration = registrations.get_mut(&pending.token).unwrap();
+            let registration = registrations.get_mut(&pending.0).unwrap();
             if let Some(value) = registration.result.take() {
-                pending.consumed = true;
+                registrations.remove(&pending.0);
                 Poll::Ready((|| {
                     let reply = as_tree(&value)?;
                     Ok((reply.get(0).read_u64()?, capture(reply.get(1))?))

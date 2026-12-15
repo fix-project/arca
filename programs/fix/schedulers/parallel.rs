@@ -61,18 +61,18 @@ impl Scheduler for Parallel<'_> {
             .await
     }
     /// For apply, reuse a coupon or queue dependency work.
-    async fn apply(&self, input: &Value) -> Result<Value, Error> {
-        if let Some(coupon) = collector::claims(2, input)?.into_iter().next() {
-            fixscheduler::kernel::cached(2, input)?;
+    async fn apply(&self, input: Value) -> Result<Value, Error> {
+        if let Some(coupon) = collector::claims(2, &input)?.into_iter().next() {
+            fixscheduler::kernel::cached(2, &input)?;
             return Ok(coupon);
         }
-        let node = Node::apply(input)?;
+        let node = Node::apply(&input)?;
         if self.graph.current().is_some() {
             return self.graph.defer(&node).await;
         }
         self.graph
             .evaluate(&node, async {
-                collector::apply(self, input, &mut |coupon| self.retain(coupon)).await
+                collector::apply(self, &input, &mut |coupon| self.retain(coupon)).await
             })
             .await
     }

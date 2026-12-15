@@ -23,11 +23,18 @@ fn main() {
 }
 
 fn test_runtime() -> FixOnArca {
+    test_runtime_with_storage(fixstorage::memory::MemoryStorage::default())
+}
+
+fn test_runtime_with_storage<S>(storage: S) -> FixOnArca<S>
+where
+    S: fixstorage::Storage + AsRef<fixstorage::memory::MemoryStorage>,
+{
     let author = fixhandle::Blob::canonical(stdlib::PRIMITIVES[0].1)
         .unwrap()
         .object()
         .into_ref();
-    FixOnArca::default().with_trust(
+    FixOnArca::new(storage).with_trust(
         fixruntime::arca::trust::Trust::parse(&format!("{}\n", author.as_handle())).unwrap(),
     )
 }

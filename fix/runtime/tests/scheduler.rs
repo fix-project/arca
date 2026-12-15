@@ -1,4 +1,4 @@
-use super::{evaluation::Evaluation, test_program, test_runtime};
+use super::{evaluation::Evaluation, test_program, test_runtime, test_runtime_with_storage};
 use fixruntime::{Blob, Handle, Runtime, Thunk, Tree, arca::FixOnArca, stdlib};
 use kernel::prelude::Vec;
 
@@ -34,6 +34,46 @@ fn scheduler_tcp_listener_round_trip() {
     let report = start(runtime.clone(), combination, 1, PersistenceOnly(Ok)).unwrap();
     let result = Blob::try_from(report.result.unwrap()).unwrap();
     assert_eq!(storage.get_blob(result).unwrap().as_ref(), b"roundtrip");
+}
+
+#[kernel::test]
+fn scheduler_evicts_only_with_a_saved_copy_and_a_matching_coupon() {
+    use fixruntime::{
+        Storage,
+        repository::Repository,
+        storage::repository::RepositoryStorage,
+        user_scheduler_driver::{RepositoryServices, start},
+    };
+    use kernel::prelude::Arc;
+
+    let storage = Arc::new(RepositoryStorage::new(
+        Repository::init(".eviction-test").unwrap().unsigned(),
+    ));
+    let runtime = Arc::new(test_runtime_with_storage(storage.clone()));
+    let scheduler = test_program(&*storage, kernel::testing::fixture("FIX_EVICT_RUN"));
+    let identity = test_program(&*storage, stdlib::PRIMITIVES[0].1);
+    let collector = test_program(&*storage, kernel::testing::fixture("FIX_COLLECTOR"));
+    let combination = storage.add_tree(&[
+        Blob::literal(&(512u64 << 20).to_le_bytes()).unwrap().into(),
+        scheduler.into(),
+        identity.into(),
+        collector.into(),
+    ]);
+    let services = RepositoryServices {
+        storage: storage.clone(),
+        todos: Vec::new(),
+        remotes: Arc::default(),
+    };
+    let report = start(runtime, combination, 1, services).unwrap();
+    let result = report.result.unwrap_or_else(|error| {
+        let fields = storage.get_tree(error).unwrap();
+        let message = storage
+            .get_blob(Blob::try_from(fields[1]).unwrap())
+            .unwrap();
+        panic!("{}", core::str::from_utf8(&message).unwrap());
+    });
+    let result = Blob::try_from(result).unwrap();
+    assert_eq!(storage.get_blob(result).unwrap().as_ref(), b"reloaded");
 }
 
 #[kernel::test]

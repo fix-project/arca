@@ -19,7 +19,7 @@ pub trait Scheduler {
         self.default_force(input).await
     }
     /// Apply an evaluated combination.
-    async fn apply(&self, input: &Value) -> Result<Value, Error> {
+    async fn apply(&self, input: Value) -> Result<Value, Error> {
         self.default_apply(input).await
     }
     /// Obtain an Apply coupon for an evaluated combination.
@@ -91,8 +91,9 @@ pub trait Scheduler {
             }
             let data = self.load(input).await?;
             let evaluated = Box::pin(self.eval(&data)).await?;
+            drop(data);
             match kind {
-                ThunkType::Application => self.apply(&evaluated).await,
+                ThunkType::Application => self.apply(evaluated).await,
                 ThunkType::Selection => self.select(&evaluated).await,
                 _ => unreachable!(),
             }
@@ -117,8 +118,8 @@ pub trait Scheduler {
     }
 
     /// Run an ordinary application without requesting an Apply coupon.
-    async fn default_apply(&self, input: &Value) -> Result<Value, Error> {
-        let evaluation = crate::progress::evaluation(2, input);
+    async fn default_apply(&self, input: Value) -> Result<Value, Error> {
+        let evaluation = crate::progress::evaluation(2, &input);
         let result = crate::kernel::run(input, &mut |advice| self.on_advice(advice)).await;
         evaluation.finish(result)
     }

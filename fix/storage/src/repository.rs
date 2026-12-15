@@ -1,6 +1,6 @@
 use super::*;
 use crate::platform::Mutex;
-use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use fixrepository::{Repository, RepositoryError};
 use memory::ShardedMap;
 
@@ -13,7 +13,6 @@ pub struct RepositoryStorage {
     memory: memory::MemoryStorage,
     /// One gate per Object being read, so concurrent loads read it once.
     loading: ShardedMap<[u8; HANDLE_SIZE], Arc<Mutex<()>>>,
-    resident: ShardedMap<[u8; HANDLE_SIZE], ()>,
     load_observer: Mutex<Option<Arc<LoadObserver>>>,
     names_loaded: Mutex<bool>,
     todos: Mutex<BTreeMap<[u8; HANDLE_SIZE], Option<Handle>>>,
@@ -47,7 +46,6 @@ impl RepositoryStorage {
             sources: Vec::new(),
             memory: memory::MemoryStorage::default(),
             loading: ShardedMap::default(),
-            resident: ShardedMap::default(),
             load_observer: Mutex::new(None),
             names_loaded: Mutex::new(false),
             todos: Mutex::new(BTreeMap::new()),
@@ -179,20 +177,41 @@ impl RepositoryStorage {
     }
 
     fn load_object(&self, object: Object) -> bool {
-        let handle: Handle = object.into();
-        if matches!(handle.name(), Name::Literal(_)) || self.memory.contains(handle) {
-            return true;
+        match object.view() {
+            ObjectView::Blob(blob) => self.pin_blob(*blob).is_ok(),
+            ObjectView::Tree(tree) => self
+                .load_canonical(
+                    object,
+                    || self.memory.contains((*tree).into()).then_some(()),
+                    |bytes| {
+                        unsafe { self.memory.insert_canonical(object, bytes) };
+                        Some(())
+                    },
+                )
+                .is_some(),
         }
+    }
+
+    fn load_canonical<T>(
+        &self,
+        object: Object,
+        resident: impl Fn() -> Option<T>,
+        admit: impl FnOnce(ImmutableBytes) -> Option<T>,
+    ) -> Option<T> {
+        if let Some(value) = resident() {
+            return Some(value);
+        }
+        let handle: Handle = object.into();
         if !matches!(handle.name(), Name::Canonical(_)) {
-            return false;
+            return None;
         }
         let key = *handle.as_bytes();
         let gate = self
             .loading
             .with(&key, |loading| loading.entry(key).or_default().clone());
         let _loading = gate.lock();
-        if self.memory.contains(handle) {
-            return true;
+        if let Some(value) = resident() {
+            return Some(value);
         }
         let observer = self.load_observer.lock().clone();
         if let Some(observer) = &observer {
@@ -221,17 +240,14 @@ impl RepositoryStorage {
             }
             Err(error)
         });
-        if let Ok(bytes) = &bytes {
-            unsafe {
-                self.memory
-                    .insert_canonical(object, ImmutableBytes::new(bytes));
-            }
-        }
+        let value = bytes
+            .ok()
+            .and_then(|bytes| admit(ImmutableBytes::new(&bytes)));
         self.loading.with(&key, |loading| loading.remove(&key));
         if let Some(observer) = observer {
-            observer(object, Some(bytes.is_ok()));
+            observer(object, Some(value.is_some()));
         }
-        bytes.is_ok()
+        value
     }
 
     fn publish_thunk(&self, thunk: Thunk) -> Result<(), RepositoryError> {
@@ -261,6 +277,15 @@ impl Storage for RepositoryStorage {
 
     fn identify(&self, bytes: &[u8; HANDLE_SIZE]) -> Result<Handle, StorageError> {
         self.memory.identify(bytes).or_else(|_| {
+            if Handle::parse_ref(bytes)
+                .is_ok_and(|view| matches!(view.name(), Name::Machine { .. }))
+            {
+                let handle =
+                    unsafe { Handle::parse(*bytes) }.map_err(|_| StorageError::NotFound)?;
+                let blob = Blob::try_from(handle).map_err(|_| StorageError::NotFound)?;
+                self.pin_blob(blob)?;
+                return Ok(handle);
+            }
             self.repository
                 .lookup(bytes)
                 .or_else(|error| {
@@ -274,58 +299,28 @@ impl Storage for RepositoryStorage {
     }
 
     fn load(&self, handle: Handle) {
-        if !matches!(handle.view(), HandleView::Object(_))
-            || self.resident.with(handle.as_bytes(), |resident| {
-                resident.contains_key(handle.as_bytes())
-            })
-        {
-            return;
-        }
-        let mut pending = vec![(handle, None)];
+        let mut pending = alloc::vec![handle];
         let mut visited = hashbrown::HashSet::new();
-        let mut failures = 0usize;
-        while let Some((handle, completed)) = pending.pop() {
-            let key = *handle.as_bytes();
-            if let Some(previous) = completed {
-                if previous == failures {
-                    self.resident
-                        .with(&key, |resident| resident.insert(key, ()));
-                }
-                continue;
-            }
+        while let Some(handle) = pending.pop() {
             let HandleView::Object(object) = handle.view() else {
                 continue;
             };
-            if self
-                .resident
-                .with(&key, |resident| resident.contains_key(&key))
+            if visited.insert(*handle.as_bytes())
+                && self.load_object(*object)
+                && let ObjectView::Tree(tree) = object.view()
+                && let Some(children) = self.memory.present_children(*tree)
             {
-                continue;
-            }
-            if !visited.insert(key) || !self.load_object(*object) {
-                failures += 1;
-                continue;
-            }
-            match object.view() {
-                ObjectView::Blob(_) => {
-                    self.resident
-                        .with(&key, |resident| resident.insert(key, ()));
-                }
-                ObjectView::Tree(tree) => {
-                    if let Some(children) = self.memory.present_children(*tree) {
-                        pending.push((handle, Some(failures)));
-                        pending.extend(children.into_vec().into_iter().map(|child| (child, None)));
-                    } else {
-                        failures += 1;
-                    }
-                }
+                pending.extend(children);
             }
         }
     }
 
     fn has_blob(&self, name: Blob) -> bool {
-        self.memory.has_blob(name)
-            || self.repository.has_backing(name.object()).unwrap_or(false)
+        if self.memory.has_blob(name) {
+            return true;
+        }
+        let name = self.memory.saved_blob(name).unwrap_or(name);
+        self.repository.has_backing(name.object()).unwrap_or(false)
             || self
                 .sources
                 .iter()
@@ -363,11 +358,43 @@ impl Storage for RepositoryStorage {
         self.get_tree_backing(tree)?.read_handles()
     }
     fn get_blob_backing(&self, blob: Blob) -> Result<ImmutableBytes, StorageError> {
-        self.memory.get_blob_backing(blob).or_else(|_| {
-            self.load(blob.into());
-            self.memory.get_blob_backing(blob)
-        })
+        self.pin_blob(blob).map(|backing| backing.as_ref().clone())
     }
+
+    fn pin_blob(&self, blob: Blob) -> Result<Arc<ImmutableBytes>, StorageError> {
+        match self.memory.pin_blob(blob) {
+            Err(StorageError::NotFound) => {}
+            result => return result,
+        }
+        if let Some(saved) = self.memory.saved_blob(blob) {
+            return self
+                .load_canonical(
+                    saved.into(),
+                    || self.memory.pin_blob(blob).ok(),
+                    |bytes| self.memory.restore_saved_blob(blob, saved, bytes),
+                )
+                .ok_or(StorageError::NotFound);
+        }
+        self.load_canonical(
+            blob.into(),
+            || self.memory.pin_blob(blob).ok(),
+            |bytes| {
+                let backing = self.memory.admit_canonical_blob(blob, bytes);
+                self.memory.register_names([*blob.as_handle().as_bytes()]);
+                Some(backing)
+            },
+        )
+        .ok_or(StorageError::NotFound)
+    }
+
+    fn evict_blob(&self, blob: Blob, saved: Option<Blob>) -> bool {
+        let saved = saved.unwrap_or(blob);
+        matches!(saved.as_handle().name(), Name::Canonical(_))
+            && self
+                .memory
+                .evict_saved_blob(blob, saved, || self.repository.read_blob(saved).is_ok())
+    }
+
     fn get_tree_backing(&self, tree: Tree) -> Result<ImmutableBytes, StorageError> {
         self.memory.get_tree_backing(tree).or_else(|_| {
             self.load_object(tree.into());

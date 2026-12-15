@@ -230,8 +230,10 @@ pub fn advise(value: Reference, key: &[u8], payload: &[u8]) {
 }
 
 pub fn coordinate(destination: Reference, name: &[u8], arguments: Reference) -> u64 {
-    crate::locals::lift(&[arguments]);
+    crate::locals::lift_all();
+    let changes = crate::descriptors::take_changes();
     let reply = operation("coordinate")
+        .blob(&changes)
         .blob(name)
         .blob(&handles::bytes(arguments))
         .word(handles::address(destination) as u64)
@@ -241,12 +243,14 @@ pub fn coordinate(destination: Reference, name: &[u8], arguments: Reference) -> 
 }
 
 pub fn coordinate_handles(destination: Reference, name: &[u8], arguments: &[Reference]) -> u64 {
-    crate::locals::lift(arguments);
+    crate::locals::lift_all();
+    let changes = crate::descriptors::take_changes();
     let bytes = arguments
         .iter()
         .flat_map(|arg| handles::bytes(*arg))
         .collect::<alloc::vec::Vec<_>>();
     let reply = operation("coordinate_handles")
+        .blob(&changes)
         .blob(name)
         .blob(&bytes)
         .word(handles::address(destination) as u64)

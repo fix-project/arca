@@ -328,7 +328,7 @@ pub async fn think(
         let evaluated = Box::pin(policy.eval(&data)).await?;
         let result = result(&evaluated)?;
         let coupon = match kind {
-            ThunkType::Application => Box::pin(policy.apply(&result)).await?,
+            ThunkType::Application => Box::pin(policy.apply(result)).await?,
             ThunkType::Selection => Box::pin(policy.select(&result)).await?,
             _ => unreachable!(),
         };

@@ -1,6 +1,6 @@
 use crate::{
     abi::{coordinate, effect},
-    shell::{Value, capture, fields},
+    shell::{Value, capture, fields, reference},
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::cell::RefCell;
@@ -86,18 +86,28 @@ pub(crate) fn operation(operation: u64, input: &Value) -> Evaluation {
             success: None,
         };
     }
-    let started = (|| -> Result<[u8; 32], fixwasm::Error> {
+    let task = (|| -> Result<_, fixwasm::Error> {
         let name = input.raw_handle_bytes()?;
+        let input = if operation == 2 {
+            reference(input)?
+        } else {
+            input.clone()
+        };
         let mut active = ACTIVE.0.borrow_mut();
         let count = active.entry((operation, name)).or_default();
         if *count == 0 {
-            coordinate(b"evaluation_start", &[input.clone(), capture(operation)?])?;
+            let (status, _) =
+                coordinate(b"evaluation_start", &[input.clone(), capture(operation)?])?;
+            if status != 0 {
+                active.remove(&(operation, name));
+                return Err(fixwasm::Error::WrongType);
+            }
         }
         *count += 1;
-        Ok(name)
+        Ok((input, operation, name))
     })();
     Evaluation {
-        task: started.ok().map(|name| (input.clone(), operation, name)),
+        task: task.ok(),
         success: None,
     }
 }

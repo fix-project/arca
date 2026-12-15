@@ -3,6 +3,7 @@ use crate::handles::{self, Reference};
 pub const BASE: usize = crate::rt::HANDLE_BASE;
 const CAPACITY: u32 = (crate::rt::PAYLOAD_SIZE / fixhandle::HANDLE_SIZE) as u32;
 static mut LOCAL: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
+static mut CHANGED: Option<alloc::collections::BTreeSet<u32>> = None;
 static mut SLOTS: fixhandle::descriptors::Descriptors = fixhandle::descriptors::Descriptors::new();
 
 pub fn initialize(value: Reference) -> u32 {
@@ -45,6 +46,7 @@ pub fn insert(value: Reference) -> u32 {
 
 pub fn close(index: u32) {
     let cell = address(index);
+    changed(cell as usize);
     unsafe {
         core::ptr::write_bytes(cell.cast::<u8>(), 0, fixhandle::HANDLE_SIZE);
         assert!((&mut *(&raw mut SLOTS)).close(index));
@@ -68,4 +70,23 @@ pub fn local(address: usize) {
 pub fn take_local() -> alloc::vec::Vec<u8> {
     let slots = unsafe { core::mem::take(&mut *(&raw mut LOCAL)) };
     slots.into_iter().flat_map(u32::to_le_bytes).collect()
+}
+
+pub fn changed(address: usize) {
+    if (BASE..BASE + crate::rt::PAYLOAD_SIZE).contains(&address) {
+        unsafe {
+            if let Some(changed) = (&mut *(&raw mut CHANGED)).as_mut() {
+                changed.insert(((address - BASE) / fixhandle::HANDLE_SIZE) as u32);
+            }
+        }
+    }
+}
+
+pub fn take_changes() -> alloc::vec::Vec<u8> {
+    unsafe {
+        match (&mut *(&raw mut CHANGED)).replace(alloc::collections::BTreeSet::new()) {
+            Some(changed) => changed.into_iter().flat_map(u32::to_le_bytes).collect(),
+            None => (0..range().1 as u32).flat_map(u32::to_le_bytes).collect(),
+        }
+    }
 }

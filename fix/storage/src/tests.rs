@@ -248,3 +248,25 @@ fn friendly_canonical_prefixes_distinguish_known_names_and_preserve_type() {
         format!("{}.90", &full[..9])
     );
 }
+
+fn repository_at(name: &str) -> (std::path::PathBuf, fixrepository::Repository) {
+    let path = std::env::var_os("TEST_TMPDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("{name}-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let repository = fixrepository::Repository::init(path.join(".fix").to_str().unwrap()).unwrap();
+    (path, repository)
+}
+
+#[test]
+fn eviction_refuses_a_missing_saved_copy() {
+    let (path, repository) = repository_at("storage-eviction-backing");
+    let storage = repository::RepositoryStorage::new(repository);
+    let contents = [38; 64];
+    let blob = storage.add_blob(&contents);
+    let saved = Blob::try_from(Handle::from(storage.canonicalize_blob(blob).unwrap())).unwrap();
+    assert!(!storage.evict_blob(blob, Some(saved)));
+    assert_eq!(storage.get_blob(blob).unwrap().as_ref(), &contents);
+    std::fs::remove_dir_all(path).unwrap();
+}

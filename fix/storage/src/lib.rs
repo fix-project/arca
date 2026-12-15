@@ -103,6 +103,10 @@ pub trait Storage {
     fn get_blob(&self, name: Blob) -> Result<Box<[u8]>, StorageError>;
     fn get_tree(&self, name: Tree) -> Result<Box<[Handle]>, StorageError>;
     fn get_blob_backing(&self, name: Blob) -> Result<ImmutableBytes, StorageError>;
+    fn pin_blob(&self, name: Blob) -> Result<alloc::sync::Arc<ImmutableBytes>, StorageError>;
+    fn evict_blob(&self, _name: Blob, _saved: Option<Blob>) -> bool {
+        false
+    }
     fn get_tree_backing(&self, name: Tree) -> Result<ImmutableBytes, StorageError>;
 
     /// Makes `handle`, and every Object reachable from it without passing through a Ref or
@@ -243,6 +247,12 @@ impl<S: Storage + ?Sized> Storage for alloc::sync::Arc<S> {
     }
     fn get_blob_backing(&self, name: Blob) -> Result<ImmutableBytes, StorageError> {
         (**self).get_blob_backing(name)
+    }
+    fn pin_blob(&self, name: Blob) -> Result<alloc::sync::Arc<ImmutableBytes>, StorageError> {
+        (**self).pin_blob(name)
+    }
+    fn evict_blob(&self, name: Blob, saved: Option<Blob>) -> bool {
+        (**self).evict_blob(name, saved)
     }
     fn get_tree_backing(&self, name: Tree) -> Result<ImmutableBytes, StorageError> {
         (**self).get_tree_backing(name)

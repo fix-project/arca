@@ -89,11 +89,11 @@ impl Scheduler for Hint<'_> {
         }
     }
     /// Resolve apply using this scheduler's evaluation and placement choices.
-    async fn apply(&self, input: &Value) -> Result<Value, Error> {
-        let node = Node::apply(input)?;
+    async fn apply(&self, input: Value) -> Result<Value, Error> {
+        let node = Node::apply(&input)?;
         if self.graph.current().is_none() {
             self.schedule(&node, || async {
-                collector::apply(&self.onepass, input, &mut |coupon| {
+                collector::apply(&self.onepass, &input, &mut |coupon| {
                     self.onepass.retain(coupon)
                 })
                 .await
@@ -102,7 +102,7 @@ impl Scheduler for Hint<'_> {
         } else {
             self.onepass
                 .get(&node, || async {
-                    collector::apply(&self.onepass, input, &mut |coupon| {
+                    collector::apply(&self.onepass, &input, &mut |coupon| {
                         self.onepass.retain(coupon)
                     })
                     .await

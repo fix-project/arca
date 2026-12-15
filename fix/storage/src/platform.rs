@@ -15,3 +15,8 @@ impl<T> Mutex<T> {
         self.0.lock().unwrap()
     }
 }
+
+#[cfg(target_os = "linux")]
+pub use Mutex as SlotLock;
+#[cfg(not(target_os = "linux"))]
+pub use kernel::prelude::SpinLock as SlotLock;
