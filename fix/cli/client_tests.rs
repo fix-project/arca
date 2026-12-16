@@ -1105,6 +1105,86 @@ fn addblob_scheduler_handles_scoped_addition_and_ordinary_applications() {
 }
 
 #[test]
+fn word_count_reduces_line_splits_modulo_addition() {
+    let directory = repository_with_programs(
+        "word-count",
+        &[
+            ("word-count", env!("WORD_COUNT")),
+            ("word-count-mapper", env!("WORD_COUNT_MAPPER")),
+            ("word-count-scheduler", env!("WORD_COUNT_SCHEDULER")),
+            ("addblob-theory", env!("ADD_THEORY")),
+        ],
+    );
+    let run = |args: &[&str]| {
+        let output = Command::new(input(env!("BACKEND")))
+            .args(["--config", "jobs=2", "--config", "memory=2048"])
+            .args(args)
+            .env("FIX_UNSIGNED", "true")
+            .env("FIX_TRUST", directory.join(".fix/trust"))
+            .current_dir(&directory)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{args:?}: {stderr}");
+        (String::from_utf8(output.stdout).unwrap(), stderr)
+    };
+    let mut builder = client(&directory);
+    let budget = builder.blob(&268435456u64.to_le_bytes()).unwrap();
+    let planner = builder.lookup("word-count").unwrap();
+    let mapper = builder.lookup("word-count-mapper").unwrap();
+    let add = builder.lookup("add").unwrap();
+    let split = builder.blob(&5u64.to_le_bytes()).unwrap();
+    let closure = builder
+        .tree(&[budget.clone(), planner, mapper, add, split])
+        .unwrap();
+    let lines: [&[u8]; 3] = [
+        b"aaaa\r\n\nxxxxaaa\n",
+        b"xxxxxxxxxxxxxxxxxxxxaaa\rbbb\r\naa\r\n",
+        b"aaa",
+    ];
+    let haystack = builder.blob(&lines.concat()).unwrap();
+    let chunks = lines.map(|bytes| {
+        let blob = builder.blob(bytes).unwrap();
+        builder.reference(&blob).unwrap()
+    });
+    let chunks = builder.tree(&chunks).unwrap();
+    let needle = builder.blob(b"aaa").unwrap();
+    for (label, input) in [("count", haystack), ("chunked", chunks)] {
+        let count = builder
+            .tree(&[budget.clone(), closure.clone(), input, needle.clone()])
+            .unwrap();
+        let count = builder.application(&count).unwrap();
+        let count = builder.strict(&count).unwrap();
+        builder.label(label, &count).unwrap();
+    }
+    builder.close().unwrap();
+
+    let (result, stderr) = run(&[
+        "--config",
+        "scheduler=word-count-scheduler",
+        "--config",
+        "theory=addblob-theory",
+        "eval",
+        r#"@label("count")"#,
+    ]);
+    assert!(stderr.contains("Theory: addblob-theory ("), "{stderr}");
+    let (chunked, stderr) = run(&[
+        "--config",
+        "scheduler=word-count-scheduler",
+        "--config",
+        "theory=addblob-theory",
+        "eval",
+        r#"@label("chunked")"#,
+    ]);
+    assert!(stderr.contains("Theory: addblob-theory ("), "{stderr}");
+    assert_eq!(chunked, result);
+    let (pure, _) = run(&["eval", r#"@label("count")"#]);
+    assert_eq!(pure, result);
+    let (count, _) = run(&["plumbing", "read-blob", "--u64", result.trim()]);
+    assert_eq!(count.trim(), "5");
+}
+
+#[test]
 fn zero_workers_reject_local_applications_without_waiting_for_a_worker() {
     let directory = repository("zero-workers");
     let output = Command::new(input(env!("BACKEND")))

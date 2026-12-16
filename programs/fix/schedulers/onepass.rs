@@ -538,7 +538,7 @@ impl<'a> OnePass<'a> {
         self.coupons.retain(operation, input, coupon)
     }
 
-    async fn cluster(&self) -> Result<alloc::rc::Rc<Cluster>, Error> {
+    pub(crate) async fn cluster(&self) -> Result<alloc::rc::Rc<Cluster>, Error> {
         self.parallel.cluster().await
     }
 
@@ -548,7 +548,7 @@ impl<'a> OnePass<'a> {
         Self::worker_information(&cluster)
     }
 
-    fn worker_information(cluster: &Cluster) -> Result<Vec<Worker>, Error> {
+    pub(crate) fn worker_information(cluster: &Cluster) -> Result<Vec<Worker>, Error> {
         let mut workers = vec![Worker::local(
             fixscheduler::kernel::worker::count()?.try_into()?,
             fixscheduler::kernel::worker::available_memory()?,

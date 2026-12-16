@@ -1,0 +1,60 @@
+load("//build:fix.bzl", "fix_program_install")
+load("//programs/fix:defs.bzl", "fix_rust_program")
+load("//programs/fix/schedulers:defs.bzl", "fix_scheduler")
+load("//programs/theories/addblob:defs.bzl", "host_artifact")
+
+fix_rust_program(
+    name = "count",
+    alloc = True,
+    artifact_visibility = ["//fix/cli:__pkg__", "//fix/scheduler:__pkg__"],
+)
+
+fix_rust_program(
+    name = "mapper",
+    importers = True,
+    artifact_visibility = ["//fix/cli:__pkg__", "//fix/scheduler:__pkg__"],
+)
+
+host_artifact(
+    name = "count_bytes",
+    src = ":count_elf",
+)
+
+host_artifact(
+    name = "addblob_bytes",
+    src = "//programs/fix:addblob_elf",
+)
+
+host_artifact(
+    name = "theory_bytes",
+    src = "//programs/theories/addblob:theory_elf",
+)
+
+fix_scheduler(
+    name = "scheduler",
+    modules = [
+        "//programs/fix/schedulers:hint.rs",
+        "//programs/fix/schedulers:onepass.rs",
+        "//programs/fix/schedulers:parallel.rs",
+        "//programs/theories/addblob:addition.rs",
+    ],
+    compile_data = [":addblob_bytes", ":count_bytes", ":theory_bytes"],
+    rustc_env = {
+        "ADDBLOB_ELF": "$(execpath :addblob_bytes)",
+        "ADD_THEORY_ELF": "$(execpath :theory_bytes)",
+        "WORD_COUNT_ELF": "$(execpath :count_bytes)",
+    },
+)
+
+fix_program_install(
+    name = "install",
+    programs = {
+        ":count_elf": "word-count",
+        ":mapper_elf": "word-count-mapper",
+        ":scheduler_elf": "word-count-scheduler",
+        "//programs/fix:addblob_elf": "addblob",
+        "//programs/theories/addblob:theory_elf": "addblob-theory",
+    },
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)

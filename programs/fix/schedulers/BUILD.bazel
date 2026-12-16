@@ -6,7 +6,7 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files(
     ["hint.rs", "onepass.rs", "parallel.rs"],
-    visibility = ["//programs/theories/addblob:__pkg__"],
+    visibility = ["//programs/theories/addblob:__pkg__", "//programs/theories/word_count:__pkg__"],
 )
 
 TACTICS = ["serial", "parallel", "distributed", "onepass", "hint", "spacetime"]

@@ -1,7 +1,13 @@
 use alloc::{vec, vec::Vec};
-use fixwasm::{Blob, DataType, Error, Object, Tree, Value as AsValue, backend::Value, tree};
+use fixwasm::{
+    Blob, DataType, Error, Handle, Object, Thunk, Tree, Value as AsValue, backend::Value, tree,
+};
 
 pub fn is_addblob(value: &Value) -> Result<bool, Error> {
+    is_runnable(value, include_bytes!(env!("ADDBLOB_ELF")))
+}
+
+pub fn is_runnable(value: &Value, bytes: &[u8]) -> Result<bool, Error> {
     let Ok(tag) = value.capture()?.checked::<Object<Tree>>() else {
         return Ok(false);
     };
@@ -15,10 +21,9 @@ pub fn is_addblob(value: &Value) -> Result<bool, Error> {
     ) else {
         return Ok(false);
     };
-    let addblob = include_bytes!(env!("ADDBLOB_ELF"));
-    Ok(executable.len()? == addblob.len() as u64
+    Ok(executable.len()? == bytes.len() as u64
         && kind.equals(Blob::create(b"Runnable"))?
-        && executable.equals(Blob::create(addblob))?)
+        && executable.equals(Blob::create(bytes))?)
 }
 
 pub fn leaves(syntax: &Value) -> Result<Vec<u64>, Error> {
@@ -53,8 +58,18 @@ pub fn application(
     )
 }
 
-pub fn expression(limit: &Value, add: &Value, syntax: &Value) -> Result<Value, Error> {
+pub fn expression(
+    limit: &Value,
+    add: &Value,
+    syntax: &Value,
+    terms: Option<&Handle<Object<Tree>>>,
+) -> Result<Value, Error> {
     if syntax.data_type()? == DataType::Blob {
+        if let Some(terms) = terms {
+            let index = usize::try_from(syntax.read_u64()?)?;
+            let [thunk] = terms.get_range(index)?;
+            return capture(thunk.checked::<Thunk>()?.strict());
+        }
         return Ok(syntax.clone());
     }
     let pair = syntax.capture()?.checked::<Object<fixwasm::Tree>>()?;
@@ -62,8 +77,8 @@ pub fn expression(limit: &Value, add: &Value, syntax: &Value) -> Result<Value, E
     application(
         limit,
         add,
-        &expression(limit, add, &left)?,
-        &expression(limit, add, &right)?,
+        &expression(limit, add, &left, terms)?,
+        &expression(limit, add, &right, terms)?,
     )
 }
 

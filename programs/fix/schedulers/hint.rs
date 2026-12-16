@@ -498,6 +498,35 @@ impl<'a> Hint<'a> {
         worker::finish(result)
     }
 
+    pub async fn placements(
+        &self,
+        inputs: &[Value],
+    ) -> Result<Option<(alloc::rc::Rc<fixscheduler::remote::Cluster>, Vec<usize>)>, Error> {
+        let cluster = self.onepass.cluster().await?;
+        let workers = onepass::OnePass::worker_information(&cluster)?;
+        if workers.iter().skip(1).all(|worker| worker.parallelism == 0) {
+            return Ok(None);
+        }
+        let mut placements = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let node = Node::eval(input)?;
+            let jobs = self
+                .onepass
+                .discover(&node, &workers, || self.compute(&node))?;
+            let mut assignments = BTreeMap::new();
+            let worker = if (self.placement)(&node, &jobs, &workers, &mut assignments).is_ok() {
+                assignments.get(&node).map_or(0, |&(worker, _)| worker)
+            } else {
+                0
+            };
+            placements.push(worker);
+        }
+        Ok(placements
+            .iter()
+            .any(|&worker| worker != 0)
+            .then_some((cluster, placements)))
+    }
+
     async fn evaluate(&self, node: &Node) -> Result<Coupon, Error> {
         if self.graph.current().is_none() {
             let result = self

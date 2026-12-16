@@ -1,0 +1,2 @@
+count = (0u64 @label("word-count") @label("word-count-mapper") @label("addblob") 65536u64)
+*#(268435456u64 count $0 $1)

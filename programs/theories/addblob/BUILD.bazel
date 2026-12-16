@@ -3,6 +3,8 @@ load("//build:fix.bzl", "fix_program_install")
 load("//programs/fix:defs.bzl", "fix_rust_program")
 load("//programs/fix/schedulers:defs.bzl", "fix_scheduler")
 
+exports_files(["addition.rs"], visibility = ["//programs/theories/word_count:__pkg__"])
+
 host_artifact(
     name = "addblob_bytes",
     src = "//programs/fix:addblob_elf",

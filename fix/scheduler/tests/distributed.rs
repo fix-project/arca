@@ -16,6 +16,10 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 fn seed(directory: &Path, scheduler: &str) -> Repository {
+    seed_with(directory, scheduler, &[])
+}
+
+fn seed_with(directory: &Path, scheduler: &str, programs: &[(&str, &str)]) -> Repository {
     std::fs::create_dir_all(directory.join("toolchain")).unwrap();
     let output = Command::new(fixture(env!("SEED")))
         .args(["create", "."])
@@ -28,6 +32,11 @@ fn seed(directory: &Path, scheduler: &str) -> Repository {
         .arg(format!("advisor={}", fixture(env!("ADVISOR")).display()))
         .arg(format!("fanout={}", fixture(env!("FANOUT")).display()))
         .arg(format!("work={}", fixture(env!("WORK")).display()))
+        .args(
+            programs
+                .iter()
+                .map(|(label, path)| format!("{label}={}", fixture(path).display())),
+        )
         .arg(format!(
             "continuation={}",
             fixture(env!("CONTINUATION")).display()
@@ -877,6 +886,146 @@ fn selection_loads_backing_created_after_the_peer_inventory() {
     let fields = coordinator.read_tree(claim).unwrap();
     assert!(fields[1].same_encoding(&input));
     assert!(fields[2].same_encoding(&selected));
+}
+
+#[test]
+fn word_count_delegates_a_reduction_to_each_shard_owner() {
+    let directory =
+        std::env::temp_dir().join(format!("fix-word-count-placement-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let _cleanup = Directory(directory.clone());
+    let coordinator_dir = directory.join("coordinator");
+    let worker_dirs = [directory.join("first"), directory.join("second")];
+    let coordinator = seed_with(
+        &coordinator_dir,
+        env!("WORD_COUNT_SCHEDULER"),
+        &[
+            ("word-count", env!("WORD_COUNT")),
+            ("word-count-mapper", env!("WORD_COUNT_MAPPER")),
+            ("addblob-theory", env!("ADD_THEORY")),
+        ],
+    );
+    let workers = worker_dirs
+        .each_ref()
+        .map(|dir| seed(dir, env!("PARALLEL")));
+    let agent = Agent::new(&directory.join("agent"), 123);
+    let compiler = std::fs::read_to_string(coordinator_dir.join(".fix/trust")).unwrap();
+    for path in std::iter::once(&coordinator_dir).chain(&worker_dirs) {
+        configuration(&path.join("user"), &agent, &compiler, &[]);
+        sign_seed(path, &agent, true);
+    }
+    let policy = Policy {
+        authorized_keys: agent.public_keys.clone(),
+        ..Policy::default()
+    };
+    let coordinator = coordinator.with_policy(policy.clone());
+    let workers = workers.map(|worker| worker.with_policy(policy.clone()));
+    let shards = [2usize, 3, 4, 5].map(|count| {
+        let mut bytes = vec![b'x'; 65536];
+        bytes[..count].fill(b'e');
+        workers[count % 2].create_blob(&bytes).unwrap()
+    });
+    assert!(
+        shards
+            .iter()
+            .all(|&shard| coordinator.read_blob(shard).is_err())
+    );
+    let running = worker_dirs
+        .each_ref()
+        .map(|dir| start_worker(dir, &agent, 2, 2048));
+    coordinator
+        .set_remotes(
+            running
+                .iter()
+                .enumerate()
+                .map(|(index, (_, address))| Remote {
+                    name: format!("worker-{index}"),
+                    address: format!("tcp://{address}"),
+                    scheduler: None,
+                })
+                .collect(),
+        )
+        .unwrap();
+
+    let limit = Blob::literal(&(256u64 << 20).to_le_bytes()).unwrap().into();
+    let planner = coordinator.read_label("word-count").unwrap();
+    let mapper = coordinator.read_label("word-count-mapper").unwrap();
+    let add = coordinator.read_label("add").unwrap();
+    let theory = coordinator.read_label("addblob-theory").unwrap();
+    let split = Blob::literal(&65536u64.to_le_bytes()).unwrap().into();
+    let closure = coordinator
+        .create_tree(&[limit, planner, mapper, add, split])
+        .unwrap();
+    let chunks = coordinator
+        .create_tree(&shards.map(|shard| shard.into_ref().into()))
+        .unwrap();
+    let needle = Blob::literal(b"e").unwrap().into();
+    let input = coordinator
+        .create_tree(&[limit, closure.into(), chunks.into(), needle])
+        .unwrap()
+        .into_ref()
+        .application()
+        .strict()
+        .into();
+    let scoped = coordinator.create_tree(&[theory, input]).unwrap();
+    let request = coordinator
+        .create_tree(&[
+            limit,
+            coordinator.read_label("scheduler").unwrap(),
+            Blob::literal(b"eval-in").unwrap().into(),
+            scoped.into(),
+        ])
+        .unwrap();
+    let coupon = returned(
+        &coordinator,
+        run(&coordinator_dir, &agent, request.into(), None),
+    );
+    assert!(coupon.is_tag());
+    let [author, claim] = *coordinator.read_tree(coupon).unwrap() else {
+        panic!("expected a coupon");
+    };
+    assert!(author.same_encoding(&theory));
+    let claim = fixhandle::TreeRef::try_from(claim)
+        .unwrap()
+        .object_descriptor();
+    let fields = coordinator.read_tree(claim).unwrap();
+    assert!(fields[1].same_encoding(&input));
+    assert_eq!(
+        coordinator
+            .read_blob(Blob::try_from(fields[2]).unwrap())
+            .unwrap()
+            .as_ref(),
+        &14u64.to_le_bytes()
+    );
+
+    for (index, worker) in workers.iter().enumerate() {
+        let [left, right] = [shards[index], shards[index + 2]].map(|shard| {
+            worker
+                .create_tree(&[
+                    limit,
+                    mapper,
+                    shard.into_ref().identification().strict().into(),
+                    needle,
+                ])
+                .unwrap()
+                .into_ref()
+                .application()
+                .strict()
+                .into()
+        });
+        let partial = worker
+            .create_tree(&[limit, add, left, right])
+            .unwrap()
+            .into_ref()
+            .application()
+            .strict()
+            .into();
+        let eval = Blob::literal(&1u64.to_le_bytes()).unwrap().into();
+        assert!(
+            !worker.claims(&[eval, partial]).unwrap().is_empty(),
+            "worker {index} did not reduce its local shards"
+        );
+    }
 }
 
 #[test]

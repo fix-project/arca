@@ -37,7 +37,7 @@ genrule(
 
 filegroup(
     name = "wasm2c",
-    visibility = ["//programs/fix:__subpackages__", "//programs/flatware:__subpackages__", "//programs/theories/addblob:__pkg__", "//flatware:__subpackages__", "//tests/flatware:__pkg__", "//coupon:__pkg__", "//tests:__subpackages__", "//fix:__subpackages__", "//tools:__pkg__", "//benchmarks:__pkg__"],
+    visibility = ["//programs/fix:__subpackages__", "//programs/flatware:__subpackages__", "//programs/theories/addblob:__pkg__", "//programs/theories/word_count:__pkg__", "//flatware:__subpackages__", "//tests/flatware:__pkg__", "//coupon:__pkg__", "//tests:__subpackages__", "//fix:__subpackages__", "//tools:__pkg__", "//benchmarks:__pkg__"],
     srcs = ["wabt-bin/wasm2c"],
 )
 
