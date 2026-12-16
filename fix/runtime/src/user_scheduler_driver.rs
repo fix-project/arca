@@ -1,7 +1,8 @@
 extern crate alloc;
 
 use crate::runtime::arca::{
-    Advice, CouponRequest, EffectAction, FixOnArca, OwnedExecution, OwnedValue, SavedClaims,
+    Advice, Collector, CouponRequest, EffectAction, FixOnArca, OwnedExecution, OwnedValue,
+    SavedClaims,
 };
 use crate::storage::memory::MemoryStorage;
 use crate::user_maps::Maps;
@@ -2187,6 +2188,7 @@ fn handle_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                 .and_then(|inputs| storage.get_tree(inputs).ok())
                 .ok_or(Error::Invalid)?;
             let mut results = Vec::<OwnedValue>::new();
+            let mut collector = Collector::default();
             let mut next = || words.next().ok_or(Error::Invalid);
             let operand = |results: &[OwnedValue], index: u64| {
                 let index = index as usize;
@@ -2231,7 +2233,9 @@ fn handle_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                             witnesses: witnesses.handle(),
                             author: theory.unwrap_or_else(|| Tree::empty().into()),
                         };
-                        let coupon = runtime.collect_request(request).ok_or(Error::Invalid)?;
+                        let coupon = runtime
+                            .collect_request(request, Some(&mut collector))
+                            .ok_or(Error::Invalid)?;
                         shared.coupons_collected.fetch_add(1, Ordering::Relaxed);
                         runtime.own(coupon.into()).map_err(|_| Error::Invalid)?
                     }

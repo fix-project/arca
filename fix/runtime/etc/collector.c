@@ -7,20 +7,51 @@ struct w2c_fix {
 
 extern void fix_collector_set_trap(void *);
 extern void *fix_collector_trap_target(void);
-extern uint8_t *fix_collector_allocate_memory(size_t);
-extern void fix_collector_free_memory(uint8_t *, size_t);
+extern void *fix_collector_allocate(size_t, size_t);
+extern void fix_collector_free(void *, size_t, size_t);
 
-u32 fix_collector_exchange(void *exchange) {
+struct collector {
   w2c_collector module;
-  struct w2c_fix fix = {exchange, &module.w2c_M0};
-  wasm2c_collector_instantiate(&module, &fix);
+  struct w2c_fix fix;
+};
+
+static void instantiate(struct collector *instance) {
+  instance->fix = (struct w2c_fix){.memory = &instance->module.w2c_M0};
+  wasm2c_collector_instantiate(&instance->module, &instance->fix);
+}
+
+void *fix_collector_create(void) {
+  struct collector *instance = fix_collector_allocate(
+      sizeof(struct collector), _Alignof(struct collector));
+  instantiate(instance);
+  return instance;
+}
+
+void fix_collector_destroy(void *handle) {
+  struct collector *instance = handle;
+  wasm2c_collector_free(&instance->module);
+  fix_collector_free(instance, sizeof(struct collector),
+                     _Alignof(struct collector));
+}
+
+u32 fix_collector_step(void *handle, void *exchange) {
+  struct collector *instance = handle;
+  instance->fix.exchange = exchange;
   void *target[5];
   fix_collector_set_trap(target);
   u32 result = __builtin_setjmp(target) == 0
-                   ? w2c_collector_0x5Ffix_apply(&module, 0)
+                   ? w2c_collector_0x5Ffix_apply(&instance->module, 0)
                    : UINT32_MAX;
   fix_collector_set_trap(NULL);
-  wasm2c_collector_free(&module);
+  instance->fix.exchange = NULL;
+  return result;
+}
+
+u32 fix_collector_exchange(void *exchange) {
+  struct collector instance;
+  instantiate(&instance);
+  u32 result = fix_collector_step(&instance, exchange);
+  wasm2c_collector_free(&instance.module);
   return result;
 }
 
@@ -34,7 +65,7 @@ void wasm_rt_allocate_memory(wasm_rt_memory_t *memory, uint64_t initial_pages,
                              uint32_t page_size) {
   size_t size = initial_pages * page_size;
   *memory = (wasm_rt_memory_t){
-      .data = fix_collector_allocate_memory(size),
+      .data = fix_collector_allocate(size, 1),
       .page_size = page_size,
       .pages = initial_pages,
       .max_pages = max_pages,
@@ -44,7 +75,7 @@ void wasm_rt_allocate_memory(wasm_rt_memory_t *memory, uint64_t initial_pages,
 }
 
 void wasm_rt_free_memory(wasm_rt_memory_t *memory) {
-  fix_collector_free_memory(memory->data, memory->size);
+  fix_collector_free(memory->data, memory->size, 1);
 }
 
 static u32 checked(u32 result) {

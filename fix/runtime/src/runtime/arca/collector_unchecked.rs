@@ -1,6 +1,13 @@
 use super::*;
 
-pub(super) fn collect(storage: &dyn Storage, request: CouponRequest) -> Option<Tree> {
+#[derive(Default)]
+pub(crate) struct Collector;
+
+pub(super) fn collect(
+    storage: &dyn Storage,
+    request: CouponRequest,
+    _: Option<&mut Collector>,
+) -> Option<Tree> {
     let CouponRequest {
         rule,
         lhs,

@@ -14,6 +14,7 @@ mod checkpoint;
 mod collector;
 #[cfg(not(feature = "no_coupon_collection"))]
 mod collector;
+pub(crate) use collector::Collector;
 #[cfg(all(
     feature = "no_continuation_serialization",
     feature = "no_machine_names"
@@ -734,20 +735,27 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
             .first()
             .copied()
             .unwrap_or_else(|| Tree::empty().into());
-        self.collect_request(CouponRequest {
-            rule: *rule,
-            lhs: *lhs,
-            rhs: *rhs,
-            witnesses: *witnesses,
-            author,
-        })
+        self.collect_request(
+            CouponRequest {
+                rule: *rule,
+                lhs: *lhs,
+                rhs: *rhs,
+                witnesses: *witnesses,
+                author,
+            },
+            None,
+        )
     }
 
-    pub(crate) fn collect_request(&self, request: CouponRequest) -> Option<Tree> {
+    pub(crate) fn collect_request(
+        &self,
+        request: CouponRequest,
+        batch: Option<&mut Collector>,
+    ) -> Option<Tree> {
         if !request.author.is_comparable() {
             return None;
         }
-        collector::collect(&self.storage, request)
+        collector::collect(&self.storage, request, batch)
     }
 
     #[doc(hidden)]

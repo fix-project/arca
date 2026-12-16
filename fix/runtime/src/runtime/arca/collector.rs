@@ -11,7 +11,7 @@ use alloc::{
 };
 use bytes::Buf;
 use common::util::spinlock::SpinLock;
-use core::{alloc::Layout, ffi::c_void, slice};
+use core::{alloc::Layout, ffi::c_void, ptr::NonNull, slice};
 use fix::{DataType, EncodeType, ThunkType, ValueType};
 
 const INVALID: u32 = u32::MAX;
@@ -46,10 +46,29 @@ impl Exchange<'_> {
 }
 
 unsafe extern "C" {
+    fn fix_collector_create() -> NonNull<c_void>;
+    fn fix_collector_destroy(instance: NonNull<c_void>);
+    fn fix_collector_step(instance: NonNull<c_void>, exchange: *mut c_void) -> u32;
     fn fix_collector_exchange(exchange: *mut c_void) -> u32;
 }
 
-pub(super) fn collect(storage: &dyn Storage, request: CouponRequest) -> Option<Tree> {
+#[derive(Default)]
+pub(crate) struct Collector(Option<NonNull<c_void>>);
+
+impl Drop for Collector {
+    fn drop(&mut self) {
+        if let Some(instance) = self.0 {
+            // The batch owns this instance and no exchange is active here.
+            unsafe { fix_collector_destroy(instance) };
+        }
+    }
+}
+
+pub(super) fn collect(
+    storage: &dyn Storage,
+    request: CouponRequest,
+    batch: Option<&mut Collector>,
+) -> Option<Tree> {
     let combination = storage.add_tree(&[
         Blob::literal(&0u64.to_le_bytes()).unwrap().into(),
         request.author,
@@ -63,7 +82,18 @@ pub(super) fn collect(storage: &dyn Storage, request: CouponRequest) -> Option<T
         handles: vec![combination.into()],
         author: request.author,
     };
-    let result = unsafe { fix_collector_exchange((&mut exchange as *mut Exchange<'_>).cast()) };
+    let context = (&mut exchange as *mut Exchange<'_>).cast();
+    // Each step gets a fresh descriptor table. The checked Wasm entry point
+    // accepts any page contents at its fixed memory size.
+    let result = unsafe {
+        match batch {
+            Some(batch) => {
+                let instance = *batch.0.get_or_insert_with(|| fix_collector_create());
+                fix_collector_step(instance, context)
+            }
+            None => fix_collector_exchange(context),
+        }
+    };
     Tree::try_from(exchange.get(result)?).ok()
 }
 
@@ -87,8 +117,8 @@ extern "C" fn fix_collector_trap_target() -> *mut c_void {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn fix_collector_allocate_memory(size: usize) -> *mut u8 {
-    let layout = Layout::array::<u8>(size).unwrap();
+extern "C" fn fix_collector_allocate(size: usize, align: usize) -> *mut u8 {
+    let layout = Layout::from_size_align(size, align).unwrap();
     let data = unsafe { alloc_zeroed(layout) };
     if data.is_null() {
         handle_alloc_error(layout);
@@ -97,8 +127,8 @@ extern "C" fn fix_collector_allocate_memory(size: usize) -> *mut u8 {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn fix_collector_free_memory(data: *mut u8, size: usize) {
-    unsafe { dealloc(data, Layout::array::<u8>(size).unwrap()) };
+unsafe extern "C" fn fix_collector_free(data: *mut u8, size: usize, align: usize) {
+    unsafe { dealloc(data, Layout::from_size_align(size, align).unwrap()) };
 }
 
 macro_rules! import {
