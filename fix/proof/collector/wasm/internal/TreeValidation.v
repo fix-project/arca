@@ -185,6 +185,64 @@ Local Open Scope list_scope.
     exact (Ready (Datatypes.S offset) value x y ltac:(cbn; lia) Entry Left Right).
   Qed.
 
+  Lemma checked_field_rule state store locals kind claim_kind lhs_index rhs_index witnesses_index lhs rhs witnesses :
+    s_funcs store = s_funcs G.E.allocated_store -> store_typing store -> Resources.memory_capacity store ->
+    G.E.H.resolve state lhs_index = Some lhs -> G.E.H.resolve state rhs_index = Some rhs ->
+    G.E.H.resolve state witnesses_index = Some (treeh witnesses) ->
+    lengths_bounded 1 lhs -> lengths_bounded 1 rhs -> lengths_bounded 1 (treeh witnesses) ->
+    Forall (lengths_bounded 3) (get_tree_raw witnesses) -> Claims.Code.statement_kind kind = Some claim_kind ->
+    (forall observation value, exists bytes, handle_bytes observation value = Some bytes) ->
+    G.E.H.D.live_count (G.E.H.slots state) + 10 * List.length (get_tree_raw witnesses) <= G.E.H.capacity ->
+    checked (state, store, Build_frame locals G.E.collector_instance,
+      v_to_e_list [VAL_num (VAL_int64 (wasm_nat64 kind)); descriptor lhs_index; descriptor rhs_index; descriptor witnesses_index] ++
+        [AI_basic (BI_call 48%N)])
+      (fun final => exists next updated,
+        final = (next, updated, Build_frame locals G.E.collector_instance, []) /\ scope state next (10 * List.length (get_tree_raw witnesses)) /\
+        s_funcs updated = s_funcs store /\ store_typing updated /\ Resources.memory_capacity updated /\
+        exists left right, lhs = treeh left /\ rhs = treeh right /\
+          X.children claim_kind (get_tree_raw left) (get_tree_raw right) (get_tree_raw witnesses) = true).
+  Proof.
+    intros Functions Typed Capacity LhsLive RhsLive WitnessesLive LeftBound RightBound WitnessBound Bounds Kind Bytes Room.
+    set (arguments := [VAL_num (VAL_int64 (wasm_nat64 kind)); descriptor lhs_index; descriptor rhs_index; descriptor witnesses_index]).
+    set (initial := arguments ++ repeat (word 0) 2).
+    eapply checked_call with (code := native_field_rule)
+      (parameters := [T_num T_i64; T_num T_i32; T_num T_i32; T_num T_i32]) (results := [])
+      (defaults := repeat (word 0) 2) (address := 48%N) (arguments := arguments) (dummy := []); try reflexivity.
+    - rewrite Functions; reflexivity.
+    - lazymatch goal with |- checked _ ?post =>
+        change (checked (state, store, Build_frame initial G.E.collector_instance,
+          to_e_list (modfunc_body native_field_rule)) post) end.
+      rewrite native_field_rule_body.
+      tree_pure.
+      checked_use (checked_size state store initial lhs_index lhs Functions LhsLive LeftBound).
+      intros final [left [Left [Bound Final]]]; subst lhs final; normalize_checked.
+      set (count := List.length (get_tree_raw left)).
+      set (inside := loop_locals kind lhs_index rhs_index witnesses_index count 0 ).
+      tree_pure; do 2 tree_pure.
+      checked_use (checked_arity state store inside rhs_index rhs count Functions RhsLive RightBound
+        (native_size_bound_word _ Bound)).
+      intros final [Final [right [Right RightCount]]]; subst rhs final; normalize_checked.
+      do 2 tree_pure.
+      checked_use (checked_arity state store inside witnesses_index (treeh witnesses) count Functions WitnessesLive WitnessBound
+        (native_size_bound_word _ Bound)).
+      intros final [Final [actual [Witness WitnessCount]]]; inversion Witness; subst actual; subst final; normalize_checked.
+      eapply checked_progress; [apply G.E.collector_loop_enter|].
+      eapply checked_weaken.
+      + exact (checked_tree_loop count state store lhs_index rhs_index witnesses_index left right witnesses kind claim_kind count 0
+           Functions Typed Capacity LhsLive RhsLive WitnessesLive eq_refl eq_refl
+          ltac:(symmetry; exact RightCount) ltac:(symmetry; exact WitnessCount)
+          (native_size_bound_word _ Bound) Kind Bounds Bytes ltac:(unfold count; rewrite WitnessCount in Room; exact Room)).
+      + intros final [next [updated [Final [Scoped [NextFunctions [NextTyped [NextCapacity Reads]]]]]]];
+          subst final.
+        exists []; split; [left; reflexivity|]; split; [reflexivity|].
+        exists next, updated; split; [reflexivity|]; split; [rewrite WitnessCount; exact Scoped|]; split; [exact NextFunctions|];
+          split; [exact NextTyped|]; split; [exact NextCapacity|].
+        exists left, right; repeat split; try reflexivity.
+        assert (Children : X.children claim_kind (get_tree_raw left) (get_tree_raw right) (get_tree_raw witnesses) = true).
+        { apply children_ready; [exact RightCount|exact WitnessCount|].
+          intros offset witness a b Offset Entry Lhs Rhs; apply (Reads offset witness a b); try assumption; unfold count; lia. }
+        exact Children.
+  Qed.
   Lemma checked_tree_rule state store locals kind claim_kind lhs_index rhs_index witnesses_index lhs rhs witnesses :
     s_funcs store = s_funcs G.E.allocated_store -> store_typing store -> Resources.memory_capacity store ->
     G.E.H.resolve state lhs_index = Some lhs -> G.E.H.resolve state rhs_index = Some rhs ->
@@ -202,59 +260,41 @@ Local Open Scope list_scope.
         X.tree claim_kind (get_tree_raw witnesses) lhs rhs = Some claim_kind).
   Proof.
     intros Functions Typed Capacity LhsLive RhsLive WitnessesLive LeftBound RightBound WitnessBound Bounds Kind Bytes Room.
-    set (arguments := [VAL_num (VAL_int64 (wasm_nat64 kind)); descriptor lhs_index; descriptor rhs_index; descriptor witnesses_index]).
-    set (initial := arguments ++ repeat (word 0) 2).
+    set (inside := [VAL_num (VAL_int64 (wasm_nat64 kind)); descriptor lhs_index; descriptor rhs_index; descriptor witnesses_index]).
     eapply checked_call with (code := native_tree_rule)
       (parameters := [T_num T_i64; T_num T_i32; T_num T_i32; T_num T_i32]) (results := [])
-      (defaults := repeat (word 0) 2) (address := 37%N) (arguments := arguments) (dummy := []); try reflexivity.
+      (defaults := []) (address := 37%N) (arguments := inside) (dummy := []); try reflexivity.
     - rewrite Functions; reflexivity.
     - lazymatch goal with |- checked _ ?post =>
-        change (checked (state, store, Build_frame initial G.E.collector_instance,
+        change (checked (state, store, Build_frame inside G.E.collector_instance,
           to_e_list (modfunc_body native_tree_rule)) post) end.
       rewrite native_tree_rule_body.
       tree_pure.
-      checked_use (checked_size state store initial lhs_index lhs Functions LhsLive LeftBound).
-      intros final [left [Left [Bound Final]]]; subst lhs final; normalize_checked.
-      set (count := List.length (get_tree_raw left)).
-      set (inside := loop_locals kind lhs_index rhs_index witnesses_index count 0 ).
-      tree_pure; do 2 tree_pure.
-      checked_use (checked_arity state store inside rhs_index rhs count Functions RhsLive RightBound
-        (native_size_bound_word _ Bound)).
-      intros final [Final [right [Right RightCount]]]; subst rhs final; normalize_checked.
-      do 2 tree_pure.
-      checked_use (checked_arity state store inside witnesses_index (treeh witnesses) count Functions WitnessesLive WitnessBound
-        (native_size_bound_word _ Bound)).
-      intros final [Final [actual [Witness WitnessCount]]]; inversion Witness; subst actual; subst final; normalize_checked.
+      checked_advance (tag_run state store inside lhs_index lhs (G.E.H.Api.is_tag lhs) Functions LhsLive eq_refl).
       tree_pure.
-      checked_advance (tag_run state store inside lhs_index (treeh left) (tree_tag left) Functions LhsLive eq_refl).
-      tree_pure.
-      checked_advance_under [VAL_num (VAL_int32 (wasm_bool (tree_tag left)))]
-        (tag_run state store inside rhs_index (treeh right) (tree_tag right) Functions RhsLive eq_refl).
-      pose proof (native_relop state store inside (VAL_int32 (wasm_bool (tree_tag left)))
-        (VAL_int32 (wasm_bool (tree_tag right))) T_i32 (Relop_i ROI_eq) eq_refl) as Compared.
-      assert (TagCompare : app_relop (Relop_i ROI_eq) (VAL_int32 (wasm_bool (tree_tag left)))
-        (VAL_int32 (wasm_bool (tree_tag right))) = Bool.eqb (tree_tag left) (tree_tag right))
-        by (destruct (tree_tag left), (tree_tag right); reflexivity).
+      checked_advance_under [VAL_num (VAL_int32 (wasm_bool (G.E.H.Api.is_tag lhs)))]
+        (tag_run state store inside rhs_index rhs (G.E.H.Api.is_tag rhs) Functions RhsLive eq_refl).
+      pose proof (native_relop state store inside (VAL_int32 (wasm_bool (G.E.H.Api.is_tag lhs)))
+        (VAL_int32 (wasm_bool (G.E.H.Api.is_tag rhs))) T_i32 (Relop_i ROI_eq) eq_refl) as Compared.
+      assert (TagCompare : app_relop (Relop_i ROI_eq) (VAL_int32 (wasm_bool (G.E.H.Api.is_tag lhs)))
+        (VAL_int32 (wasm_bool (G.E.H.Api.is_tag rhs))) = Bool.eqb (G.E.H.Api.is_tag lhs) (G.E.H.Api.is_tag rhs))
+        by (destruct (G.E.H.Api.is_tag lhs), (G.E.H.Api.is_tag rhs); reflexivity).
       rewrite TagCompare in Compared; checked_advance Compared.
-      destruct (Bool.eqb (tree_tag left) (tree_tag right)) eqn:Markers.
+      destruct (Bool.eqb (G.E.H.Api.is_tag lhs) (G.E.H.Api.is_tag rhs)) eqn:Markers.
       2: { checked_advance (native_require state store inside false Functions).
         eapply checked_trap; eapply G.E.collector_trap_suffix with (instructions := [AI_trap]); apply rt_refl. }
       checked_advance (native_require state store inside true Functions).
-      eapply checked_progress; [apply G.E.collector_loop_enter|].
-      eapply checked_weaken.
-      + exact (checked_tree_loop count state store lhs_index rhs_index witnesses_index left right witnesses kind claim_kind count 0
-           Functions Typed Capacity LhsLive RhsLive WitnessesLive eq_refl eq_refl
-          ltac:(symmetry; exact RightCount) ltac:(symmetry; exact WitnessCount)
-          (native_size_bound_word _ Bound) Kind Bounds Bytes ltac:(unfold count; rewrite WitnessCount in Room; exact Room)).
-      + intros final [next [updated [Final [Scoped [NextFunctions [NextTyped [NextCapacity Reads]]]]]]];
-          subst final.
-        exists []; split; [left; reflexivity|]; split; [reflexivity|].
-        exists next, updated; split; [reflexivity|]; split; [rewrite WitnessCount; exact Scoped|]; split; [exact NextFunctions|];
-          split; [exact NextTyped|]; split; [exact NextCapacity|].
-        cbn [X.tree G.E.H.H.HTreeObj]; rewrite Markers; cbn.
-        assert (Children : X.children claim_kind (get_tree_raw left) (get_tree_raw right) (get_tree_raw witnesses) = true).
-        { apply children_ready; [exact RightCount|exact WitnessCount|].
-          intros offset witness a b Offset Entry Lhs Rhs; apply (Reads offset witness a b); try assumption; unfold count; lia. }
-        rewrite Children; reflexivity.
+      do 4 tree_pure.
+      checked_use (checked_field_rule state store inside kind claim_kind lhs_index rhs_index witnesses_index
+        lhs rhs witnesses Functions Typed Capacity LhsLive RhsLive WitnessesLive LeftBound RightBound WitnessBound
+        Bounds Kind Bytes Room).
+      intros final [next [updated [Final [Scoped [NextFunctions [NextTyped [NextCapacity
+        [left [right [Lhs [Rhs Children]]]]]]]]]]]; subst final lhs rhs; normalize_checked.
+      eapply checked_result; [apply rt_refl|].
+      exists []; split; [left; reflexivity|]; split; [reflexivity|].
+      exists next, updated; split; [reflexivity|]; split; [exact Scoped|]; split; [exact NextFunctions|];
+        split; [exact NextTyped|]; split; [exact NextCapacity|].
+      cbn [X.tree G.E.H.H.HTreeObj]; cbn [G.E.H.Api.is_tag G.E.H.H.HTreeObj] in Markers.
+      rewrite Markers, Children; reflexivity.
   Qed.
 End WasmTreeValidation.

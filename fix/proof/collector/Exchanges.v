@@ -157,10 +157,10 @@ Load "fix/proof/collector/machinery/Exchanges/check_sound".
     Wire.decode witness = Some (kind, author, lhs, rhs) ->
     stable_requirement trusted author -> relation_of kind lhs rhs.
 
-  Definition reconstruct_tag collector coupons original fields :=
+  Definition reconstruct_tag coupons original fields :=
     match get_tree_raw fields with
     | _ :: _ =>
-      if tree_tag original && reconstruction_authority collector coupons &&
+      if tree_tag original &&
         children Eval (get_tree_raw original) (get_tree_raw fields) coupons
       then Some (create_tree_tagged true (get_tree_raw fields)) else None
     | _ => None end.
@@ -174,9 +174,9 @@ Load "fix/proof/collector/machinery/Exchanges/reconstruction_validated_sound".
   Proof. apply reconstruction_validated_sound_proof. Qed.
 
 Load "fix/proof/collector/machinery/Exchanges/reconstruct_tag_sound".
-  Theorem reconstruct_tag_sound trusted collector coupons original fields result :
-    trusted collector -> Forall (stable_conditional trusted) coupons ->
-    reconstruct_tag collector coupons original fields = Some result ->
+  Theorem reconstruct_tag_sound coupons original fields result :
+    Forall valid coupons ->
+    reconstruct_tag coupons original fields = Some result ->
     D.coupon_eval (HTreeObj original) (HTreeObj result).
   Proof. apply reconstruct_tag_sound_proof. Qed.
 

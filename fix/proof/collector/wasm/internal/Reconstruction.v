@@ -26,7 +26,7 @@ Local Open Scope list_scope.
     List.length (get_tree_raw witnesses) = List.length (get_tree_raw original) ->
     native_size_bound (List.length (get_tree_raw original)) ->
     (forall current index, retains state current -> index < List.length (get_tree_raw original) ->
-      Trees.iteration_ready current original (create_tree_tagged true (get_tree_raw fields)) witnesses 1 index) ->
+      Trees.iteration_ready current original fields witnesses 1 index) ->
     G.E.H.D.live_count (G.E.H.slots state) + (4 + 10 * List.length (get_tree_raw original)) <= G.E.H.capacity ->
     exists next updated output,
       reduce_trans
@@ -55,41 +55,40 @@ Local Open Scope list_scope.
     pose proof (proj2 Scope3) as Count3.
     set (locals3 := [descriptor root; word original_slot; word fields_slot; word witnesses_slot; word 0]).
     assert (Fields3 : G.E.H.resolve third (wasm_nat fields_slot) = Some (treeh fields)) by keep.
-    assert (TagValues : G.E.H.host_values combination G.E.collector_instance true handle_bytes third store
-      shell_create_tag_unchecked [word fields_slot] = G.E.H.allocate third (treeh tag)).
-    { unfold G.E.H.host_values, G.E.H.transform, word; rewrite Fields3.
-      cbn [G.E.H.H.obind G.E.H.unchecked_tag G.E.H.H.HTreeObj].
-      change (G.E.H.H.obind
-        (match get_tree_raw fields with [] => None | a :: rest => Some (treeh (create_tree_tagged true (a :: rest))) end)
-        (G.E.H.allocate third) = G.E.H.allocate third (treeh tag)).
-      unfold tag; rewrite Nonempty; reflexivity. }
-    destruct (new_handle_run third store locals3 18%N shell_create_tag_unchecked [word fields_slot] (treeh tag)
-      Functions eq_refl eq_refl eq_refl ltac:(discriminate) TagValues ltac:(lia))
-      as [fourth [tag_slot [TagRun [TagLive [TagFresh [Scope4 Obs4]]]]]].
-    set (inside := [descriptor root; word original_slot; word fields_slot; word witnesses_slot; word tag_slot]).
     assert (Scope03 : scope state third 3).
     { replace 3 with (1+(1+1)) by lia; eapply scope_trans; [exact Scope1|]; eapply scope_trans; eassumption. }
-    assert (Scope04 : scope state fourth 4).
-    { replace 4 with (3+1) by lia; eapply scope_trans; eassumption. }
-    pose proof (proj2 Scope04) as Count4.
-    assert (Original4 : G.E.H.resolve fourth (wasm_nat original_slot) = Some (treeh original)) by keep.
-    assert (Witnesses4 : G.E.H.resolve fourth (wasm_nat witnesses_slot) = Some (treeh witnesses)) by keep.
-    destruct (Trees.native_tree_rule_executes fourth store inside (wasm_nat original_slot) (wasm_nat tag_slot)
-      (wasm_nat witnesses_slot) original tag witnesses 1 Functions Typed Capacity Original4 TagLive Witnesses4
-      ltac:(unfold tag; rewrite get_tree_raw_create_tree_tagged; exact FieldCount) WitnessCount
-      ltac:(unfold tag; rewrite tree_tag_create_tree_tagged; exact Tagged) Bound)
-      as [fifth [updated [TreeRun [Scope5 [Obs5 [Functions5 [Typed5 Capacity5]]]]]]].
+    assert (Original3 : G.E.H.resolve third (wasm_nat original_slot) = Some (treeh original)) by keep.
+    destruct (Trees.native_field_rule_executes third store locals3 (wasm_nat original_slot) (wasm_nat fields_slot)
+      (wasm_nat witnesses_slot) original fields witnesses 1 Functions Typed Capacity Original3 Fields3 WitnessesLive
+      FieldCount WitnessCount Bound)
+      as [fourth [updated [FieldRun [Scope4 [Obs4 [Functions4 [Typed4 Capacity4]]]]]]].
     - intros current index Scoped Index; apply Ready; [|exact Index].
-      eapply retains_trans; [exact (proj1 Scope04)|exact Scoped].
+      eapply retains_trans; [exact (proj1 Scope03)|exact Scoped].
     - lia.
-    - unfold Trees.Support.word, Trees.Support.descriptor in TreeRun.
-      assert (Scoped : scope state fifth (4+10*List.length (get_tree_raw original)))
-        by (eapply scope_trans; eassumption).
-      assert (TagNext : G.E.H.resolve fifth (wasm_nat tag_slot) = Some (treeh tag)) by keep.
-      assert (TagFresh0 : G.E.H.resolve state (wasm_nat tag_slot) = None)
-        by (eapply fresh_before; [exact (proj1 Scope03)|exact TagFresh]).
+    - unfold Trees.Support.word, Trees.Support.descriptor in FieldRun.
+      assert (Fields4 : G.E.H.resolve fourth (wasm_nat fields_slot) = Some (treeh fields)) by keep.
+      assert (NextFunctions : s_funcs updated = s_funcs G.E.allocated_store) by (rewrite Functions4; exact Functions).
+      assert (TagValues : G.E.H.host_values combination G.E.collector_instance true handle_bytes fourth updated
+        shell_create_tag_unchecked [word fields_slot] = G.E.H.allocate fourth (treeh tag)).
+      { unfold G.E.H.host_values, G.E.H.transform, word; rewrite Fields4.
+        cbn [G.E.H.H.obind G.E.H.unchecked_tag G.E.H.H.HTreeObj].
+        change (G.E.H.H.obind
+          (match get_tree_raw fields with [] => None | a :: rest => Some (treeh (create_tree_tagged true (a :: rest))) end)
+          (G.E.H.allocate fourth) = G.E.H.allocate fourth (treeh tag)).
+        unfold tag; rewrite Nonempty; reflexivity. }
+      pose proof (proj2 Scope4) as Count4.
+      destruct (new_handle_run fourth updated locals3 18%N shell_create_tag_unchecked [word fields_slot] (treeh tag)
+        NextFunctions eq_refl eq_refl eq_refl ltac:(discriminate) TagValues ltac:(lia))
+        as [fifth [tag_slot [TagRun [TagLive [TagFresh [Scope5 Obs5]]]]]].
+      set (inside := [descriptor root; word original_slot; word fields_slot; word witnesses_slot; word tag_slot]).
+      assert (Scoped : scope state fifth (4+10*List.length (get_tree_raw original))).
+      { replace (4+10*List.length (get_tree_raw original)) with
+          (3+(10*List.length (get_tree_raw original)+1)) by lia.
+        eapply scope_trans; [exact Scope03|]; eapply scope_trans; eassumption. }
+      assert (TagFresh0 : G.E.H.resolve state (wasm_nat tag_slot) = None).
+      { eapply fresh_before; [eapply retains_trans; [exact (proj1 Scope03)|exact (proj1 Scope4)]|exact TagFresh]. }
       exists fifth, updated, tag_slot; split.
-      2: { split; [exact TagNext|]; split; [exact TagFresh0|]; split; [exact Scoped|auto]. }
+      2: { split; [exact TagLive|]; split; [exact TagFresh0|]; split; [exact Scoped|auto]. }
       eapply G.E.collector_call with (code := native_reconstruct)
         (parameters := [T_num T_i32]) (results := [T_num T_i32]) (defaults := repeat (word 0) 4)
         (address := 41%N) (arguments := [descriptor root]) (values := [word tag_slot]) (accepted := true)
@@ -105,8 +104,8 @@ Local Open Scope list_scope.
         native_pure.
         native_pure; execute FieldsRun; native_pure.
         native_pure; execute WitnessesRun; native_pure.
-        native_pure; execute TagRun; native_pure.
-        do 3 native_pure; execute TreeRun.
-        native_pure; apply rt_refl.
+        do 3 native_pure; execute FieldRun.
+        native_pure; execute TagRun.
+        do 2 native_pure; apply rt_refl.
   Qed.
 End WasmReconstruction.

@@ -145,6 +145,77 @@
              ++ apply (Rest offset value); [lia|exact Entry].
   Qed.
 
+  Lemma collector_authority_as_validation state store locals combination_index collector_index collector witnesses :
+    s_funcs store = s_funcs G.E.allocated_store ->
+    (forall observation value, exists bytes, handle_bytes observation value = Some bytes) ->
+    G.E.H.resolve state combination_index = Some (treeh combination) ->
+    G.E.H.resolve state collector_index = Some collector ->
+    nth_error (get_tree_raw combination) 5 = Some (treeh witnesses) ->
+    lengths_bounded 1 (treeh witnesses) -> Forall (lengths_bounded 3) (get_tree_raw witnesses) ->
+    G.E.H.D.live_count (G.E.H.slots state) + (1 + 7 * List.length (get_tree_raw witnesses)) <= G.E.H.capacity ->
+    checked (state, store, Build_frame locals G.E.collector_instance,
+      v_to_e_list [descriptor combination_index; descriptor collector_index] ++ [AI_basic (BI_call 47%N)])
+      (fun final => exists next,
+        final = (next, store, Build_frame locals G.E.collector_instance, []) /\ scope state next (1 + 7 * List.length (get_tree_raw witnesses)) /\
+        Forall (authorized collector) (get_tree_raw witnesses)).
+  Proof.
+    intros Functions Bytes CombinationLive CollectorLive Witnesses Bounds WitnessBounds Room.
+    set (count := List.length (get_tree_raw witnesses)).
+    set (initial := [descriptor combination_index; descriptor collector_index] ++ repeat (word 0) 5).
+    eapply checked_call with (code := native_authority_as)
+      (parameters := [T_num T_i32; T_num T_i32]) (results := []) (defaults := repeat (word 0) 5) (address := 47%N)
+      (arguments := [descriptor combination_index; descriptor collector_index]) (dummy := []); try reflexivity.
+    - rewrite Functions; reflexivity.
+    - lazymatch goal with |- checked _ ?post =>
+        change (checked (state, store, Build_frame initial G.E.collector_instance,
+          to_e_list (modfunc_body native_authority_as)) post) end.
+      rewrite native_authority_as_body.
+      destruct (child_run state store initial combination_index combination 5 (treeh witnesses)
+        Functions CombinationLive Witnesses ltac:(lia) ltac:(lia))
+        as [second [witnesses_index [WitnessesRun [WitnessesLive [WitnessesFresh [Scope2 Obs2]]]]]].
+      authority_pure; checked_advance WitnessesRun; authority_pure.
+      pose proof (proj2 Scope2) as Count2.
+      set (locals2 := [descriptor combination_index; descriptor collector_index; word witnesses_index; word 0; word 0; word 0; word 0]).
+      set (inside := authority_locals combination_index collector_index (wasm_nat witnesses_index) count 0
+        (word 0) (word 0)).
+      authority_pure.
+      checked_use (checked_size second store locals2 (wasm_nat witnesses_index) (treeh witnesses) Functions WitnessesLive Bounds).
+      intros final [node [Node [Bound Final]]]; inversion Node; subst node; subst final; normalize_checked.
+      authority_pure.
+      assert (Collector2 : G.E.H.resolve second collector_index = Some collector)
+        by (apply (proj1 Scope2); exact CollectorLive).
+      authority_pure.
+      pose proof (Guard.witness_limit_run second store inside count (native_size_bound_word _ Bound)) as LimitRun.
+      checked_advance LimitRun.
+      destruct (Z.leb (Z.of_nat count) Guard.witness_limit) eqn:Fits.
+      2: { checked_advance (native_require second store inside false Functions).
+        eapply checked_trap; eapply G.E.collector_trap_suffix with (instructions := [AI_trap]); apply rt_refl. }
+      checked_advance (native_require second store inside true Functions).
+      assert (Enter : reduce_trans
+        (second, store, Build_frame inside G.E.collector_instance,
+          [AI_basic (BI_block (BT_valtype None) [BI_loop (BT_valtype None) Guard.authority_loop])])
+        (second, store, Build_frame inside G.E.collector_instance,
+          G.E.collector_loop_state Guard.authority_loop (to_e_list Guard.authority_loop)))
+        by apply G.E.collector_loop_enter.
+      unfold G.E.collector_loop_state in Enter; checked_advance Enter.
+      pose proof (checked_authority_loop count second store combination_index collector_index (wasm_nat witnesses_index)
+        collector witnesses count 0 (word 0) (word 0) Functions Bytes Collector2 WitnessesLive eq_refl eq_refl
+        (native_size_bound_word _ Bound) WitnessBounds ltac:(lia)) as Loop.
+      unfold G.E.collector_loop_state in Loop; checked_use Loop.
+      intros final [third [final_witness [final_author [Final [Scope3 Authorized]]]]]; subst final;
+        normalize_checked.
+        set (final_locals := authority_locals combination_index collector_index (wasm_nat witnesses_index) count count
+          final_witness final_author).
+      assert (Scoped : scope state third (1+7*count)) by (eapply scope_trans; eassumption).
+        eapply checked_result; [apply rt_refl|].
+        exists []; split; [left; reflexivity|]; split; [reflexivity|].
+        exists third; split; [reflexivity|]; split; [exact Scoped|].
+        apply Forall_forall; intros witness Member.
+        apply In_nth_error in Member as [index Field].
+        apply (Authorized index witness); [|exact Field].
+        split; [lia|]; unfold count; apply nth_error_Some; rewrite Field; discriminate.
+  Qed.
+
   Lemma collector_authority_validation state store locals combination_index collector witnesses :
     s_funcs store = s_funcs G.E.allocated_store ->
     (forall observation value, exists bytes, handle_bytes observation value = Some bytes) ->
@@ -160,66 +231,30 @@
         Forall (authorized collector) (get_tree_raw witnesses)).
   Proof.
     intros Functions Bytes CombinationLive Collector Witnesses Bounds WitnessBounds Room.
-    set (count := List.length (get_tree_raw witnesses)).
-    set (initial := descriptor combination_index :: repeat (word 0) 6).
+    set (initial := [descriptor combination_index]).
     eapply checked_call with (code := native_authority)
-      (parameters := [T_num T_i32]) (results := []) (defaults := repeat (word 0) 6) (address := 40%N)
+      (parameters := [T_num T_i32]) (results := []) (defaults := []) (address := 40%N)
       (arguments := [descriptor combination_index]) (dummy := []); try reflexivity.
     - rewrite Functions; reflexivity.
     - lazymatch goal with |- checked _ ?post =>
         change (checked (state, store, Build_frame initial G.E.collector_instance,
           to_e_list (modfunc_body native_authority)) post) end.
       rewrite native_authority_body.
-      destruct (child_run state store initial combination_index combination 1 collector Functions CombinationLive Collector ltac:(lia) ltac:(lia))
+      destruct (child_run state store initial combination_index combination 1 collector
+        Functions CombinationLive Collector ltac:(lia) ltac:(lia))
         as [first [collector_index [CollectorRun [CollectorLive [CollectorFresh [Scope1 Obs1]]]]]].
-      authority_pure; checked_advance CollectorRun; authority_pure.
+      do 2 authority_pure.
+      checked_advance_under [descriptor combination_index] CollectorRun.
       pose proof (proj2 Scope1) as Count1.
-      set (locals1 := [descriptor combination_index; word collector_index; word 0; word 0; word 0; word 0; word 0]).
-      assert (Combination1 : G.E.H.resolve first combination_index = Some (treeh combination))
-        by (apply (proj1 Scope1); exact CombinationLive).
-      destruct (child_run first store locals1 combination_index combination 5 (treeh witnesses) Functions Combination1 Witnesses ltac:(lia) ltac:(lia))
-        as [second [witnesses_index [WitnessesRun [WitnessesLive [WitnessesFresh [Scope2 Obs2]]]]]].
-      authority_pure; checked_advance WitnessesRun; authority_pure.
-      pose proof (proj2 Scope2) as Count2.
-      set (locals2 := [descriptor combination_index; word collector_index; word witnesses_index; word 0; word 0; word 0; word 0]).
-      set (inside := authority_locals combination_index (wasm_nat collector_index) (wasm_nat witnesses_index) count 0
-        (word 0) (word 0)).
-      authority_pure.
-      checked_use (checked_size second store locals2 (wasm_nat witnesses_index) (treeh witnesses) Functions WitnessesLive Bounds).
-      intros final [node [Node [Bound Final]]]; inversion Node; subst node; subst final; normalize_checked.
-      authority_pure.
-      assert (Collector2 : G.E.H.resolve second (wasm_nat collector_index) = Some collector)
-        by (apply (proj1 Scope2); exact CollectorLive).
-      assert (Scope02 : scope state second 2).
-      { replace 2 with (1+1) by lia; eapply scope_trans; eassumption. }
-      authority_pure.
-      pose proof (Guard.witness_limit_run second store inside count (native_size_bound_word _ Bound)) as LimitRun.
-      checked_advance LimitRun.
-      destruct (Z.leb (Z.of_nat count) Guard.witness_limit) eqn:Fits.
-      2: { checked_advance (native_require second store inside false Functions).
-        eapply checked_trap; eapply G.E.collector_trap_suffix with (instructions := [AI_trap]); apply rt_refl. }
-      checked_advance (native_require second store inside true Functions).
-      assert (Enter : reduce_trans
-        (second, store, Build_frame inside G.E.collector_instance,
-          [AI_basic (BI_block (BT_valtype None) [BI_loop (BT_valtype None) Guard.authority_loop])])
-        (second, store, Build_frame inside G.E.collector_instance,
-          G.E.collector_loop_state Guard.authority_loop (to_e_list Guard.authority_loop)))
-        by apply G.E.collector_loop_enter.
-      unfold G.E.collector_loop_state in Enter; checked_advance Enter.
-      pose proof (checked_authority_loop count second store combination_index (wasm_nat collector_index) (wasm_nat witnesses_index)
-        collector witnesses count 0 (word 0) (word 0) Functions Bytes Collector2 WitnessesLive eq_refl eq_refl
-        (native_size_bound_word _ Bound) WitnessBounds ltac:(lia)) as Loop.
-      unfold G.E.collector_loop_state in Loop; checked_use Loop.
-      intros final [third [final_witness [final_author [Final [Scope3 Authorized]]]]]; subst final;
-        normalize_checked.
-        set (final_locals := authority_locals combination_index (wasm_nat collector_index) (wasm_nat witnesses_index) count count
-          final_witness final_author).
-      assert (Scoped : scope state third (2+7*count)) by (eapply scope_trans; eassumption).
-        eapply checked_result; [apply rt_refl|].
-        exists []; split; [left; reflexivity|]; split; [reflexivity|].
-        exists third; split; [reflexivity|]; split; [exact Scoped|].
-        apply Forall_forall; intros witness Member.
-        apply In_nth_error in Member as [index Field].
-        apply (Authorized index witness); [|exact Field].
-        split; [lia|]; unfold count; apply nth_error_Some; rewrite Field; discriminate.
+      pose proof (collector_authority_as_validation first store initial combination_index
+        (wasm_nat collector_index) collector witnesses Functions Bytes
+        (proj1 Scope1 _ _ CombinationLive) CollectorLive Witnesses Bounds WitnessBounds ltac:(lia)) as Policy.
+      checked_use Policy.
+      intros final [next [Final [Scoped Authorized]]]; subst final; normalize_checked.
+      eapply checked_result; [apply rt_refl|].
+      exists []; split; [left; reflexivity|]; split; [reflexivity|].
+      exists next; split; [reflexivity|]; split; [|exact Authorized].
+      replace (2 + 7 * List.length (get_tree_raw witnesses))
+        with (1 + (1 + 7 * List.length (get_tree_raw witnesses))) by lia.
+      eapply scope_trans; eassumption.
   Qed.

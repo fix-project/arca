@@ -215,6 +215,20 @@ Lemma native_authority_body : modfunc_body native_authority =
     (modfunc_body native_authority) in exact code).
 Proof. reflexivity. Qed.
 
+Definition native_authority_as := nth 25 (mod_funcs evaluation_module) (Build_module_func 0%N [] []).
+
+Lemma native_authority_as_body : modfunc_body native_authority_as =
+  ltac:(let code := eval cbv [modfunc_body native_authority_as mod_funcs evaluation_module nth] in
+    (modfunc_body native_authority_as) in exact code).
+Proof. reflexivity. Qed.
+
+Definition native_field_rule := nth 26 (mod_funcs evaluation_module) (Build_module_func 0%N [] []).
+
+Lemma native_field_rule_body : modfunc_body native_field_rule =
+  ltac:(let code := eval cbv [modfunc_body native_field_rule mod_funcs evaluation_module nth] in
+    (modfunc_body native_field_rule) in exact code).
+Proof. reflexivity. Qed.
+
 Definition native_reconstruct := nth 19 (mod_funcs evaluation_module) (Build_module_func 0%N [] []).
 
 Lemma native_reconstruct_body : modfunc_body native_reconstruct =

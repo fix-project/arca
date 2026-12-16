@@ -1,9 +1,16 @@
 use super::*;
 
-pub(super) fn collect(storage: &dyn Storage, request: Tree) -> Option<Tree> {
-    let [rule, lhs, mut rhs, _] = *storage.get_tree(request).ok()? else {
+pub(super) fn collect(storage: &dyn Storage, request: CouponRequest) -> Option<Tree> {
+    let CouponRequest {
+        rule,
+        lhs,
+        mut rhs,
+        witnesses: _witnesses,
+        author,
+    } = request;
+    if !trust::is_kernel_author(author) {
         return None;
-    };
+    }
     let bytes = storage.get_blob(Blob::try_from(rule).ok()?).ok()?;
     let kind = match u64::from_le_bytes(bytes.as_ref().try_into().ok()?) {
         0 | 1 | 6 | 9..=15 => 0,

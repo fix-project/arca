@@ -485,7 +485,7 @@ mod tests {
     }
 
     #[kernel::test]
-    fn collector_accepts_only_kernel_premises() {
+    fn collector_checks_premise_authors() {
         let runtime = test_runtime();
         let storage = runtime.storage();
         let number = |n: u64| Handle::from(Blob::literal(&n.to_le_bytes()).unwrap());
@@ -518,18 +518,52 @@ mod tests {
             right,
             coupons.into(),
         ]);
-        let foreign = storage.add_blob(b"foreign author").into();
-        let forged = storage.add_tree(&[
-            coupon(foreign, left, middle),
+        let theory: Handle = test_program(storage, stdlib::PRIMITIVES[0].1).into();
+        let mixed = storage.add_tree(&[
+            coupon(theory, left, middle),
             coupon(Tree::empty().into(), middle, right),
         ]);
         let invalid = storage.add_tree(&[
             number(fixruntime::coupon::Exchange::Transitivity as u64),
             left,
             right,
-            forged.into(),
+            mixed.into(),
         ]);
         assert!(runtime.collect(invalid).is_none());
+        let modulo = storage.add_tree(&[
+            number(fixruntime::coupon::Exchange::Transitivity as u64),
+            left,
+            right,
+            mixed.into(),
+            theory,
+        ]);
+        let derived = runtime.collect(modulo).unwrap();
+        assert!(derived.is_tag());
+        assert!(storage.get_tree(derived).unwrap()[0].same_encoding(&theory));
+        let claim = storage.certificate_claim(derived).unwrap();
+        assert!(
+            storage
+                .get_tree(claim)
+                .unwrap()
+                .iter()
+                .zip([number(0), left, right])
+                .all(|(actual, expected)| actual.same_encoding(&expected))
+        );
+        let derived_witness = storage.add_tree(&[derived.into(), claim.into()]);
+        let witnesses = storage.add_tree(&[derived_witness.into()]);
+        let symmetry = |author| {
+            storage.add_tree(&[
+                number(fixruntime::coupon::Exchange::Symmetry as u64),
+                right,
+                left,
+                witnesses.into(),
+                author,
+            ])
+        };
+        let other_theory = storage.add_tree(&[number(1 << 20), theory]);
+        assert!(runtime.collect(symmetry(other_theory.into())).is_none());
+        let reverse = runtime.collect(symmetry(theory)).unwrap();
+        assert!(storage.get_tree(reverse).unwrap()[0].same_encoding(&theory));
         let result = runtime.collect(combination).unwrap();
         assert!(result.is_tag());
         let fields = storage.get_tree(result).unwrap();
@@ -828,6 +862,48 @@ mod tests {
                 Ok(true)
             );
         }
+
+        let theory: Handle = test_program(storage, stdlib::PRIMITIVES[0].1).into();
+        let exchange = |rule: fixruntime::coupon::Exchange, lhs, rhs, witnesses: &[Handle]| {
+            runtime.collect(storage.add_tree(&[
+                number(rule as u64),
+                lhs,
+                rhs,
+                storage.add_tree(witnesses).into(),
+                theory,
+            ]))
+        };
+        let scoped_payload = exchange(EvalEq, encoded, blob.into(), &[leaf, reversed]).unwrap();
+        assert!(storage.get_tree(scoped_payload).unwrap()[0].same_encoding(&theory));
+        let scoped_payload = storage.add_tree(&[
+            scoped_payload.into(),
+            storage.certificate_claim(scoped_payload).unwrap().into(),
+        ]);
+        let original = storage.tag_tree(storage.add_tree(&[theory, encoded]));
+        let fields = storage.add_tree(&[theory, blob.into()]);
+        let author = storage.evaluation_certificate(theory).unwrap();
+        let author = storage
+            .add_tree(&[
+                author.into(),
+                storage.certificate_claim(author).unwrap().into(),
+            ])
+            .into();
+        let mixed = [author, scoped_payload.into()];
+        assert!(exchange(Eval, original.into(), fields.into(), &mixed).is_none());
+        let witnesses = [author, payload];
+        let rebuilt = exchange(Eval, original.into(), fields.into(), &witnesses).unwrap();
+        let kernel = request(Eval as u64, original.into(), fields.into(), &witnesses);
+        assert!(storage.get_tree(rebuilt).unwrap()[0].same_encoding(&theory));
+        let claim = storage
+            .get_tree(storage.certificate_claim(rebuilt).unwrap())
+            .unwrap();
+        let kernel_claim = storage
+            .get_tree(storage.certificate_claim(kernel).unwrap())
+            .unwrap();
+        let result = fields.tag_descriptor().into();
+        assert!(claim[2].same_encoding(&result));
+        assert!(kernel_claim[2].same_encoding(&result));
+        assert!(exchange(Eval, original.into(), result, &mixed).is_some());
     }
 
     #[kernel::test]

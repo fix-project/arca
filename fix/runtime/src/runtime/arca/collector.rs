@@ -1,6 +1,6 @@
 extern crate alloc;
 
-use super::handles::read_backing;
+use super::{CouponRequest, handles::read_backing};
 use crate::handle::*;
 use crate::storage::Storage;
 use alloc::{
@@ -19,6 +19,7 @@ const INVALID: u32 = u32::MAX;
 struct Exchange<'a> {
     storage: &'a dyn Storage,
     handles: Vec<Handle>,
+    author: Handle,
 }
 
 impl Exchange<'_> {
@@ -48,25 +49,19 @@ unsafe extern "C" {
     fn fix_collector_exchange(exchange: *mut c_void) -> u32;
 }
 
-pub(super) fn collect(storage: &dyn Storage, request: Tree) -> Option<Tree> {
-    if request.len() != 4 || request.is_tag() {
-        return None;
-    }
-    let fields = storage.get_tree(request).ok()?;
-    let [operation, lhs, rhs, witnesses] = *fields else {
-        return None;
-    };
+pub(super) fn collect(storage: &dyn Storage, request: CouponRequest) -> Option<Tree> {
     let combination = storage.add_tree(&[
         Blob::literal(&0u64.to_le_bytes()).unwrap().into(),
-        Tree::empty().into(),
-        operation,
-        lhs,
-        rhs,
-        witnesses,
+        request.author,
+        request.rule,
+        request.lhs,
+        request.rhs,
+        request.witnesses,
     ]);
     let mut exchange = Exchange {
         storage,
         handles: vec![combination.into()],
+        author: request.author,
     };
     let result = unsafe { fix_collector_exchange((&mut exchange as *mut Exchange<'_>).cast()) };
     Tree::try_from(exchange.get(result)?).ok()
@@ -225,7 +220,7 @@ import!(fix_collector_create_ref(exchange, slot: u32) -> u32 {
 import!(fix_collector_create_tag(exchange, slot: u32) -> u32 {
     let tree = Tree::try_from(exchange.get(slot)?).ok()?;
     let author = exchange.child(tree, 0)?;
-    if !author.same_encoding(&Tree::empty().into()) {
+    if !author.same_encoding(&exchange.author) {
         return None;
     }
     exchange.insert(exchange.storage.tag_tree(tree).into())

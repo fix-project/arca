@@ -125,19 +125,8 @@
     (call $premise (i64.const 0) (local.get $witness) (local.get $a) (local.get $b)))
 
   (func $tree_rule (param $kind i64) (param $lhs i32) (param $rhs i32) (param $witnesses i32)
-    (local $count i32) (local $index i32)
-    (local.set $count (call $size (local.get $lhs)))
-    (call $arity (local.get $rhs) (local.get $count))
-    (call $arity (local.get $witnesses) (local.get $count))
     (call $require (i32.eq (call $is_tag (local.get $lhs)) (call $is_tag (local.get $rhs))))
-    (block $done (loop $children
-      (br_if $done (i32.eq (local.get $index) (local.get $count)))
-      (call $premise (local.get $kind)
-        (call $witness_claim (local.get $witnesses) (local.get $index))
-        (call $at (local.get $lhs) (local.get $index))
-        (call $at (local.get $rhs) (local.get $index)))
-      (local.set $index (i32.add (local.get $index) (i32.const 1)))
-      (br $children))))
+    (call $field_rule (local.get $kind) (local.get $lhs) (local.get $rhs) (local.get $witnesses)))
 
   (func $rule (param $rule i64) (param $lhs i32) (param $rhs i32) (param $witnesses i32) (result i64)
     (local $p i32) (local $q i32) (local $a i32) (local $b i32)
@@ -296,28 +285,8 @@
     (call $issue (local.get $combination) (local.get $lhs) (local.get $rhs) (local.get $kind)))
 
   (func $validate_witnesses (param $combination i32)
-    (local $collector i32) (local $witnesses i32)
-    (local $witness i32) (local $author i32)
-    (local $count i32) (local $index i32)
-    (local.set $collector (call $at (local.get $combination) (i32.const 1)))
-    (local.set $witnesses (call $at (local.get $combination) (i32.const 5)))
-    (local.set $count (call $size (local.get $witnesses)))
-    (call $require (i32.le_u (local.get $count) (i32.const 1048576)))
-    (block $done (loop $next
-      (br_if $done (i32.eq (local.get $index) (local.get $count)))
-      (local.set $witness (call $at (local.get $witnesses) (local.get $index)))
-      (drop (call $claim (local.get $witness)))
-      (local.set $author (call $at (call $at (local.get $witness) (i32.const 0)) (i32.const 0)))
-      (block $accepted
-        (if (i32.eqz (call $type (local.get $author))) (then
-          (if (i32.eq (call $data_type (local.get $author)) (i32.const 1)) (then
-            (br_if $accepted (i32.and (i32.eqz (call $is_tag (local.get $author)))
-                                     (i64.eqz (call $len (local.get $author)))))))))
-        (call $same (local.get $collector) (local.get $author)))
-
-      (local.set $index (i32.add (local.get $index) (i32.const 1)))
-      (br $next)))
-     )
+    (call $validate_witnesses_as (local.get $combination)
+      (call $at (local.get $combination) (i32.const 1))))
 
   (func $reconstruct (param $combination i32) (result i32)
     (local $lhs i32) (local $fields i32) (local $witnesses i32) (local $tag i32)
@@ -326,8 +295,8 @@
     (call $require (call $is_tag (local.get $lhs)))
     (local.set $fields (call $at (local.get $combination) (i32.const 4)))
     (local.set $witnesses (call $at (local.get $combination) (i32.const 5)))
+    (call $field_rule (i64.const 1) (local.get $lhs) (local.get $fields) (local.get $witnesses))
     (local.set $tag (call $tag_unchecked (local.get $fields)))
-    (call $tree_rule (i64.const 1) (local.get $lhs) (local.get $tag) (local.get $witnesses))
 
     (local.get $tag))
 
@@ -353,6 +322,8 @@
                    (call $is_tag (local.get $lhs)))
           (i32.eqz (call $is_tag (local.get $rhs))))
       (then
+        (call $validate_witnesses_as (local.get $combination)
+          (call $create_tree (i32.const 0) (i32.const 0)))
         (local.set $rhs (call $reconstruct (local.get $combination)))
         (return (call $issue (local.get $combination) (local.get $lhs) (local.get $rhs) (i64.const 1)))))
     (call $collect (local.get $combination)))
@@ -408,4 +379,41 @@
 
   (func $witness_claim (param $witnesses i32) (param $index i32) (result i32)
     (call $claim (call $at (local.get $witnesses) (local.get $index))))
+
+  (func $validate_witnesses_as (param $combination i32) (param $collector i32)
+    (local $witnesses i32)
+    (local $witness i32) (local $author i32)
+    (local $count i32) (local $index i32)
+    (local.set $witnesses (call $at (local.get $combination) (i32.const 5)))
+    (local.set $count (call $size (local.get $witnesses)))
+    (call $require (i32.le_u (local.get $count) (i32.const 1048576)))
+    (block $done (loop $next
+      (br_if $done (i32.eq (local.get $index) (local.get $count)))
+      (local.set $witness (call $at (local.get $witnesses) (local.get $index)))
+      (drop (call $claim (local.get $witness)))
+      (local.set $author (call $at (call $at (local.get $witness) (i32.const 0)) (i32.const 0)))
+      (block $accepted
+        (if (i32.eqz (call $type (local.get $author))) (then
+          (if (i32.eq (call $data_type (local.get $author)) (i32.const 1)) (then
+            (br_if $accepted (i32.and (i32.eqz (call $is_tag (local.get $author)))
+                                     (i64.eqz (call $len (local.get $author)))))))))
+        (call $same (local.get $collector) (local.get $author)))
+
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $next)))
+     )
+
+  (func $field_rule (param $kind i64) (param $lhs i32) (param $rhs i32) (param $witnesses i32)
+    (local $count i32) (local $index i32)
+    (local.set $count (call $size (local.get $lhs)))
+    (call $arity (local.get $rhs) (local.get $count))
+    (call $arity (local.get $witnesses) (local.get $count))
+    (block $done (loop $children
+      (br_if $done (i32.eq (local.get $index) (local.get $count)))
+      (call $premise (local.get $kind)
+        (call $witness_claim (local.get $witnesses) (local.get $index))
+        (call $at (local.get $lhs) (local.get $index))
+        (call $at (local.get $rhs) (local.get $index)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $children))))
 )

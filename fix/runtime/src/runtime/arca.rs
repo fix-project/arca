@@ -37,6 +37,14 @@ use kernel::prelude::{Blob as ArcaBlob, Function, Tuple, Value, Vec};
 
 const INVOCATION_COST: usize = fixhandle::accounting::INVOCATION;
 
+struct CouponRequest {
+    rule: Handle,
+    lhs: Handle,
+    rhs: Handle,
+    witnesses: Handle,
+    author: Handle,
+}
+
 #[derive(Clone)]
 pub struct OwnedValue {
     value: Handle,
@@ -713,8 +721,29 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
     }
 
     /// Runs outside deterministic Fix semantics and must not receive an application coupon.
-    /// Exchanges `[rule, lhs, rhs, witnesses]` for a kernel-authored coupon.
+    /// Exchanges `[rule, lhs, rhs, witnesses, theory?]` for a coupon.
     pub fn collect(&self, request: Tree) -> Option<Tree> {
+        if !matches!(request.len(), 4 | 5) || request.is_tag() {
+            return None;
+        }
+        let fields = self.storage.get_tree(request).ok()?;
+        let [rule, lhs, rhs, witnesses, theory @ ..] = fields.as_ref() else {
+            return None;
+        };
+        let author = theory
+            .first()
+            .copied()
+            .unwrap_or_else(|| Tree::empty().into());
+        if !author.is_comparable() {
+            return None;
+        }
+        let request = CouponRequest {
+            rule: *rule,
+            lhs: *lhs,
+            rhs: *rhs,
+            witnesses: *witnesses,
+            author,
+        };
         collector::collect(&self.storage, request)
     }
 
