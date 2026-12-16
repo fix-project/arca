@@ -9,7 +9,7 @@ use fixscheduler::{
     collector::{self, Coupon, Exchange},
     executor::{Scheduler, block_on},
     io::Io,
-    kernel,
+    kernel, remote,
     shell::{Value as Captured, capture, child},
     storage,
 };
@@ -17,6 +17,20 @@ use fixwasm::{Blob, Error, Handle, Object, Tree, Value, backend::Tree as ValueTr
 
 #[fixwasm::apply]
 fn apply(combination: &Handle<Object<Tree>>) -> Result<impl Value, Error> {
+    if let Ok(transfer) = combination.get(2).checked::<Object<Blob>>() {
+        let roots = remote::import(&transfer.read()?).unwrap();
+        let [blob] = roots.as_slice() else {
+            return Err(Error::WrongType);
+        };
+        let target = storage::reference(blob)?;
+        assert!(!storage::evict(&target)?);
+        assert_eq!(blob.read()?, [9; 64]);
+        drop(roots);
+        assert!(storage::evict(&target)?);
+        let reloaded = storage::identify(&target)?.ok_or(Error::OutOfBounds)?;
+        assert_eq!(reloaded.read()?, [9; 64]);
+        return Ok(Blob::create(b"reloaded"));
+    }
     let program = capture(combination.get(2))?;
     let fields = combination.len()?;
     if fields >= 4 {
