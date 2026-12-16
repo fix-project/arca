@@ -41,6 +41,9 @@ async fn execute(
     if raw {
         return Ok(executor::load(policy, &input).await?);
     }
+    if AsValue::equals(&mode, Blob::create(b"eval-in"))? {
+        return Ok(executor::eval_in(policy, &input).await?);
+    }
 
     let node = executor::operation(&mode, &input)?;
     let result = if let Some(graph) = graph {

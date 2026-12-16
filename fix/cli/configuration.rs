@@ -10,6 +10,7 @@ const PROGRAMS: &[(&str, &str)] = &[
 ];
 const KEYS: &[(&str, &str)] = &[
     ("scheduler", "scheduler"),
+    ("theory", ""),
     ("parser", "fix-parser"),
     ("compiler", "compile"),
     ("pull.mode", "shallow"),
@@ -50,6 +51,7 @@ fn selected<'a>(
 ) -> Result<Option<&'a String>, Box<dyn std::error::Error>> {
     Ok(match key {
         "scheduler" => config.scheduler.as_ref(),
+        "theory" => config.theory.as_ref(),
         "parser" => config.parser.as_ref(),
         "compiler" => config.compiler.as_ref(),
         "pull.mode" => config.pull_mode.as_ref(),
@@ -94,6 +96,7 @@ fn select(
     }
     *match key {
         "scheduler" => &mut config.scheduler,
+        "theory" => &mut config.theory,
         "parser" => &mut config.parser,
         "compiler" => &mut config.compiler,
         "pull.mode" => &mut config.pull_mode,
@@ -216,13 +219,11 @@ pub fn settings_with<'a>(
     }
     let mut settings = BTreeMap::new();
     for (key, fallback) in KEYS {
-        let value = selected(&config, key)?
-            .map(String::as_str)
-            .unwrap_or(fallback);
-        if value.is_empty() {
+        let value = selected(&config, key)?.map(String::as_str);
+        if value.is_some_and(str::is_empty) {
             return Err(format!("Fix setting {key:?} cannot be empty").into());
         }
-        settings.insert((*key).into(), value.into());
+        settings.insert((*key).into(), value.unwrap_or(fallback).into());
     }
     Ok(settings)
 }

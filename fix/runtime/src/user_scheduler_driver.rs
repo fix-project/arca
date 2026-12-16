@@ -1,7 +1,7 @@
 extern crate alloc;
 
 use crate::runtime::arca::{
-    Advice, EffectAction, FixOnArca, OwnedExecution, OwnedValue, SavedClaims,
+    Advice, CouponRequest, EffectAction, FixOnArca, OwnedExecution, OwnedValue, SavedClaims,
 };
 use crate::storage::memory::MemoryStorage;
 use crate::user_maps::Maps;
@@ -2200,7 +2200,12 @@ fn handle_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
             };
             while let Ok(call) = next() {
                 let result = match call {
-                    0 => {
+                    0 | fixcoupon::CHECK_EXCHANGE_IN_THEORY => {
+                        let theory = if call == fixcoupon::CHECK_EXCHANGE_IN_THEORY {
+                            Some(operand(&results, next()?)?)
+                        } else {
+                            None
+                        };
                         let rule = storage.add_blob(&next()?.to_le_bytes());
                         let lhs = operand(&results, next()?)?;
                         let rhs = operand(&results, next()?)?;
@@ -2219,11 +2224,14 @@ fn handle_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                         let witnesses =
                             witnesses.iter().map(OwnedValue::handle).collect::<Vec<_>>();
                         let witnesses = runtime.owned_tree(&witnesses);
-                        let request =
-                            runtime.owned_tree(&[rule.into(), lhs, rhs, witnesses.handle()]);
-                        let request =
-                            Tree::try_from(request.handle()).map_err(|_| Error::Invalid)?;
-                        let coupon = runtime.collect(request).ok_or(Error::Invalid)?;
+                        let request = CouponRequest {
+                            rule: rule.into(),
+                            lhs,
+                            rhs,
+                            witnesses: witnesses.handle(),
+                            author: theory.unwrap_or_else(|| Tree::empty().into()),
+                        };
+                        let coupon = runtime.collect_request(request).ok_or(Error::Invalid)?;
                         shared.coupons_collected.fetch_add(1, Ordering::Relaxed);
                         runtime.own(coupon.into()).map_err(|_| Error::Invalid)?
                     }

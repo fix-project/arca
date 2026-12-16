@@ -37,12 +37,12 @@ use kernel::prelude::{Blob as ArcaBlob, Function, Tuple, Value, Vec};
 
 const INVOCATION_COST: usize = fixhandle::accounting::INVOCATION;
 
-struct CouponRequest {
-    rule: Handle,
-    lhs: Handle,
-    rhs: Handle,
-    witnesses: Handle,
-    author: Handle,
+pub(crate) struct CouponRequest {
+    pub(crate) rule: Handle,
+    pub(crate) lhs: Handle,
+    pub(crate) rhs: Handle,
+    pub(crate) witnesses: Handle,
+    pub(crate) author: Handle,
 }
 
 #[derive(Clone)]
@@ -734,16 +734,19 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
             .first()
             .copied()
             .unwrap_or_else(|| Tree::empty().into());
-        if !author.is_comparable() {
-            return None;
-        }
-        let request = CouponRequest {
+        self.collect_request(CouponRequest {
             rule: *rule,
             lhs: *lhs,
             rhs: *rhs,
             witnesses: *witnesses,
             author,
-        };
+        })
+    }
+
+    pub(crate) fn collect_request(&self, request: CouponRequest) -> Option<Tree> {
+        if !request.author.is_comparable() {
+            return None;
+        }
         collector::collect(&self.storage, request)
     }
 

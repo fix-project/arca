@@ -27,7 +27,7 @@ enum Retention {
 }
 
 #[derive(Default)]
-struct CanonicalizationHints {
+pub struct CanonicalizationHints {
     observe_advice: Option<fn(&Advice)>,
     retention: RefCell<BTreeMap<[u8; 32], Retention>>,
     durable_applies: RefCell<DurableApplies>,
@@ -467,7 +467,37 @@ pub fn spread_independent(
     }
 }
 
-impl Hint<'_> {
+impl<'a> Hint<'a> {
+    pub fn new(graph: &'a Graph, hints: &'a CanonicalizationHints) -> Result<Self, Error> {
+        Self::with_options(graph, hints, None, assign)
+    }
+
+    fn with_options(
+        graph: &'a Graph,
+        hints: &'a CanonicalizationHints,
+        memoize_by_rate: Option<fn(u64, u64) -> bool>,
+        placement: Placement,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            graph,
+            onepass: onepass::OnePass::new(
+                graph,
+                if memoize_by_rate.is_none() {
+                    hints
+                } else {
+                    &()
+                },
+            )?,
+            memoize_by_rate,
+            placement,
+        })
+    }
+
+    pub fn finish(&self, result: &Value, io: &fixscheduler::io::Io) -> Result<(), Error> {
+        fixscheduler::executor::block_on(self.onepass.drain_durable_applies(), io)??;
+        worker::finish(result)
+    }
+
     async fn evaluate(&self, node: &Node) -> Result<Coupon, Error> {
         if self.graph.current().is_none() {
             let result = self
@@ -548,21 +578,8 @@ pub fn run_with_placement(
         observe_advice,
         ..Default::default()
     };
-    let policy = Hint {
-        graph: &graph,
-        onepass: onepass::OnePass::new(
-            &graph,
-            if memoize_by_rate.is_none() {
-                &hints
-            } else {
-                &()
-            },
-        )?,
-        memoize_by_rate,
-        placement,
-    };
+    let policy = Hint::with_options(&graph, &hints, memoize_by_rate, placement)?;
     let result = fixscheduler::executor::run(combination, &policy, &graph, &io)?;
-    fixscheduler::executor::block_on(policy.onepass.drain_durable_applies(), &io)??;
-    worker::finish(&result)?;
+    policy.finish(&result, &io)?;
     Ok(result)
 }

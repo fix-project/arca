@@ -18,7 +18,7 @@ def fix_wat_program(name):
         artifact_visibility = ["//visibility:public"],
     )
 
-def fix_rust_program(name, alloc = False, importers = False, privileged = False, memories = 3, tables = None, artifact_visibility = ["//tests/fix:__pkg__"], deps = [], src = None, srcs = [], argument_modules = [], rustc_flags = []):
+def fix_rust_program(name, alloc = False, importers = False, privileged = False, memories = 3, tables = None, artifact_visibility = ["//tests/fix:__pkg__"], deps = [], src = None, srcs = [], argument_modules = [], rustc_flags = [], compile_data = [], rustc_env = {}):
     """Build a Rust procedure using the Fix SDK, a native Fix ELF, and a Fix runtime launcher."""
     sdk = "sdk"
     if importers:
@@ -35,6 +35,8 @@ def fix_rust_program(name, alloc = False, importers = False, privileged = False,
         crate_root = src or name + ".rs",
         platform = WASM,
         rustc_flags = rustc_flags,
+        compile_data = compile_data,
+        rustc_env = rustc_env,
         deps = [sdk] + deps + (["@crates//:dlmalloc"] if alloc or importers else []),
     )
     fix_procedure(

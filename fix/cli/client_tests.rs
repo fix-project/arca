@@ -996,6 +996,115 @@ fn info_describes_unloaded_names_metadata_and_coupon_claims() {
 }
 
 #[test]
+fn addblob_scheduler_handles_scoped_addition_and_ordinary_applications() {
+    let directory = repository_with_programs(
+        "addblob-scheduler",
+        &[
+            ("addblob-scheduler", env!("ADD_SCHEDULER")),
+            ("addblob-theory", env!("ADD_THEORY")),
+            ("identity", env!("IDENTITY")),
+        ],
+    );
+    let run = |args: &[&str]| {
+        let mut command = Command::new(input(env!("BACKEND")));
+        if args.first() != Some(&"config") {
+            command.args(["--config", "jobs=1", "--config", "memory=2048"]);
+        }
+        let output = command
+            .args(args)
+            .env("FIX_UNSIGNED", "true")
+            .env("FIX_TRUST", directory.join(".fix/trust"))
+            .current_dir(&directory)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    run(&["config", "scheduler", "addblob-scheduler"]);
+    run(&["config", "theory", "addblob-theory"]);
+    let mut builder = client(&directory);
+    let budget = builder.blob(&268435456u64.to_le_bytes()).unwrap();
+    let add = builder.lookup("add").unwrap();
+    let one = builder.blob(&1u64.to_le_bytes()).unwrap();
+    let two = builder.blob(&2u64.to_le_bytes()).unwrap();
+    let four = builder.blob(&4u64.to_le_bytes()).unwrap();
+    let eight = builder.blob(&8u64.to_le_bytes()).unwrap();
+    let fifteen = builder.blob(&15u64.to_le_bytes()).unwrap();
+    let identity = builder.lookup("identity").unwrap();
+    let ordinary = builder
+        .tree(&[budget.clone(), identity.clone(), one.clone(), two.clone()])
+        .unwrap();
+    let ordinary_name = builder.save(&ordinary).unwrap();
+    let ordinary_application = builder.application(&ordinary).unwrap();
+    let ordinary_eval = builder.strict(&ordinary_application).unwrap();
+    builder.label("ordinary", &ordinary_eval).unwrap();
+    let sum = |builder: &mut Client, left, right| {
+        let combination = builder
+            .tree(&[budget.clone(), add.clone(), left, right])
+            .unwrap();
+        let application = builder.application(&combination).unwrap();
+        builder.strict(&application).unwrap()
+    };
+    let balanced = sum(&mut builder, one.clone(), two.clone());
+    builder.label("balanced", &balanced).unwrap();
+    let inner = sum(&mut builder, one, eight);
+    let inner = sum(&mut builder, four, inner);
+    let subject = sum(&mut builder, two.clone(), inner);
+    builder.label("subject", &subject).unwrap();
+    let nested = builder
+        .tree(&[budget.clone(), identity.clone(), subject, two.clone()])
+        .unwrap();
+    let nested_application = builder.application(&nested).unwrap();
+    let nested_eval = builder.strict(&nested_application).unwrap();
+    builder.label("nested", &nested_eval).unwrap();
+    let nested_result = builder.tree(&[budget, identity, fifteen, two]).unwrap();
+    let nested_result_name = builder.save(&nested_result).unwrap();
+    builder.close().unwrap();
+    let (result, stderr) = run(&["eval", r#"@label("subject")"#]);
+    let (theory, _) = run(&["plumbing", "resolve", "addblob-theory"]);
+    assert!(
+        stderr.contains(&format!("Theory: addblob-theory ({})", theory.trim())),
+        "{stderr}"
+    );
+    assert_eq!(
+        run(&["plumbing", "read-blob", "--u64", result.trim()])
+            .0
+            .trim(),
+        "15"
+    );
+    let (report, _) = run(&["info", "subject"]);
+    assert!(report.contains("Evaluate modulo "), "{report}");
+    let (balanced, stderr) = run(&["eval", r#"@label("balanced")"#]);
+    assert!(!stderr.contains("Theory: "), "{stderr}");
+    assert_eq!(
+        run(&["plumbing", "read-blob", "--u64", balanced.trim()])
+            .0
+            .trim(),
+        "3"
+    );
+    let (value, stderr) = run(&["eval", r#"@label("ordinary")"#]);
+    assert_eq!(value.trim(), ordinary_name);
+    assert!(!stderr.contains("Theory: "));
+    let (report, _) = run(&["info", "ordinary"]);
+    assert!(report.contains("Evaluate: "), "{report}");
+    let (value, stderr) = run(&["eval", r#"@label("nested")"#]);
+    assert_eq!(value.trim(), nested_result_name);
+    assert!(stderr.contains("Theory: addblob-theory ("), "{stderr}");
+    run(&["config", "--unset", "theory"]);
+    let (pure, stderr) = run(&["eval", r#"@label("subject")"#]);
+    assert_eq!(pure, result);
+    assert!(!stderr.contains("Theory: "));
+}
+
+#[test]
 fn zero_workers_reject_local_applications_without_waiting_for_a_worker() {
     let directory = repository("zero-workers");
     let output = Command::new(input(env!("BACKEND")))

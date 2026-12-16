@@ -70,6 +70,9 @@ pub fn run(
     if mode.equals(fixwasm::Blob::create(b"load"))? {
         return serving(load(policy, &input), policy, io)?;
     }
+    if mode.equals(fixwasm::Blob::create(b"eval-in"))? {
+        return drive(eval_in(policy, &input), policy, Some(graph), io)?;
+    }
     let node = operation(&capture(mode)?, &input)?;
     graph.submit(&node)?;
     let mut result = task::Task::new(graph.wait(&node));
@@ -111,8 +114,24 @@ pub fn run_inline(
     if mode.equals(fixwasm::Blob::create(b"load"))? {
         return serving(load(policy, &input), policy, io)?;
     }
+    if mode.equals(fixwasm::Blob::create(b"eval-in"))? {
+        return serving(eval_in(policy, &input), policy, io)?;
+    }
     let node = operation(&capture(mode)?, &input)?;
     let result = serving(node.dispatch(policy), policy, io)??.force()?;
+    policy.complete(&result)?;
+    Ok(result)
+}
+
+pub(crate) async fn eval_in(
+    policy: &(impl Scheduler + ?Sized),
+    request: &Value,
+) -> Result<Value, Error> {
+    let [theory, input]: [Value; 2] = fields(request)?.try_into().map_err(|_| Error::WrongType)?;
+    let evaluation = crate::progress::evaluation(1, &input);
+    let result = evaluation
+        .finish(policy.eval_in(&input, &theory).await)?
+        .force()?;
     policy.complete(&result)?;
     Ok(result)
 }

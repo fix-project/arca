@@ -235,8 +235,19 @@ fn execute(
         return report(&backend, result);
     }
     if command == "evaluate" {
-        let [scheduler, value] = arguments.as_slice() else {
-            return Err(CliError::Usage("expected scheduler and input"));
+        let [scheduler, value, theory @ ..] = arguments.as_slice() else {
+            return Err(CliError::Usage(
+                "expected scheduler, input, and optional theory",
+            ));
+        };
+        let theory = match theory {
+            [] => None,
+            [theory] => Some(crate::api::resolve(repository, theory)?),
+            _ => {
+                return Err(CliError::Usage(
+                    "expected scheduler, input, and optional theory",
+                ));
+            }
         };
         let scheduler = Tree::try_from(crate::api::resolve(repository, scheduler)?)?;
         let value = crate::api::resolve(repository, value)?;
@@ -245,8 +256,16 @@ fn execute(
             .with_profile(profile)
             .with_remotes(remotes)
             .with_session(session, stdio, command_id);
-        let result = backend.eval(value, scheduler).map_err(CliError::Backend)?;
-        return report(&backend, result);
+        let (result, theory) = match theory {
+            Some(theory) => backend.eval_in(value, scheduler, theory),
+            None => backend.eval(value, scheduler).map(|result| (result, None)),
+        }
+        .map_err(CliError::Backend)?;
+        let (status, mut output) = report(&backend, result)?;
+        if let Some(theory) = theory {
+            output.push_str(&format!("{theory}\n"));
+        }
+        return Ok((status, output));
     }
     Err(CliError::Usage("expected call, schedule, or evaluate"))
 }

@@ -11,6 +11,10 @@ pub trait Scheduler {
     async fn eval(&self, input: &Value) -> Result<Coupon, Error> {
         collector::eval(self, input, &mut |_| Ok(())).await
     }
+    /// Evaluate a request whose caller accepts coupons from the named theory.
+    async fn eval_in(&self, input: &Value, _theory: &Value) -> Result<Coupon, Error> {
+        self.eval(input).await
+    }
     /// Perform one thunk step.
     async fn think(&self, input: &Value) -> Result<Coupon, Error> {
         collector::think(self, input, &mut |_| Ok(())).await

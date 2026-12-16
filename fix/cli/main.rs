@@ -221,6 +221,10 @@ impl Global {
         Ok(Options {
             executable: env::current_exe()?,
             scheduler: settings["scheduler"].clone(),
+            theory: settings
+                .get("theory")
+                .filter(|name| !name.is_empty())
+                .cloned(),
             parser: settings["parser"].clone(),
             compiler: settings["compiler"].clone(),
             remotes: overrides.remotes,

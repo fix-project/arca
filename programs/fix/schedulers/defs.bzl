@@ -31,7 +31,7 @@ _entry = rule(
     },
 )
 
-def fix_scheduler(name, modules = [], memories = 4, deps = []):
+def fix_scheduler(name, modules = [], memories = 4, deps = [], compile_data = [], rustc_env = {}):
     _entry(name = name + "_entry", srcs = modules + [name + ".rs"], module = name)
     native.filegroup(name = name + "_sources", srcs = [":" + name + "_entry"], output_group = "sources")
     fix_rust_program(
@@ -44,4 +44,6 @@ def fix_scheduler(name, modules = [], memories = 4, deps = []):
         memories = memories,
         artifact_visibility = ["//visibility:public"],
         deps = ["//fix/scheduler:sdk"] + deps,
+        compile_data = compile_data,
+        rustc_env = rustc_env,
     )

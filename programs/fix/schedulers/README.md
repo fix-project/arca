@@ -16,6 +16,8 @@ Install all tactics with `bazel run //programs/fix/schedulers:install`, or insta
 
 Install the WALI policy with `bazel run //programs/fix/schedulers/wali_scheduler:install` and select it with `fix --config scheduler=wali-scheduler flatware run -- …`.
 
+[The addblob theory example](../../theories/addblob/README.md) extends Hint with a scoped addition rewrite.
+
 ## Reading the examples
 
 [Serial](serial.rs) checks memoized and persisted coupons, then explicitly calls the collector's corresponding coupon-evaluation helper. Its callbacks resolve dependencies immediately by recursive evaluation. [Parallel](parallel.rs) claims shared work, queues dependency evaluations, applications, and selections, and wakes their futures when coupons become available. Their execution policies differ even with one worker.

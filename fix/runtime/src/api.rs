@@ -383,17 +383,42 @@ impl Backend {
     }
 
     pub fn eval(&self, value: Handle, scheduler: Tree) -> Result<Outcome> {
+        self.evaluate(value, scheduler, None)
+            .map(|(outcome, _)| outcome)
+    }
+
+    pub fn eval_in(
+        &self,
+        value: Handle,
+        scheduler: Tree,
+        theory: Handle,
+    ) -> Result<(Outcome, Option<Handle>)> {
+        self.evaluate(value, scheduler, Some(theory))
+    }
+
+    fn evaluate(
+        &self,
+        value: Handle,
+        scheduler: Tree,
+        theory: Option<Handle>,
+    ) -> Result<(Outcome, Option<Handle>)> {
         let storage = &*self.storage;
-        let mode = storage.add_blob(b"eval");
+        let (mode, input) = match theory {
+            Some(theory) if !cfg!(feature = "no_user_scheduler") => (
+                storage.add_blob(b"eval-in"),
+                storage.add_tree(&[theory, value]).into(),
+            ),
+            _ => (storage.add_blob(b"eval"), value),
+        };
         let combination = storage.add_tree(&[
             Blob::literal(&(1u64 << 30).to_le_bytes()).unwrap().into(),
             scheduler.into(),
             mode.into(),
-            value,
+            input,
         ]);
         let result = match self.schedule(combination, Vec::new())? {
             Ok(result) => result,
-            failure => return Ok(failure),
+            failure => return Ok((failure, None)),
         };
         let invalid = |reason: &str| self.scheduler_result_error(scheduler, result, reason);
         let coupon =
@@ -408,9 +433,21 @@ impl Backend {
                 fields.len()
             )));
         }
-        if !crate::runtime::arca::trust::is_kernel_author(fields[0]) {
-            return Err(invalid("returned a coupon with an untrusted author"));
-        }
+        let scope = if crate::runtime::arca::trust::is_kernel_author(fields[0]) {
+            None
+        } else {
+            let Some(theory) = theory else {
+                return Err(invalid("returned a coupon with an untrusted author"));
+            };
+            let canonical: Handle = storage.canonicalize(theory).map_err(debug)?.into();
+            if !fields[0].same_encoding(&theory) && !fields[0].same_encoding(&canonical) {
+                let author: Handle = storage.canonicalize(fields[0]).map_err(debug)?.into();
+                if !author.same_encoding(&canonical) {
+                    return Err(invalid("returned a coupon from a different theory"));
+                }
+            }
+            Some(canonical)
+        };
         let reference = TreeRef::try_from(fields[1]).map_err(debug)?;
         let claim = storage
             .get_tree(reference.object_descriptor())
@@ -426,14 +463,19 @@ impl Backend {
                 "returned a coupon whose claim is not [Eval, input, result]",
             ));
         }
-        let actual: Handle = storage.canonicalize(claim[1]).map_err(debug)?.into();
-        let expected: Handle = storage.canonicalize(value).map_err(debug)?.into();
-        if actual.as_bytes() != expected.as_bytes() {
-            return Err(invalid(&format!(
-                "returned a coupon for input {actual}; expected {expected}"
-            )));
+        if !claim[1].same_encoding(&value) {
+            let actual: Handle = storage.canonicalize(claim[1]).map_err(debug)?.into();
+            let expected: Handle = storage.canonicalize(value).map_err(debug)?.into();
+            if !actual.same_encoding(&expected) {
+                return Err(invalid(&format!(
+                    "returned a coupon for input {actual}; expected {expected}"
+                )));
+            }
         }
-        Ok(Ok(claim[2]))
+        if scope.is_some() {
+            self.save(result).map_err(debug)?;
+        }
+        Ok((Ok(claim[2]), scope))
     }
 }
 
