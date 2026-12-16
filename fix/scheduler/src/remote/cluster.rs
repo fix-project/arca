@@ -48,6 +48,16 @@ pub struct PendingTransfer {
     expected: Expected,
     names: Vec<super::protocol::Name>,
     _delegation: Option<crate::progress::Delegation>,
+    upload: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TaskTiming {
+    pub upload_bytes: u64,
+    pub upload_ns: u64,
+    pub evaluation_ns: u64,
+    pub download_bytes: u64,
+    pub download_ns: u64,
 }
 
 enum Expected {
@@ -239,6 +249,7 @@ impl Cluster {
             expected: Expected::Value(name),
             names: Vec::new(),
             _delegation: None,
+            upload: None,
         };
         protocol::asynchronous::send(&mut pending.peer.as_mut().unwrap().connection, request)
             .await
@@ -253,6 +264,18 @@ impl Cluster {
         operation: u64,
         input: &Value,
         inventory: Option<&Value>,
+    ) -> Result<Option<PendingTransfer>, Failure> {
+        self.submit_with_timing(location, operation, input, inventory, false)
+            .await
+    }
+
+    async fn submit_with_timing(
+        &self,
+        location: usize,
+        operation: u64,
+        input: &Value,
+        inventory: Option<&Value>,
+        timed: bool,
     ) -> Result<Option<PendingTransfer>, Failure> {
         if !matches!(operation, 1..=5) || location == 0 {
             return Ok(None);
@@ -278,7 +301,7 @@ impl Cluster {
             super::propose_task(&input, !resident, !resident && !descriptor_only, inventory)
                 .await
                 .map_err(Failure::Export)?;
-        self.submit_transfer(location, operation, local, input, proposal)
+        self.submit_transfer(location, operation, local, input, proposal, timed)
             .await
     }
 
@@ -290,6 +313,7 @@ impl Cluster {
         local: &Value,
         input: Value,
         proposal: protocol::Proposal,
+        timed: bool,
     ) -> Result<Option<PendingTransfer>, Failure> {
         let mut proposal = proposal;
         proposal.backing.sort_unstable();
@@ -318,6 +342,7 @@ impl Cluster {
         let mut peer = peer;
         let delegation = crate::progress::Delegation::new(local, &input, operation, peer.node);
         let mut load = None;
+        let started = timed.then(clock);
         let sent = protocol::asynchronous::send_proposal(
             &mut peer.connection,
             protocol::MAX_MESSAGE_SIZE,
@@ -336,7 +361,7 @@ impl Cluster {
         if let Some(load) = load {
             load.finish(sent.is_ok(), sent.as_ref().ok().copied());
         }
-        sent.map_err(Failure::Send)?;
+        let sent = sent.map_err(Failure::Send)?;
         Ok(Some(PendingTransfer {
             network: self.network.clone(),
             peer: Some(peer),
@@ -347,7 +372,29 @@ impl Cluster {
             },
             names,
             _delegation: delegation,
+            upload: started.map(|start| (sent, clock().saturating_sub(start))),
         }))
+    }
+
+    /// Evaluate on a worker and measure the existing input, evaluation, and output phases.
+    pub async fn execute_timed(
+        &self,
+        location: usize,
+        operation: u64,
+        input: &Value,
+    ) -> Result<Option<(Value, Option<TaskTiming>)>, Failure> {
+        if protocol::CouponOffer::supports(operation)
+            && let Some(result) = self.fetch_coupon(location, operation, input).await
+        {
+            return Ok(Some((result, None)));
+        }
+        let Some(pending) = self
+            .submit_with_timing(location, operation, input, None, true)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(pending.receive_with_timing().await?))
     }
 
     pub async fn execute(
@@ -414,6 +461,7 @@ impl Cluster {
             },
             names: Vec::new(),
             _delegation: None,
+            upload: None,
         }
         .receive()
         .await
@@ -574,11 +622,17 @@ async fn stage_scheduler(io: &Io, remote: &super::Remote) -> Result<Connection, 
 
 impl PendingTransfer {
     /// Import an accepted transfer, checking the expected result or evaluation coupon.
-    pub async fn receive(mut self) -> Result<Value, Failure> {
+    pub async fn receive(self) -> Result<Value, Failure> {
+        Ok(self.receive_with_timing().await?.0)
+    }
+
+    async fn receive_with_timing(mut self) -> Result<(Value, Option<TaskTiming>), Failure> {
         let trusted_keys = super::trusted_keys()?;
         let remote = self.peer.as_ref().ok_or(Failure::Closed)?.name.clone();
         let mut download = None;
         let mut bytes = 0;
+        let started = self.upload.map(|_| clock());
+        let mut proposed = None;
         let result = async {
             let peer = self.peer.as_mut().ok_or(Failure::Closed)?;
             let incoming = protocol::asynchronous::receive_transfer_observed(
@@ -627,6 +681,9 @@ impl PendingTransfer {
                     Message::EvaluationProgress(snapshot, _) => {
                         let _ = super::report_progress(&remote, snapshot, true);
                     }
+                    Message::ProposeTransfer { .. } if started.is_some() => {
+                        proposed = Some(clock());
+                    }
                     Message::BlobData(record)
                     | Message::TreeData(record)
                     | Message::ShallowTreeData(record) => {
@@ -638,6 +695,15 @@ impl PendingTransfer {
             .await
             .map_err(Failure::Receive)?
             .ok_or(Failure::Closed)?;
+            let timing = self.upload.zip(started.zip(proposed)).map(
+                |((upload_bytes, upload_ns), (started, proposed))| TaskTiming {
+                    upload_bytes,
+                    upload_ns,
+                    evaluation_ns: proposed.saturating_sub(started),
+                    download_bytes: bytes,
+                    download_ns: clock().saturating_sub(proposed),
+                },
+            );
             let (task, expected_name) = match &self.expected {
                 Expected::Value(name) => (None, Some(*name)),
                 Expected::Coupon { task, .. } => (Some(task), None),
@@ -679,7 +745,7 @@ impl PendingTransfer {
             }
             self.network.completed(peer.node, &self.names, task);
 
-            Ok(value.clone())
+            Ok((value.clone(), timing))
         }
         .await;
         if result.is_ok()
@@ -692,4 +758,8 @@ impl PendingTransfer {
         }
         result
     }
+}
+
+fn clock() -> u64 {
+    unsafe { fixwasm::ffi::clock() }
 }

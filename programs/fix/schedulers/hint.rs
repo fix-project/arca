@@ -502,8 +502,7 @@ impl<'a> Hint<'a> {
         &self,
         inputs: &[Value],
     ) -> Result<Option<(alloc::rc::Rc<fixscheduler::remote::Cluster>, Vec<usize>)>, Error> {
-        let cluster = self.onepass.cluster().await?;
-        let workers = onepass::OnePass::worker_information(&cluster)?;
+        let (cluster, workers) = self.workers().await?;
         if workers.iter().skip(1).all(|worker| worker.parallelism == 0) {
             return Ok(None);
         }
@@ -525,6 +524,20 @@ impl<'a> Hint<'a> {
             .iter()
             .any(|&worker| worker != 0)
             .then_some((cluster, placements)))
+    }
+
+    pub async fn workers(
+        &self,
+    ) -> Result<
+        (
+            alloc::rc::Rc<fixscheduler::remote::Cluster>,
+            Vec<fixscheduler::remote::Worker>,
+        ),
+        Error,
+    > {
+        let cluster = self.onepass.cluster().await?;
+        let workers = onepass::OnePass::worker_information(&cluster)?;
+        Ok((cluster, workers))
     }
 
     async fn evaluate(&self, node: &Node) -> Result<Coupon, Error> {

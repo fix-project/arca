@@ -157,15 +157,16 @@ fn run(
     request: Handle,
     remote: Option<(&str, &str)>,
 ) -> std::process::Output {
-    run_with_jobs(source, agent, request, remote, 2)
+    run_with_resources(source, agent, request, remote, 2, 4096)
 }
 
-fn run_with_jobs(
+fn run_with_resources(
     source: &Path,
     agent: &Agent,
     request: Handle,
     remote: Option<(&str, &str)>,
     jobs: u64,
+    memory_mib: u64,
 ) -> std::process::Output {
     let mut command = Command::new(fixture(env!("FIX")));
     if let Some((name, address)) = remote {
@@ -178,7 +179,7 @@ fn run_with_jobs(
             "--config",
             "summarize=true",
             "--config",
-            "memory=4096",
+            &format!("memory={memory_mib}"),
             "--config",
             &format!("jobs={jobs}"),
             "plumbing",
@@ -590,12 +591,13 @@ fn delegated_resumption_loads_the_continuation_payload() {
         .unwrap()
         .into();
     let (_worker, address) = start_worker(&worker_dir, &agent, 2, 2048);
-    let output = run_with_jobs(
+    let output = run_with_resources(
         &source_dir,
         &agent,
         request,
         Some(("worker", &format!("tcp://{address}"))),
         0,
+        4096,
     );
     let diagnostics = String::from_utf8_lossy(&output.stderr).into_owned();
     let result = returned(&source, output);
@@ -686,7 +688,8 @@ fn schedulers_evaluate_with_only_one_resource_eligible_node() {
             let request = source
                 .create_tree(&[empty, scheduler, mode, input])
                 .unwrap();
-            let output = run_with_jobs(&source_dir, &source_agent, request.into(), None, jobs);
+            let output =
+                run_with_resources(&source_dir, &source_agent, request.into(), None, jobs, 4096);
             if budget > 4u64 << 30 {
                 assert!(!output.status.success());
                 let error = String::from_utf8_lossy(&output.stderr);
@@ -1126,6 +1129,197 @@ fn word_count_delegates_a_reduction_to_each_shard_owner() {
 }
 
 #[test]
+fn matmul_reassociates_a_chain_on_the_worker_with_its_matrices() {
+    let directory = std::env::temp_dir().join(format!("fix-matmul-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let _cleanup = Directory(directory.clone());
+    let coordinator_dir = directory.join("coordinator");
+    let worker_dir = directory.join("worker");
+    let coordinator = seed_with(
+        &coordinator_dir,
+        env!("MATMUL_SCHEDULER"),
+        &[
+            ("matmul", env!("MATMUL")),
+            ("matmul-theory", env!("MATMUL_THEORY")),
+        ],
+    );
+    let worker = seed(&worker_dir, env!("PARALLEL"));
+    let agent = Agent::new(&directory.join("agent"), 124);
+    let compiler = std::fs::read_to_string(coordinator_dir.join(".fix/trust")).unwrap();
+    for path in [&coordinator_dir, &worker_dir] {
+        configuration(&path.join("user"), &agent, &compiler, &[]);
+        sign_seed(path, &agent, true);
+    }
+    let policy = Policy {
+        authorized_keys: agent.public_keys.clone(),
+        ..Policy::default()
+    };
+    let coordinator = coordinator.with_policy(policy.clone());
+    let worker = worker.with_policy(policy);
+
+    let number = |value: u64| -> Handle { Blob::literal(&value.to_le_bytes()).unwrap().into() };
+    let [a, b, c] = [(16, 256, 1u64), (256, 16, 2), (16, 2, 3)].map(|(rows, cols, value)| {
+        let bytes = value.to_le_bytes().repeat(rows * cols);
+        let data = worker.create_blob(&bytes).unwrap();
+        assert!(coordinator.read_blob(data).is_err());
+        let matrix = coordinator
+            .create_tree(&[
+                number(rows as u64),
+                number(cols as u64),
+                data.into_ref().identification().strict().into(),
+            ])
+            .unwrap()
+            .into_ref();
+        fixhandle::Ref::from(matrix)
+            .identification()
+            .strict()
+            .into()
+    });
+    let (_worker, address) = start_worker(&worker_dir, &agent, 2, 2048);
+    let address = format!("tcp://{address}");
+    let limit = number(256 << 20);
+    let matmul = coordinator.read_label("matmul").unwrap();
+    let theory = coordinator.read_label("matmul-theory").unwrap();
+    let product = |repository: &Repository, left, right| -> Handle {
+        repository
+            .create_tree(&[limit, matmul, left, right])
+            .unwrap()
+            .into_ref()
+            .application()
+            .strict()
+            .into()
+    };
+    let requested = product(&coordinator, product(&coordinator, a, b), c);
+    let scoped = coordinator.create_tree(&[theory, requested]).unwrap();
+    let request = coordinator
+        .create_tree(&[
+            limit,
+            coordinator.read_label("scheduler").unwrap(),
+            Blob::literal(b"eval-in").unwrap().into(),
+            scoped.into(),
+        ])
+        .unwrap();
+    let coupon = returned(
+        &coordinator,
+        run(
+            &coordinator_dir,
+            &agent,
+            request.into(),
+            Some(("worker", &address)),
+        ),
+    );
+    let [author, claim] = *coordinator.read_tree(coupon).unwrap() else {
+        panic!("expected an Eval coupon")
+    };
+    assert!(author.same_encoding(&theory));
+    let claim = fixhandle::TreeRef::try_from(claim)
+        .unwrap()
+        .object_descriptor();
+    let fields = coordinator.read_tree(claim).unwrap();
+    assert!(fields[1].same_encoding(&requested));
+    let result = coordinator
+        .read_tree(Tree::try_from(fields[2]).unwrap())
+        .unwrap();
+    assert!(result[0].same_encoding(&number(16)));
+    assert!(result[1].same_encoding(&number(2)));
+    let result = coordinator
+        .read_blob(Blob::try_from(result[2]).unwrap())
+        .unwrap();
+    assert_eq!(result.as_ref(), &24576u64.to_le_bytes().repeat(32));
+
+    let optimized = product(&worker, a, product(&worker, b, c));
+    assert!(!worker.claims(&[number(1), optimized]).unwrap().is_empty());
+}
+
+#[test]
+fn matmul_discovers_a_chain_returned_inside_an_ordinary_application() {
+    let directory = std::env::temp_dir().join(format!("fix-matmul-driver-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let _cleanup = Directory(directory.clone());
+    let source = seed_with(
+        &directory,
+        env!("MATMUL_SCHEDULER"),
+        &[
+            ("matmul", env!("MATMUL")),
+            ("driver", env!("MATMUL_DRIVER")),
+            ("matmul-theory", env!("MATMUL_THEORY")),
+        ],
+    );
+    let agent = Agent::new(&directory.join("agent"), 125);
+    let compiler = std::fs::read_to_string(directory.join(".fix/trust")).unwrap();
+    configuration(&directory.join("user"), &agent, &compiler, &[]);
+    sign_seed(&directory, &agent, true);
+    let source = source.with_policy(Policy {
+        authorized_keys: agent.public_keys.clone(),
+        ..Policy::default()
+    });
+    let number = |value: u64| -> Handle { Blob::literal(&value.to_le_bytes()).unwrap().into() };
+    let limit = number(256 << 20);
+    let scheduler = source.read_label("scheduler").unwrap();
+    let theory = source.read_label("matmul-theory").unwrap();
+    let dimensions = source.create_tree(&[2, 1, 4, 1].map(number)).unwrap();
+    let driver = source
+        .create_tree(&[
+            limit,
+            source.read_label("driver").unwrap(),
+            source.read_label("matmul").unwrap(),
+            dimensions.into(),
+        ])
+        .unwrap()
+        .into_ref()
+        .application()
+        .strict()
+        .into();
+    let input = source
+        .create_tree(&[limit, source.read_label("fanout").unwrap(), driver])
+        .unwrap()
+        .into_ref()
+        .application()
+        .strict()
+        .into();
+    let evaluate = |mode: &[u8], argument| {
+        let request = source
+            .create_tree(&[
+                limit,
+                scheduler,
+                Blob::literal(mode).unwrap().into(),
+                argument,
+            ])
+            .unwrap();
+        let coupon = returned(
+            &source,
+            run_with_resources(&directory, &agent, request.into(), None, 2, 8192),
+        );
+        let [author, claim] = *source.read_tree(coupon).unwrap() else {
+            panic!("expected a coupon")
+        };
+        let claim = fixhandle::TreeRef::try_from(claim)
+            .unwrap()
+            .object_descriptor();
+        let fields = source.read_tree(claim).unwrap();
+        assert!(fields[1].same_encoding(&input));
+        (author, fields[2])
+    };
+    let (_, ordinary) = evaluate(b"eval", input);
+    let scoped = source.create_tree(&[theory, input]).unwrap();
+    let (author, optimized) = evaluate(b"eval-in", scoped.into());
+    assert!(author.same_encoding(&theory));
+    assert!(ordinary.same_encoding(&optimized));
+    let result = source
+        .read_tree(Tree::try_from(optimized).unwrap())
+        .unwrap();
+    assert!(result[0].same_encoding(&number(2)));
+    assert!(result[1].same_encoding(&number(1)));
+    assert_eq!(
+        source
+            .read_blob(Blob::try_from(result[2]).unwrap())
+            .unwrap()
+            .as_ref(),
+        &24u64.to_le_bytes().repeat(2)
+    );
+}
+
+#[test]
 fn force_returns_the_original_claim_with_a_cached_intermediate_and_a_remote() {
     let directory =
         std::env::temp_dir().join(format!("fix-force-placement-{}", std::process::id()));
@@ -1295,7 +1489,7 @@ fn work_returns_through_the_coordinator() {
                 },
             ])
             .unwrap();
-        let output = run_with_jobs(&coordinator_dir, &agent, request, None, 0);
+        let output = run_with_resources(&coordinator_dir, &agent, request, None, 0, 4096);
         let diagnostics = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(output.status.success(), "{diagnostics}");
         let result = returned(&coordinator, output);
