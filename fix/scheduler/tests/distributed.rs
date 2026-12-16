@@ -889,6 +889,103 @@ fn selection_loads_backing_created_after_the_peer_inventory() {
 }
 
 #[test]
+fn hint_places_a_strict_blob_argument_with_its_backing() {
+    let directory = std::env::temp_dir().join(format!("fix-strict-backing-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let _cleanup = Directory(directory.clone());
+    let coordinator_dir = directory.join("coordinator");
+    let worker_dir = directory.join("worker");
+    let coordinator = seed(&coordinator_dir, env!("HINT"));
+    let worker = seed(&worker_dir, env!("PARALLEL"));
+    let agent = Agent::new(&directory.join("agent"), 122);
+    let compiler = std::fs::read_to_string(coordinator_dir.join(".fix/trust")).unwrap();
+    for path in [&coordinator_dir, &worker_dir] {
+        configuration(&path.join("user"), &agent, &compiler, &[]);
+        sign_seed(path, &agent, true);
+    }
+    let policy = Policy {
+        authorized_keys: agent.public_keys.clone(),
+        ..Policy::default()
+    };
+    let coordinator = coordinator.with_policy(policy.clone());
+    let worker = worker.with_policy(policy);
+    let mut bytes = vec![0; 65536];
+    bytes[..8].copy_from_slice(&20u64.to_le_bytes());
+    let shard = worker.create_blob(&bytes).unwrap();
+    assert!(coordinator.read_blob(shard).is_err());
+
+    let limit = Blob::literal(&(256u64 << 20).to_le_bytes()).unwrap().into();
+    let scheduler = coordinator.read_label("scheduler").unwrap();
+    let identify_shard = coordinator
+        .create_tree(&[
+            limit,
+            coordinator.read_label("fanout").unwrap(),
+            shard.into_ref().into(),
+        ])
+        .unwrap()
+        .into_ref()
+        .application();
+    let cache_ref = coordinator
+        .create_tree(&[
+            limit,
+            scheduler,
+            Blob::literal(b"force").unwrap().into(),
+            identify_shard.into(),
+        ])
+        .unwrap();
+    assert!(
+        returned(
+            &coordinator,
+            run(&coordinator_dir, &agent, cache_ref.into(), None)
+        )
+        .is_tag()
+    );
+
+    let (_worker, address) = start_worker(&worker_dir, &agent, 2, 2048);
+    let add = coordinator.read_label("add").unwrap();
+    let rhs = Blob::literal(&22u64.to_le_bytes()).unwrap().into();
+    let application = coordinator
+        .create_tree(&[limit, add, identify_shard.strict().into(), rhs])
+        .unwrap();
+    let input = application.into_ref().application().strict().into();
+    let request = coordinator
+        .create_tree(&[
+            limit,
+            scheduler,
+            Blob::literal(b"eval").unwrap().into(),
+            input,
+        ])
+        .unwrap();
+    let output = run(
+        &coordinator_dir,
+        &agent,
+        request.into(),
+        Some(("worker", &format!("tcp://{address}"))),
+    );
+    let diagnostics = String::from_utf8_lossy(&output.stderr).into_owned();
+    let coupon = returned(&coordinator, output);
+    assert!(coupon.is_tag());
+    let claim = fixhandle::TreeRef::try_from(coordinator.read_tree(coupon).unwrap()[1])
+        .unwrap()
+        .object_descriptor();
+    let fields = coordinator.read_tree(claim).unwrap();
+    assert!(fields[1].same_encoding(&input));
+    assert_eq!(
+        coordinator
+            .read_blob(Blob::try_from(fields[2]).unwrap())
+            .unwrap()
+            .as_ref(),
+        &42u64.to_le_bytes()
+    );
+
+    let eval = Blob::literal(&1u64.to_le_bytes()).unwrap().into();
+    assert!(
+        !worker.claims(&[eval, input]).unwrap().is_empty(),
+        "{diagnostics}"
+    );
+}
+
+#[test]
 fn word_count_delegates_a_reduction_to_each_shard_owner() {
     let directory =
         std::env::temp_dir().join(format!("fix-word-count-placement-{}", std::process::id()));

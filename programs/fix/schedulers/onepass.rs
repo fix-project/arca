@@ -196,7 +196,28 @@ impl Scheduler for OnePass<'_> {
             }
             match storage::identify(value)? {
                 Some(value) => Ok(value),
-                None => core::future::pending().await,
+                None => {
+                    if let Some(request) = self.graph.current() {
+                        match storage::canonical_value(value) {
+                            Ok(value) => {
+                                let mut name = value.raw_handle_bytes()?;
+                                name[31] &= 0xe0;
+                                let size = storage::byte_size(&value)?;
+                                self.sketch
+                                    .borrow_mut()
+                                    .as_mut()
+                                    .unwrap()
+                                    .get_mut(&request)
+                                    .unwrap()
+                                    .missing_backing
+                                    .insert(name, size);
+                            }
+                            Err(Error::OutOfBounds) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    core::future::pending().await
+                }
             }
         } else {
             self.parallel.load(value).await
@@ -294,6 +315,7 @@ pub struct Job {
     pub output_bytes: u64,
     pub memory_bytes: Option<u64>,
     pub parallel: u64,
+    missing_backing: BTreeMap<[u8; 32], u64>,
     require_resident_operand: bool,
     require_local: bool,
     in_flight: bool,
@@ -399,6 +421,7 @@ pub fn assign(
         }
         if (request.code() == 3
             || (request.is_eval() && request.input().value_type() == ValueType::Encode))
+            && job.missing_backing.is_empty()
             && job.dependencies.len() == 1
             && let Some(choice) = assignments.get(job.dependencies.first().unwrap()).copied()
             && candidate(job, choice.0, workers)
@@ -497,6 +520,12 @@ fn output_size(
     let input = request.input();
     let size = if job.cached.contains(&0) || job.output_bytes != 1 {
         job.output_bytes
+    } else if request.is_eval()
+        && input.value_type() == ValueType::Encode
+        && input.is_strict()?
+        && let Some(size) = job.missing_backing.values().max()
+    {
+        *size
     } else if matches!(input.value_type(), ValueType::Thunk | ValueType::Encode)
         && input.unsound_thunk_type()? == ThunkType::Identification
     {
@@ -836,7 +865,12 @@ impl<'a> OnePass<'a> {
             }
             if let Some(coupon) = coupon {
                 job.cached.insert(0);
-                job.output_bytes = storage::byte_size(&coupon.result()?)?;
+                let result = coupon.result()?;
+                job.output_bytes = if result.value_type() == ValueType::Ref {
+                    result.raw_handle_bytes()?.len() as u64
+                } else {
+                    storage::byte_size(&result)?
+                };
             } else {
                 let operand = if request.is_select() {
                     match storage::identify(request.input())? {
@@ -862,7 +896,7 @@ impl<'a> OnePass<'a> {
                         .then_some(index)
                     })
                     .collect::<Vec<_>>();
-                if !present.is_empty() {
+                let inventory = if !present.is_empty() {
                     job.require_resident_operand = operand
                         .as_ref()
                         .is_some_and(|operand| operand.value_type() == ValueType::Ref)
@@ -873,6 +907,7 @@ impl<'a> OnePass<'a> {
                     for worker in present {
                         job.present.insert(worker, size);
                     }
+                    None
                 } else {
                     let inventory = storage::inventory(data)?;
                     for (index, worker) in workers.iter().enumerate() {
@@ -889,6 +924,22 @@ impl<'a> OnePass<'a> {
                             .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
                         if bytes > 0 {
                             job.present.insert(index, bytes);
+                        }
+                    }
+                    Some(inventory)
+                };
+                for (name, size) in &job.missing_backing {
+                    if name != &root
+                        && inventory.as_ref().is_none_or(|inventory| {
+                            !inventory.required.iter().any(|(known, _)| known == name)
+                        })
+                    {
+                        for (index, worker) in workers.iter().enumerate().skip(1) {
+                            if !worker.has_backing(name) {
+                                continue;
+                            }
+                            let bytes = job.present.entry(index).or_default();
+                            *bytes = bytes.saturating_add(*size);
                         }
                     }
                 }
