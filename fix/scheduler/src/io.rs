@@ -6,7 +6,7 @@ use crate::{
 };
 use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, vec::Vec};
 use core::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     future::Future,
     future::poll_fn,
     pin::Pin,
@@ -24,6 +24,42 @@ pub(crate) fn with_operation<T>(operation: (u64, [u8; 32]), poll: impl FnOnce() 
     let result = poll();
     CURRENT_OPERATION.0.set(previous);
     result
+}
+
+pub(crate) struct EvaluationParent {
+    input: [u8; 32],
+    arguments: OnceCell<Result<[Value; 2], Error>>,
+}
+
+struct CurrentEvaluation(RefCell<Option<Rc<EvaluationParent>>>);
+// The scheduler instance is polled by one kernel thread.
+unsafe impl Sync for CurrentEvaluation {}
+static CURRENT_EVALUATION: CurrentEvaluation = CurrentEvaluation(RefCell::new(None));
+
+pub(crate) fn evaluation_parent() -> Option<Rc<EvaluationParent>> {
+    CURRENT_EVALUATION.0.borrow().clone()
+}
+
+pub(crate) fn with_evaluation_parent<T>(
+    parent: Option<&Rc<EvaluationParent>>,
+    poll: impl FnOnce() -> T,
+) -> T {
+    let previous = CURRENT_EVALUATION.0.replace(parent.cloned());
+    let result = poll();
+    CURRENT_EVALUATION.0.replace(previous);
+    result
+}
+
+pub(crate) async fn within_evaluation<T>(input: [u8; 32], future: impl Future<Output = T>) -> T {
+    if CURRENT_EVALUATION.0.borrow().is_some() {
+        return future.await;
+    }
+    let parent = Rc::new(EvaluationParent {
+        input,
+        arguments: OnceCell::new(),
+    });
+    let mut future = core::pin::pin!(future);
+    poll_fn(|cx| with_evaluation_parent(Some(&parent), || future.as_mut().poll(cx))).await
 }
 
 /// Access this scheduler instance’s completion registrations.
@@ -193,7 +229,14 @@ impl Io {
     ) -> Result<(u64, Value), Error> {
         let (status, token) = if operation == b"application_start_live" {
             let effect = capture(effect)?;
-            if let Some((parent_operation, parent_input)) = CURRENT_OPERATION.0.get() {
+            if let Some(parent) = evaluation_parent() {
+                let [code, input] = parent
+                    .arguments
+                    .get_or_init(|| Ok([capture(1u64)?, capture(Blob::create(parent.input))?]))
+                    .as_ref()
+                    .map_err(|error| *error)?;
+                coordinate(operation, &[effect, code.clone(), input.clone()])?
+            } else if let Some((parent_operation, parent_input)) = CURRENT_OPERATION.0.get() {
                 coordinate(
                     operation,
                     &[

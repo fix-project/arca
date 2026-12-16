@@ -129,9 +129,10 @@ pub(crate) async fn eval_in(
 ) -> Result<Value, Error> {
     let [theory, input]: [Value; 2] = fields(request)?.try_into().map_err(|_| Error::WrongType)?;
     let evaluation = crate::progress::evaluation(1, &input);
-    let result = evaluation
-        .finish(policy.eval_in(&input, &theory).await)?
-        .force()?;
+    let coupon =
+        crate::io::within_evaluation(input.raw_handle_bytes()?, policy.eval_in(&input, &theory))
+            .await;
+    let result = evaluation.finish(coupon)?.force()?;
     policy.complete(&result)?;
     Ok(result)
 }

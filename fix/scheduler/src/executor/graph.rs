@@ -1,6 +1,7 @@
 pub use super::node::Node;
 use super::node::NodeKey;
 use crate::collector::Coupon;
+use crate::io::{self, EvaluationParent};
 use crate::progress::{self, GraphPhase};
 use alloc::{
     boxed::Box,
@@ -20,6 +21,11 @@ use fixwasm::{Error, Value as _};
 const RUNNING: u64 = 1;
 const READY: u64 = 2;
 const BLOCKED: u64 = 3;
+
+struct State {
+    phase: u64,
+    evaluation: Option<Rc<EvaluationParent>>,
+}
 
 pub enum Claim {
     Owned,
@@ -43,7 +49,7 @@ impl From<Error> for Failure {
 
 #[derive(Default)]
 pub struct Graph {
-    nodes: RefCell<BTreeMap<Node, u64>>,
+    nodes: RefCell<BTreeMap<Node, State>>,
     ready: RefCell<VecDeque<Node>>,
     completed: RefCell<BTreeMap<NodeKey, Result<Coupon, Failure>>>,
     failures: RefCell<BTreeMap<Node, Failure>>,
@@ -110,9 +116,9 @@ impl Graph {
     fn poll_state(&self, node: &Node, from: u64, to: u64, phase: GraphPhase) {
         let mut nodes = self.nodes.borrow_mut();
         if let Some(state) = nodes.get_mut(node)
-            && *state == from
+            && state.phase == from
         {
-            *state = to;
+            state.phase = to;
             progress::hold(node, phase);
         }
     }
@@ -123,7 +129,7 @@ impl Graph {
         poll_fn(|cx| {
             self.poll_state(node, BLOCKED, RUNNING, GraphPhase::Running);
             let previous = self.current.replace(Some(node.clone()));
-            let result = crate::io::with_operation(node.key, || future.as_mut().poll(cx));
+            let result = io::with_operation(node.key, || future.as_mut().poll(cx));
             self.current.replace(previous);
             if result.is_pending() {
                 self.poll_state(node, RUNNING, BLOCKED, GraphPhase::Blocked);
@@ -218,12 +224,19 @@ impl Graph {
             node: node.clone(),
             finished: false,
         };
+        let evaluation = self
+            .nodes
+            .borrow()
+            .get(&node)
+            .and_then(|state| state.evaluation.clone());
         let result = {
             let mut future = Box::pin(node.dispatch(policy));
             poll_fn(|cx| {
                 self.poll_state(&node, BLOCKED, RUNNING, GraphPhase::Running);
                 let previous = self.executing.replace(Some(node.clone()));
-                let result = crate::io::with_operation(node.key, || future.as_mut().poll(cx));
+                let result = io::with_evaluation_parent(evaluation.as_ref(), || {
+                    io::with_operation(node.key, || future.as_mut().poll(cx))
+                });
                 self.executing.replace(previous);
                 if result.is_pending() {
                     self.poll_state(&node, RUNNING, BLOCKED, GraphPhase::Blocked);
@@ -260,7 +273,10 @@ impl Graph {
         match self.nodes.borrow_mut().entry(request.clone()) {
             alloc::collections::btree_map::Entry::Occupied(_) => Ok(Claim::Busy),
             alloc::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(state);
+                entry.insert(State {
+                    phase: state,
+                    evaluation: io::evaluation_parent(),
+                });
                 progress::graph(request, phase, self.dependency_parent(request).as_ref());
                 Ok(Claim::Owned)
             }
@@ -369,9 +385,9 @@ impl Graph {
     pub fn take(&self) -> Result<Option<Node>, Error> {
         while let Some(request) = self.ready.borrow_mut().pop_front() {
             if let Some(state) = self.nodes.borrow_mut().get_mut(&request)
-                && *state == READY
+                && state.phase == READY
             {
-                *state = RUNNING;
+                state.phase = RUNNING;
                 progress::graph(&request, GraphPhase::Running, None);
                 return Ok(Some(request));
             }
@@ -382,9 +398,9 @@ impl Graph {
     /// Offer an owned operation for execution.
     pub fn offer(&self, request: Node) -> Result<(), Error> {
         if let Some(state) = self.nodes.borrow_mut().get_mut(&request)
-            && *state != READY
+            && state.phase != READY
         {
-            *state = READY;
+            state.phase = READY;
             progress::graph(&request, GraphPhase::Pending, None);
             self.ready.borrow_mut().push_back(request);
         }

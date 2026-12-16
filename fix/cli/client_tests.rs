@@ -1115,9 +1115,13 @@ fn word_count_reduces_line_splits_modulo_addition() {
             ("addblob-theory", env!("ADD_THEORY")),
         ],
     );
-    let run = |args: &[&str]| {
-        let output = Command::new(input(env!("BACKEND")))
-            .args(["--config", "jobs=2", "--config", "memory=2048"])
+    let run = |args: &[&str], trace: Option<&str>| {
+        let mut command = Command::new(input(env!("BACKEND")));
+        command.args(["--config", "jobs=2", "--config", "memory=2048"]);
+        if let Some(trace) = trace.filter(|_| vmm::TRACING_ENABLED) {
+            command.args(["--config", &format!("trace={trace}")]);
+        }
+        let output = command
             .args(args)
             .env("FIX_UNSIGNED", "true")
             .env("FIX_TRUST", directory.join(".fix/trust"))
@@ -1159,29 +1163,75 @@ fn word_count_reduces_line_splits_modulo_addition() {
     }
     builder.close().unwrap();
 
-    let (result, stderr) = run(&[
-        "--config",
-        "scheduler=word-count-scheduler",
-        "--config",
-        "theory=addblob-theory",
-        "eval",
-        r#"@label("count")"#,
-    ]);
+    let (pure, _) = run(&["eval", r#"@label("count")"#], Some("plain.jsonl"));
+
+    let (result, stderr) = run(
+        &[
+            "--config",
+            "scheduler=word-count-scheduler",
+            "--config",
+            "theory=addblob-theory",
+            "eval",
+            r#"@label("count")"#,
+        ],
+        None,
+    );
     assert!(stderr.contains("Theory: addblob-theory ("), "{stderr}");
-    let (chunked, stderr) = run(&[
-        "--config",
-        "scheduler=word-count-scheduler",
-        "--config",
-        "theory=addblob-theory",
-        "eval",
-        r#"@label("chunked")"#,
-    ]);
+    let (chunked, stderr) = run(
+        &[
+            "--config",
+            "scheduler=word-count-scheduler",
+            "--config",
+            "theory=addblob-theory",
+            "eval",
+            r#"@label("chunked")"#,
+        ],
+        Some("theory.jsonl"),
+    );
     assert!(stderr.contains("Theory: addblob-theory ("), "{stderr}");
     assert_eq!(chunked, result);
-    let (pure, _) = run(&["eval", r#"@label("count")"#]);
     assert_eq!(pure, result);
-    let (count, _) = run(&["plumbing", "read-blob", "--u64", result.trim()]);
+    let (count, _) = run(&["plumbing", "read-blob", "--u64", result.trim()], None);
     assert_eq!(count.trim(), "5");
+
+    if vmm::TRACING_ENABLED {
+        for trace in ["plain.jsonl", "theory.jsonl"] {
+            let json = std::fs::read_to_string(directory.join(trace)).unwrap();
+            let batches = json
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            let spans = batches
+                .iter()
+                .flat_map(|batch| batch["resourceSpans"].as_array().unwrap())
+                .flat_map(|resource| resource["scopeSpans"].as_array().unwrap())
+                .flat_map(|scope| scope["spans"].as_array().unwrap())
+                .collect::<Vec<_>>();
+            let evaluation = spans
+                .iter()
+                .find(|span| {
+                    span["events"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|event| event["name"] == "schedule_timing")
+                })
+                .unwrap();
+            for name in ["word-count-mapper", "add"] {
+                let applications = spans
+                    .iter()
+                    .filter(|span| span["name"] == name)
+                    .collect::<Vec<_>>();
+                assert!(!applications.is_empty(), "{trace}: no {name} spans");
+                for application in applications {
+                    assert_eq!(
+                        application["parentSpanId"], evaluation["spanId"],
+                        "{trace}: {name} did not nest beneath its evaluation"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

@@ -81,7 +81,7 @@ impl Node {
     ) -> Result<crate::collector::Coupon, Error> {
         let evaluation = crate::progress::evaluation(self.key.0, &self.input);
         let result = match self.key.0 {
-            1 => policy.eval(&self.input).await,
+            1 => crate::io::within_evaluation(self.key.1, policy.eval(&self.input)).await,
             2 => policy.apply(self.input().clone()).await,
             3 => policy.force(&self.input).await,
             4 => policy.think(&self.input).await,
