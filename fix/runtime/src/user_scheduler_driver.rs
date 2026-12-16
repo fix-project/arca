@@ -3313,7 +3313,10 @@ fn execute_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                 .services
                 .import(&bytes)
                 .map_err(|error| TaskError::Message(error.to_string()))?;
-            Ok(storage.add_tree(&roots).into())
+            let reply = runtime.owned_tree(&roots);
+            return runtime
+                .own(reply.handle())
+                .map_err(|_| Error::Invalid.into());
         }
         (b"tcp_listen", [ip, port]) => {
             let ip = Blob::try_from(*ip).map_err(|_| Error::Invalid)?;

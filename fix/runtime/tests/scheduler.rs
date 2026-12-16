@@ -73,6 +73,25 @@ fn discarded_advice_releases_admission_credit() {
 
 #[kernel::test]
 fn scheduler_evicts_only_with_a_saved_copy_and_a_matching_coupon() {
+    run_eviction_scheduler(".eviction-test", |storage| {
+        test_program(storage, stdlib::PRIMITIVES[0].1).into()
+    });
+}
+
+#[kernel::test]
+fn scheduler_can_evict_an_imported_blob_after_dropping_it() {
+    let source = fixruntime::repository::Repository::init(".export-test")
+        .unwrap()
+        .unsigned();
+    let blob = source.create_blob(&[9; 64]).unwrap();
+    let transfer = fixremote::export(&source, &[blob.into()], &[]).unwrap();
+    run_eviction_scheduler(".import-test", |storage| storage.add_blob(&transfer).into());
+}
+
+fn run_eviction_scheduler(
+    directory: &str,
+    input: impl FnOnce(&dyn fixruntime::storage::Storage) -> Handle,
+) {
     use fixruntime::{
         Storage,
         repository::Repository,
@@ -82,15 +101,14 @@ fn scheduler_evicts_only_with_a_saved_copy_and_a_matching_coupon() {
     use kernel::prelude::Arc;
 
     let storage = Arc::new(RepositoryStorage::new(
-        Repository::init(".eviction-test").unwrap().unsigned(),
+        Repository::init(directory).unwrap().unsigned(),
     ));
     let runtime = Arc::new(test_runtime_with_storage(storage.clone()));
     let scheduler = test_program(&*storage, kernel::testing::fixture("FIX_EVICT_RUN"));
-    let identity = test_program(&*storage, stdlib::PRIMITIVES[0].1);
     let combination = storage.add_tree(&[
         Blob::literal(&(512u64 << 20).to_le_bytes()).unwrap().into(),
         scheduler.into(),
-        identity.into(),
+        input(&*storage),
     ]);
     let services = RepositoryServices {
         storage: storage.clone(),
@@ -98,13 +116,14 @@ fn scheduler_evicts_only_with_a_saved_copy_and_a_matching_coupon() {
         remotes: Arc::default(),
     };
     let report = start(runtime, combination, 1, services).unwrap();
-    let result = report.result.unwrap_or_else(|error| {
+    let result = report.result.unwrap_or_else(Handle::from);
+    if let Ok(error) = Tree::try_from(result) {
         let fields = storage.get_tree(error).unwrap();
         let message = storage
             .get_blob(Blob::try_from(fields[1]).unwrap())
             .unwrap();
         panic!("{}", core::str::from_utf8(&message).unwrap());
-    });
+    }
     let result = Blob::try_from(result).unwrap();
     assert_eq!(storage.get_blob(result).unwrap().as_ref(), b"reloaded");
 }
