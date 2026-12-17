@@ -1,5 +1,5 @@
   Theorem exported_tree_exchange_sound trusted state store locals root metadata author opcode original fields witnesses :
-    trusted author -> Forall (X.stable_conditional trusted) (get_tree_raw witnesses) ->
+    Forall (X.stable_conditional trusted) (get_tree_raw witnesses) ->
     s_funcs store = s_funcs G.E.allocated_store -> store_typing store -> Resources.memory_capacity store ->
     G.E.H.within_capacity state -> G.E.H.resolve state root = Some (treeh combination) ->
     get_tree_raw combination = [metadata;author;G.E.H.H.HBlobObj opcode;treeh original;treeh fields;treeh witnesses] ->
@@ -17,7 +17,10 @@
         G.E.H.resolve state (wasm_nat index) = None /\ scope state next (64 * (List.length (get_tree_raw witnesses) + 1)) /\
         s_funcs updated = s_funcs G.E.allocated_store /\ store_typing updated /\ Resources.memory_capacity updated /\
         Forall (TreeExecution.Prefix.Authority.authorized author) (get_tree_raw witnesses) /\
+        Forall (TreeExecution.Prefix.Authority.authorized X.kernel_author) (get_tree_raw witnesses) /\
         X.D.coupon_eval (treeh original) result /\
+        X.reconstruct_tag (get_tree_raw witnesses) original fields =
+          Some (create_tree_tagged true (get_tree_raw fields)) /\
         X.issue author Eval (treeh original) result (get_tree_raw witnesses) (treeh (create_tree
           [treeh (TreeExecution.Output.issued_tag author (treeh original) result 1);treeh (TreeExecution.Output.issued_claim (treeh original) result 1)]))).
   Proof. apply exported_tree_exchange_sound_proof. Qed.

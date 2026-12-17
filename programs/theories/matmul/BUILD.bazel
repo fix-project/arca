@@ -1,0 +1,60 @@
+load("//build:fix.bzl", "fix_program_install")
+load("//programs/fix:defs.bzl", "fix_rust_program")
+load("//programs/fix/schedulers:defs.bzl", "fix_scheduler")
+load("//programs/theories/addblob:defs.bzl", "host_artifact")
+
+fix_rust_program(
+    name = "matmul",
+    alloc = True,
+    srcs = ["matrix.rs"],
+    artifact_visibility = ["//fix/cli:__pkg__", "//fix/scheduler:__pkg__"],
+)
+
+fix_rust_program(
+    name = "driver",
+    alloc = True,
+    srcs = ["matrix.rs"],
+    artifact_visibility = ["//fix/scheduler:__pkg__"],
+)
+
+host_artifact(
+    name = "matmul_bytes",
+    src = ":matmul_elf",
+)
+
+MATMUL_ENV = {"MATMUL_ELF": "$(execpath :matmul_bytes)"}
+
+fix_rust_program(
+    name = "theory",
+    alloc = True,
+    srcs = ["expression.rs"],
+    compile_data = [":matmul_bytes"],
+    rustc_env = MATMUL_ENV,
+    artifact_visibility = ["//fix/cli:__pkg__", "//fix/scheduler:__pkg__"],
+)
+
+fix_scheduler(
+    name = "scheduler",
+    modules = [
+        "expression.rs",
+        "matrix.rs",
+        "plan.rs",
+        "//programs/fix/schedulers:hint.rs",
+        "//programs/fix/schedulers:onepass.rs",
+        "//programs/fix/schedulers:parallel.rs",
+    ],
+    compile_data = [":matmul_bytes"],
+    rustc_env = MATMUL_ENV,
+)
+
+fix_program_install(
+    name = "install",
+    programs = {
+        ":matmul_elf": "matmul",
+        ":driver_elf": "matmul-driver",
+        ":scheduler_elf": "matmul-scheduler",
+        ":theory_elf": "matmul-theory",
+    },
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)

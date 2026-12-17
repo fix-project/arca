@@ -7,7 +7,7 @@ Local Open Scope list_scope.
   Module Force := WasmForceRules.
   #[local] Existing Instance C.mem.
   #[local] Existing Instance C.collector_host.
-  Local Notation local_get_run := (G.E.collector_local_get combination true true handle_bytes).
+  Local Notation local_get_run := (G.E.collector_local_get combination true handle_bytes).
   Local Notation lift := X.D.Context.EC.E.EP.E.lift.
 
   Lemma checked_void_label state store frame body post :

@@ -14,6 +14,7 @@ mod checkpoint;
 mod collector;
 #[cfg(not(feature = "no_coupon_collection"))]
 mod collector;
+pub(crate) use collector::Collector;
 #[cfg(all(
     feature = "no_continuation_serialization",
     feature = "no_machine_names"
@@ -36,6 +37,14 @@ use kernel::kthread::KMutex;
 use kernel::prelude::{Blob as ArcaBlob, Function, Tuple, Value, Vec};
 
 const INVOCATION_COST: usize = fixhandle::accounting::INVOCATION;
+
+pub(crate) struct CouponRequest {
+    pub(crate) rule: Handle,
+    pub(crate) lhs: Handle,
+    pub(crate) rhs: Handle,
+    pub(crate) witnesses: Handle,
+    pub(crate) author: Handle,
+}
 
 #[derive(Clone)]
 pub struct OwnedValue {
@@ -713,9 +722,40 @@ impl<S: Storage + AsRef<MemoryStorage>> FixOnArca<S> {
     }
 
     /// Runs outside deterministic Fix semantics and must not receive an application coupon.
-    /// Exchanges `[rule, lhs, rhs, witnesses]` for a kernel-authored coupon.
+    /// Exchanges `[rule, lhs, rhs, witnesses, theory?]` for a coupon.
     pub fn collect(&self, request: Tree) -> Option<Tree> {
-        collector::collect(&self.storage, request)
+        if !matches!(request.len(), 4 | 5) || request.is_tag() {
+            return None;
+        }
+        let fields = self.storage.get_tree(request).ok()?;
+        let [rule, lhs, rhs, witnesses, theory @ ..] = fields.as_ref() else {
+            return None;
+        };
+        let author = theory
+            .first()
+            .copied()
+            .unwrap_or_else(|| Tree::empty().into());
+        self.collect_request(
+            CouponRequest {
+                rule: *rule,
+                lhs: *lhs,
+                rhs: *rhs,
+                witnesses: *witnesses,
+                author,
+            },
+            None,
+        )
+    }
+
+    pub(crate) fn collect_request(
+        &self,
+        request: CouponRequest,
+        batch: Option<&mut Collector>,
+    ) -> Option<Tree> {
+        if !request.author.is_comparable() {
+            return None;
+        }
+        collector::collect(&self.storage, request, batch)
     }
 
     #[doc(hidden)]
@@ -1430,10 +1470,7 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
 
             let result_address = if matches!(
                 &*effect,
-                b"create_tag"
-                    | b"create_tag_unchecked"
-                    | b"get_tree_element"
-                    | b"unsound_handle_bytes"
+                b"create_tag" | b"get_tree_element" | b"unsound_handle_bytes"
             ) {
                 let Some(Value::Word(address)) = args.pop_back() else {
                     panic!("missing result cell")
@@ -1735,25 +1772,6 @@ impl<S: Storage + AsRef<MemoryStorage>> Store<S> {
                     let result = k.apply(kernel::prelude::Word::new(privileged as u64));
                     self.record_call_time(b"is_privileged", started);
                     result
-                }
-                b"is_trusted_tagger" => {
-                    let allowed = privileged && self.trust.is_tagger(self, combination)?;
-                    k.apply(kernel::prelude::Word::new(allowed as u64))
-                }
-                b"create_tag_unchecked" => {
-                    if !privileged || !self.trust.is_tagger(self, combination)? {
-                        return Ok(self.trap(WASM_TRAP_UNREACHABLE));
-                    }
-                    let Some(Value::Blob(reference)) = args.pop_back() else {
-                        panic!("missing tag fields")
-                    };
-                    let tree =
-                        Tree::try_from(handles::resolve(&mut k, unpack_reference(&reference)))
-                            .expect("tag fields must be a Tree Object");
-                    assert!(!tree.is_empty(), "missing tag author");
-                    let tag = self.tag(self.get_tree_backing(tree)?);
-                    let address = descriptors.write(&mut k, result_address, tag);
-                    k.apply(pack_reference(address))
                 }
                 b"unsound_handle_bytes" => {
                     let started = profile.then(kernel::tsc::read);

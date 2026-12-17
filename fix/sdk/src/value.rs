@@ -260,10 +260,6 @@ pub trait Value {
         }
         Ok(unsafe { Handle::from_raw(ffi::create_tag(self.handle().as_raw())) })
     }
-    #[cfg(feature = "privileged")]
-    fn tag_unchecked(&self) -> Result<Handle<Object<Tree>>, Error> {
-        Ok(unsafe { Handle::from_raw(ffi::create_tag_unchecked(self.handle().as_raw())) })
-    }
     fn eval(&self) -> Result<Handle<Any>, Error> {
         Ok(unsafe { Handle::from_raw(ffi::eval(self.handle().as_raw())) })
     }

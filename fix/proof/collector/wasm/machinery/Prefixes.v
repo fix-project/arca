@@ -22,7 +22,7 @@ Local Open Scope list_scope.
     intros Functions Local Live Bounds Bound.
     apply Strict.checked_void_label.
     lazymatch goal with |- Strict.V.V.checked ?initial ?post => change (checked initial post) end.
-    checked_advance (G.E.collector_local_get combination true true handle_bytes state store locals 3%N (descriptor root) Local).
+    checked_advance (G.E.collector_local_get combination true handle_bytes state store locals 3%N (descriptor root) Local).
     checked_use (checked_arity state store locals root (treeh witnesses) expected Functions Live Bounds Bound).
     intros final [Final [node [Node Length]]]; subst final; inversion Node; subst node; normalize_checked.
     eapply checked_result; [apply rt_refl|]; split; [reflexivity|]; split; [reflexivity|exact Length].

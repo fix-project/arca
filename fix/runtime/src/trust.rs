@@ -55,7 +55,6 @@ pub fn is_author(
 #[derive(Debug, Default)]
 pub struct Trust {
     authors: HashSet<[u8; 32]>,
-    taggers: HashSet<[u8; 32]>,
 }
 
 #[derive(Debug)]
@@ -99,45 +98,7 @@ impl Trust {
             }
             authors.insert(name);
         }
-        Ok(Self {
-            authors,
-            taggers: HashSet::new(),
-        })
-    }
-
-    pub fn add_tagger(&mut self, storage: &dyn Storage, callable: Tree) -> Result<(), TrustError> {
-        self.runnable(storage, callable)?;
-        let identity: Handle = storage.canonicalize(callable.into())?.into();
-        self.taggers.insert(*identity.as_bytes());
-        Ok(())
-    }
-
-    pub fn trust_tagger_name(&mut self, name: &str) -> Result<(), TrustError> {
-        let mut bytes = [0; 32];
-        hex::decode_to_slice(name, &mut bytes).map_err(|_| TrustError::InvalidAuthority)?;
-        let handle = Handle::parse_ref(&bytes).map_err(|_| TrustError::InvalidAuthority)?;
-        if !handle.is_canonical() || !handle.is_tree_data() || bytes[31] & 0x40 == 0 {
-            return Err(TrustError::InvalidAuthority);
-        }
-        self.taggers.insert(bytes);
-        Ok(())
-    }
-
-    pub fn is_tagger(&self, storage: &dyn Storage, combination: Tree) -> Result<bool, TrustError> {
-        if self.taggers.is_empty() {
-            return Ok(false);
-        }
-        let mut current = combination;
-        loop {
-            let fields = storage.get_tree(current)?;
-            let next = *fields.get(1).ok_or(TrustError::InvalidRunnable)?;
-            if Blob::try_from(next).is_ok() {
-                self.runnable(storage, current)?;
-                let identity: Handle = storage.canonicalize(current.into())?.into();
-                return Ok(self.taggers.contains(identity.as_bytes()));
-            }
-            current = Tree::try_from(next).map_err(|_| TrustError::InvalidRunnable)?;
-        }
+        Ok(Self { authors })
     }
 
     pub fn runnable(&self, storage: &dyn Storage, tag: Tree) -> Result<Blob, TrustError> {

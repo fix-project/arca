@@ -15,8 +15,9 @@ pub mod configuration;
 pub mod expressions;
 mod info;
 pub use info::{
-    ClaimFormat, TagIndex, coupon_claim_format, coupon_format, coupons_for_input,
-    kernel_coupon_claim, kernel_coupon_results, recorded_claim_format, related_tags, tag_subject,
+    ClaimFormat, CouponSummary, TagIndex, coupon_claim_format, coupon_format, coupon_theory,
+    coupons_for_input, kernel_coupon_claim, kernel_coupon_results, recorded_claim_format,
+    related_tags, tag_subject,
 };
 pub mod remotes;
 pub mod shell;
@@ -92,6 +93,7 @@ pub struct Options {
     /// Fix executable used to start a session worker.
     pub executable: PathBuf,
     pub scheduler: String,
+    pub theory: Option<String>,
     pub parser: String,
     pub compiler: String,
     pub trust: Option<PathBuf>,
@@ -112,6 +114,7 @@ impl Default for Options {
         Self {
             executable: "fix".into(),
             scheduler: "scheduler".into(),
+            theory: None,
             parser: "fix-parser".into(),
             compiler: "compile".into(),
             trust: None,
@@ -226,16 +229,12 @@ impl Client {
     ) -> Result<&mut session::Session, Error> {
         if self.session.is_none() {
             let mut remotes = self.remote_config()?;
-            for names in [
-                &mut remotes.policy.trusted_compilers,
-                &mut remotes.policy.trusted_taggers,
-            ] {
-                for name in names.iter_mut() {
-                    name.make_ascii_lowercase();
-                }
-                names.sort_unstable();
-                names.dedup();
+            let compilers = &mut remotes.policy.trusted_compilers;
+            for name in compilers.iter_mut() {
+                name.make_ascii_lowercase();
             }
+            compilers.sort_unstable();
+            compilers.dedup();
             let mut arguments = vec![
                 "--trust".into(),
                 remotes.policy.trusted_compilers.join("\n"),
@@ -517,7 +516,7 @@ impl Client {
         if self.options.jobs == 0 {
             let thunk = self.application(value)?;
             let request = self.strict(&thunk)?;
-            return self.eval(&request);
+            return self.evaluate(&request, None);
         }
         let start = std::time::Instant::now();
         let name = self.save(value)?;
@@ -612,13 +611,13 @@ impl Client {
         options: CompilationOptions,
     ) -> Result<Value, Error> {
         let request = self.compilation_request(module, options)?;
-        self.eval(&request)
+        self.evaluate(&request, None)
     }
 
     /// Evaluates compilation requests together, persisting their coupons.
     pub fn precompile(&mut self, requests: &[Value]) -> Result<Value, Error> {
         let requests = self.tree(requests)?;
-        self.eval(&requests)
+        self.evaluate(&requests, None)
     }
 
     /// The strict application of `compile` to a Wasm module, with `compile`'s default
@@ -788,7 +787,13 @@ impl Client {
 
     pub(crate) fn execute(&mut self, arguments: &[String]) -> Result<Value, Error> {
         let operation = arguments.first().map(String::as_str).unwrap_or("execute");
-        let input = arguments.last().map(String::as_str).unwrap_or("");
+        let input = if operation == "evaluate" {
+            arguments.get(2)
+        } else {
+            arguments.last()
+        }
+        .map(String::as_str)
+        .unwrap_or("");
         let label = self.storage.repository().labels().ok().and_then(|labels| {
             labels.into_iter().find(|label| {
                 std::fs::read_to_string(Path::new(self.repository()).join("labels").join(label))
@@ -818,9 +823,24 @@ impl Client {
                 diagnostic: String::from_utf8_lossy(&output).trim().into(),
             });
         }
-        let name = std::str::from_utf8(&output).map_err(error)?.trim();
+        let output = std::str::from_utf8(&output).map_err(error)?.trim();
+        let (name, theory) = if operation == "evaluate" && status == 0 {
+            output
+                .split_once('\n')
+                .map_or((output, None), |(name, theory)| (name, Some(theory)))
+        } else {
+            (output, None)
+        };
         let value = self.lookup(name)?;
         if status == 0 {
+            if let Some(theory) = theory {
+                match self.options.theory.as_deref() {
+                    Some(name) if name != theory => {
+                        common::progress::println(format!("Theory: {name} ({theory})"));
+                    }
+                    _ => common::progress::println(format!("Theory: {theory}")),
+                }
+            }
             return Ok(value);
         }
         let message = self.get(&value, 1)?;
@@ -977,6 +997,10 @@ impl Client {
         ))
     }
     pub fn eval(&mut self, value: &Value) -> Result<Value, Error> {
+        self.evaluate(value, self.options.theory.clone())
+    }
+
+    fn evaluate(&mut self, value: &Value, theory: Option<String>) -> Result<Value, Error> {
         self.ensure_session()?;
         let start = std::time::Instant::now();
         let name = self.save(value)?;
@@ -985,7 +1009,12 @@ impl Client {
         if self.profile {
             common::progress::println(format!("profile evaluate input: {:?}", start.elapsed()));
         }
-        self.execute(&["evaluate".into(), scheduler, name])
+        let mut request = vec!["evaluate".into(), scheduler, name];
+        if let Some(theory) = theory {
+            let theory = self.lookup(&theory)?;
+            request.push(self.save(&theory)?);
+        }
+        self.execute(&request)
     }
 }
 

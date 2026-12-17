@@ -63,19 +63,6 @@ rust_shared_library(
 )
 fix_procedure(name = "attachments_native", wasm = ":attachments_wasm", memories = 5)
 
-rust_shared_library(
-    name = "tagger_wasm",
-    srcs = ["tests/tagger.rs"],
-    platform = WASM,
-    deps = [":sdk_alloc_privileged", "@crates//:dlmalloc"],
-)
-
-fix_procedure(
-    name = "tagger_native",
-    wasm = ":tagger_wasm",
-    memories = 4,
-)
-
 fix_procedure(
     name = "eval_native",
     wasm = ":eval_wasm",

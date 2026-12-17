@@ -24,7 +24,7 @@ Local Open Scope list_scope.
       (author = X.kernel_author \/ observed_same (compared state) collector author).
 
   Lemma authority_loop_body : Guard.authority_loop =
-    ltac:(let code := eval cbv [Guard.authority_loop native_authority modfunc_body mod_funcs evaluation_module nth] in
+    ltac:(let code := eval cbv [Guard.authority_loop native_authority_as modfunc_body mod_funcs evaluation_module nth] in
       Guard.authority_loop in exact code).
   Proof. reflexivity. Qed.
 
@@ -155,63 +155,55 @@ Local Open Scope list_scope.
         * replace (7 * Datatypes.S remaining) with (7+7*remaining) by lia; eapply scope_trans; eassumption.
   Qed.
 
-  Lemma collector_authority_execution state store locals combination_index collector witnesses :
+  Lemma collector_authority_as_execution state store locals combination_index collector_index collector witnesses :
     s_funcs store = s_funcs G.E.allocated_store ->
     (forall observation value, exists bytes, handle_bytes observation value = Some bytes) ->
     G.E.H.resolve state combination_index = Some (treeh combination) ->
-    nth_error (get_tree_raw combination) 1 = Some collector ->
+    G.E.H.resolve state collector_index = Some collector ->
     nth_error (get_tree_raw combination) 5 = Some (treeh witnesses) ->
     native_size_bound (List.length (get_tree_raw witnesses)) ->
     Guard.witnesses_bounded witnesses ->
     (forall current index, retains state current -> index < List.length (get_tree_raw witnesses) ->
       iteration_ready current collector witnesses index) ->
-    G.E.H.D.live_count (G.E.H.slots state) + (2 + 7 * List.length (get_tree_raw witnesses)) <= G.E.H.capacity ->
+    G.E.H.D.live_count (G.E.H.slots state) + (1 + 7 * List.length (get_tree_raw witnesses)) <= G.E.H.capacity ->
     exists next,
       reduce_trans
         (state, store, Build_frame locals G.E.collector_instance,
-          v_to_e_list [descriptor combination_index] ++ [AI_basic (BI_call 40%N)])
-        (next, store, Build_frame locals G.E.collector_instance, []) /\ scope state next (2 + 7 * List.length (get_tree_raw witnesses)).
+          v_to_e_list [descriptor combination_index; descriptor collector_index] ++ [AI_basic (BI_call 47%N)])
+        (next, store, Build_frame locals G.E.collector_instance, []) /\ scope state next (1 + 7 * List.length (get_tree_raw witnesses)).
   Proof.
-    intros Functions Bytes CombinationLive Collector Witnesses Bound Limit Ready Room.
+    intros Functions Bytes CombinationLive CollectorLive Witnesses Bound Limit Ready Room.
     set (count := List.length (get_tree_raw witnesses)).
-    set (initial := descriptor combination_index :: repeat (word 0) 6).
-    destruct (child_run state store initial combination_index combination 1 collector Functions CombinationLive Collector ltac:(lia) ltac:(lia))
-      as [first [collector_index [CollectorRun [CollectorLive [CollectorFresh [Scope1 Obs1]]]]]].
-    pose proof (proj2 Scope1) as Count1.
-    set (locals1 := [descriptor combination_index; word collector_index; word 0; word 0; word 0; word 0; word 0]).
-    assert (Combination1 : G.E.H.resolve first combination_index = Some (treeh combination))
-      by (apply (proj1 Scope1); exact CombinationLive).
-    destruct (child_run first store locals1 combination_index combination 5 (treeh witnesses) Functions Combination1 Witnesses ltac:(lia) ltac:(lia))
+    set (initial := [descriptor combination_index; descriptor collector_index] ++ repeat (word 0) 5).
+    destruct (child_run state store initial combination_index combination 5 (treeh witnesses)
+      Functions CombinationLive Witnesses ltac:(lia) ltac:(lia))
       as [second [witnesses_index [WitnessesRun [WitnessesLive [WitnessesFresh [Scope2 Obs2]]]]]].
     pose proof (proj2 Scope2) as Count2.
-    set (locals2 := [descriptor combination_index; word collector_index; word witnesses_index; word 0; word 0; word 0; word 0]).
-    set (inside := authority_locals combination_index (wasm_nat collector_index) (wasm_nat witnesses_index) count 0
+    set (locals2 := [descriptor combination_index; descriptor collector_index; word witnesses_index; word 0; word 0; word 0; word 0]).
+    set (inside := authority_locals combination_index collector_index (wasm_nat witnesses_index) count 0
       (word 0) (word 0)).
-    assert (Collector2 : G.E.H.resolve second (wasm_nat collector_index) = Some collector)
+    assert (Collector2 : G.E.H.resolve second collector_index = Some collector)
       by (apply (proj1 Scope2); exact CollectorLive).
-    assert (Scope02 : scope state second 2).
-    { replace 2 with (1+1) by lia; eapply scope_trans; eassumption. }
-    destruct (authority_loop_executes count second store combination_index (wasm_nat collector_index) (wasm_nat witnesses_index)
+    destruct (authority_loop_executes count second store combination_index collector_index (wasm_nat witnesses_index)
       collector witnesses count 0 (word 0) (word 0) Functions Bytes Collector2 WitnessesLive eq_refl
       (native_size_bound_word _ Bound))
       as [third [final_witness [final_author [LoopRun Scope3]]]].
     - intros current index Scoped Index; apply Ready; [|exact Index].
-      eapply retains_trans; [exact (proj1 Scope02)|exact Scoped].
+      eapply retains_trans; [exact (proj1 Scope2)|exact Scoped].
     - lia.
-    - set (final_locals := authority_locals combination_index (wasm_nat collector_index) (wasm_nat witnesses_index) count count
+    - set (final_locals := authority_locals combination_index collector_index (wasm_nat witnesses_index) count count
         final_witness final_author).
-      assert (Scoped : scope state third (2+7*count)).
+      assert (Scoped : scope state third (1+7*count)).
       { eapply scope_trans; eassumption. }
       exists third; split; [|exact Scoped].
-      eapply G.E.collector_call_void with (code := native_authority)
-        (parameters := [T_num T_i32]) (defaults := repeat (word 0) 6) (address := 40%N)
-        (arguments := [descriptor combination_index]) (accepted := true)
+      eapply G.E.collector_call_void with (code := native_authority_as)
+        (parameters := [T_num T_i32; T_num T_i32]) (defaults := repeat (word 0) 5) (address := 47%N)
+        (arguments := [descriptor combination_index; descriptor collector_index]) (accepted := true)
         (final_frame := Build_frame final_locals G.E.collector_instance); try reflexivity.
       + rewrite Functions; reflexivity.
       + change (reduce_trans (state, store, Build_frame initial G.E.collector_instance,
-          to_e_list (modfunc_body native_authority)) (third, store, Build_frame final_locals G.E.collector_instance, [])).
-        rewrite native_authority_body.
-        native_pure; execute CollectorRun; native_pure.
+          to_e_list (modfunc_body native_authority_as)) (third, store, Build_frame final_locals G.E.collector_instance, [])).
+        rewrite native_authority_as_body.
         native_pure; execute WitnessesRun; native_pure.
         native_pure.
         execute (G.collector_size_executes combination handle_bytes (address := wasm_nat witnesses_index)

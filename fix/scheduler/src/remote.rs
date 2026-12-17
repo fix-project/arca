@@ -7,7 +7,7 @@ use crate::{
     shell::{Value, child, fields},
 };
 use alloc::{format, string::String, vec::Vec};
-pub use cluster::{Cluster, Failure, PendingTransfer};
+pub use cluster::{Cluster, Failure, PendingTransfer, TaskTiming};
 use fixwasm::{Blob, Error, Value as AsValue, tree};
 pub use network::Worker;
 

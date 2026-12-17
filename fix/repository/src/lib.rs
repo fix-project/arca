@@ -621,7 +621,7 @@ impl Repository {
                 continue;
             };
             let code = u64::from_le_bytes(bytes);
-            if !matches!(code, 1 | 2 | 3 | 4 | 6) {
+            if !matches!(code, 1..=5) {
                 continue;
             }
             for input in fs::read_dir(&format!("{root}/{operation}"))? {

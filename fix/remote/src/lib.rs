@@ -517,7 +517,7 @@ fn coupon_roots(
     let mut selected: BTreeMap<[u8; 32], Handle> =
         roots.iter().map(|root| (*root.as_bytes(), *root)).collect();
     for input in inputs.values() {
-        for operation in [1u64, 2, 3, 4, 6] {
+        for operation in [1u64, 2, 3, 4, 5] {
             let operation = Blob::literal(&operation.to_le_bytes()).map_err(|_| Error::Invalid)?;
             for coupon in repository.claims(&[operation.into(), *input])? {
                 selected.insert(*coupon.as_handle().as_bytes(), coupon.into());

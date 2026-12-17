@@ -73,7 +73,7 @@ Local Open Scope list_scope.
     intros Functions Live Room; cbn zeta.
     set (arguments := [word (if application then 0 else 1); descriptor index]).
     set (result := Thunk (if application then G.E.H.H.Application tree else G.E.H.H.Selection tree)).
-    assert (Values : G.E.H.host_values combination G.E.collector_instance true true handle_bytes
+    assert (Values : G.E.H.host_values combination G.E.collector_instance true handle_bytes
       state store (if application then shell_application else shell_selection) [descriptor index] =
       G.E.H.allocate state result).
     { destruct application; unfold G.E.H.host_values, G.E.H.transform, descriptor;
@@ -121,7 +121,7 @@ Local Open Scope list_scope.
     intros Functions Live Room; cbn zeta.
     set (arguments := [word (if strict then 3 else 4); descriptor index]).
     set (result := Encode (if strict then G.E.H.H.Strict th else G.E.H.H.Shallow th)).
-    assert (Values : G.E.H.host_values combination G.E.collector_instance true true handle_bytes
+    assert (Values : G.E.H.host_values combination G.E.collector_instance true handle_bytes
       state store (if strict then shell_strict else shell_shallow) [descriptor index] =
       G.E.H.allocate state result).
     { destruct strict; unfold G.E.H.host_values, G.E.H.transform, descriptor;
@@ -164,7 +164,7 @@ Local Open Scope list_scope.
   Proof.
     intros Functions Live Room.
     set (arguments := [word 2; descriptor index]).
-    assert (Values : G.E.H.host_values combination G.E.collector_instance true true handle_bytes
+    assert (Values : G.E.H.host_values combination G.E.collector_instance true handle_bytes
       state store shell_identification [descriptor index] =
       G.E.H.allocate state (Thunk (G.E.H.H.Identification reference))).
     { unfold G.E.H.host_values, G.E.H.transform, descriptor; rewrite Live; reflexivity. }
@@ -200,14 +200,14 @@ Local Open Scope list_scope.
   Proof.
     intros Functions Mode Input Live.
     rewrite native_map_body; cbn [firstn skipn].
-    execute (G.E.collector_local_get combination true true handle_bytes state store locals 0%N
+    execute (G.E.collector_local_get combination true handle_bytes state store locals 0%N
       (word (match object with BlobObj _ => 5 | TreeObj _ => 6 end)) Mode).
     destruct object as [blob|tree]; native_pure.
     - apply G.E.collector_if_void with (condition := true) (accepted := true).
       execute (native_data_type_query state store locals 1%N index (Object (BlobObj blob)) Functions Input Live).
       do 2 native_pure; apply rt_refl.
     - apply G.E.collector_if_void with (condition := false) (accepted := true).
-      execute (G.E.collector_local_get combination true true handle_bytes state store locals 0%N (word 6) Mode).
+      execute (G.E.collector_local_get combination true handle_bytes state store locals 0%N (word 6) Mode).
       do 2 native_pure.
       execute (native_data_type_query state store locals 1%N index (Object (TreeObj tree)) Functions Input Live).
       do 2 native_pure; apply rt_refl.
@@ -230,7 +230,7 @@ Local Open Scope list_scope.
   Proof.
     intros Functions Live Value Room.
     set (arguments := [word (match object with BlobObj _ => 5 | TreeObj _ => 6 end); descriptor index]).
-    assert (Values : G.E.H.host_values combination G.E.collector_instance true true handle_bytes
+    assert (Values : G.E.H.host_values combination G.E.collector_instance true handle_bytes
       state store shell_create_ref [descriptor index] =
       G.E.H.allocate state (Data (Ref (G.E.H.H.data_reference (Object object))))).
     { unfold G.E.H.host_values, G.E.H.transform, descriptor; rewrite Live; reflexivity. }
@@ -305,7 +305,7 @@ Local Open Scope list_scope.
       scope state next 1 /\ G.E.H.observations next = G.E.H.observations state.
   Proof.
     intros Functions Live Room; set (arguments := [descriptor index]); destruct input as [object|reference].
-    - assert (Values : G.E.H.host_values combination G.E.collector_instance true true handle_bytes
+    - assert (Values : G.E.H.host_values combination G.E.collector_instance true handle_bytes
         state store shell_create_ref [descriptor index] =
         G.E.H.allocate state (Data (Ref (G.E.H.H.data_reference (Object object))))).
       { unfold G.E.H.host_values, G.E.H.transform, descriptor; rewrite Live; reflexivity. }

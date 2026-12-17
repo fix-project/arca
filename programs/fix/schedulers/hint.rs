@@ -27,7 +27,7 @@ enum Retention {
 }
 
 #[derive(Default)]
-struct CanonicalizationHints {
+pub struct CanonicalizationHints {
     observe_advice: Option<fn(&Advice)>,
     retention: RefCell<BTreeMap<[u8; 32], Retention>>,
     durable_applies: RefCell<DurableApplies>,
@@ -65,13 +65,17 @@ impl CanonicalizationHints {
                 let Some((replay, witness)) = storage::application_recovery(&thunk)? else {
                     return self.keep_local(coupon);
                 };
-                let (encode, portable) = if input.is_strict()? {
-                    (Exchange::EqEncodeStrict, capture(replay.strict())?)
+                let portable = if input.is_strict()? {
+                    capture(replay.strict())?
                 } else {
-                    (Exchange::EqEncodeShallow, capture(replay.shallow())?)
+                    capture(replay.shallow())?
                 };
-                let equivalent =
-                    collector::exchange(encode, &portable, &input, &[collector::coupon(witness)?])?;
+                let equivalent = collector::exchange(
+                    Exchange::Congruence,
+                    &portable,
+                    &input,
+                    &[collector::coupon(witness)?],
+                )?;
                 let reverse = collector::exchange(
                     Exchange::Symmetry,
                     &input,
@@ -463,7 +467,79 @@ pub fn spread_independent(
     }
 }
 
-impl Hint<'_> {
+impl<'a> Hint<'a> {
+    pub fn new(graph: &'a Graph, hints: &'a CanonicalizationHints) -> Result<Self, Error> {
+        Self::with_options(graph, hints, None, assign)
+    }
+
+    fn with_options(
+        graph: &'a Graph,
+        hints: &'a CanonicalizationHints,
+        memoize_by_rate: Option<fn(u64, u64) -> bool>,
+        placement: Placement,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            graph,
+            onepass: onepass::OnePass::new(
+                graph,
+                if memoize_by_rate.is_none() {
+                    hints
+                } else {
+                    &()
+                },
+            )?,
+            memoize_by_rate,
+            placement,
+        })
+    }
+
+    pub fn finish(&self, result: &Value, io: &fixscheduler::io::Io) -> Result<(), Error> {
+        fixscheduler::executor::block_on(self.onepass.drain_durable_applies(), io)??;
+        worker::finish(result)
+    }
+
+    pub async fn placements(
+        &self,
+        inputs: &[Value],
+    ) -> Result<Option<(alloc::rc::Rc<fixscheduler::remote::Cluster>, Vec<usize>)>, Error> {
+        let (cluster, workers) = self.workers().await?;
+        if workers.iter().skip(1).all(|worker| worker.parallelism == 0) {
+            return Ok(None);
+        }
+        let mut placements = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let node = Node::eval(input)?;
+            let jobs = self
+                .onepass
+                .discover(&node, &workers, || self.compute(&node))?;
+            let mut assignments = BTreeMap::new();
+            let worker = if (self.placement)(&node, &jobs, &workers, &mut assignments).is_ok() {
+                assignments.get(&node).map_or(0, |&(worker, _)| worker)
+            } else {
+                0
+            };
+            placements.push(worker);
+        }
+        Ok(placements
+            .iter()
+            .any(|&worker| worker != 0)
+            .then_some((cluster, placements)))
+    }
+
+    pub async fn workers(
+        &self,
+    ) -> Result<
+        (
+            alloc::rc::Rc<fixscheduler::remote::Cluster>,
+            Vec<fixscheduler::remote::Worker>,
+        ),
+        Error,
+    > {
+        let cluster = self.onepass.cluster().await?;
+        let workers = onepass::OnePass::worker_information(&cluster)?;
+        Ok((cluster, workers))
+    }
+
     async fn evaluate(&self, node: &Node) -> Result<Coupon, Error> {
         if self.graph.current().is_none() {
             let result = self
@@ -498,7 +574,7 @@ impl Hint<'_> {
             2 => collector::apply(self, input, retain).await,
             3 => collector::force(self, input, retain).await,
             4 => collector::think(self, input, retain).await,
-            6 => collector::select(self, input, retain).await,
+            5 => collector::select(self, input, retain).await,
             _ => unreachable!(),
         }?;
         if !discover {
@@ -544,21 +620,8 @@ pub fn run_with_placement(
         observe_advice,
         ..Default::default()
     };
-    let policy = Hint {
-        graph: &graph,
-        onepass: onepass::OnePass::new(
-            &graph,
-            if memoize_by_rate.is_none() {
-                &hints
-            } else {
-                &()
-            },
-        )?,
-        memoize_by_rate,
-        placement,
-    };
+    let policy = Hint::with_options(&graph, &hints, memoize_by_rate, placement)?;
     let result = fixscheduler::executor::run(combination, &policy, &graph, &io)?;
-    fixscheduler::executor::block_on(policy.onepass.drain_durable_applies(), &io)??;
-    worker::finish(&result)?;
+    policy.finish(&result, &io)?;
     Ok(result)
 }

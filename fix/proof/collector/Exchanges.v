@@ -89,8 +89,12 @@ Load "fix/proof/collector/internal/Exchanges/Checking/substitute_force".
       | Thunk (H.Identification _) => Some 26
       | _ => None end
     | 5 => match lhs with Data (Object (TreeObj _)) => Some 6 | _ => Some 5 end
-    | 7 => match lhs with Encode (H.Strict _) => Some 7 | Encode (H.Shallow _) => Some 16 | _ => None end
-    | 1 | 3 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 20 | 24 => Some code
+    | 6 => match lhs with Encode (H.Strict _) => Some 7 | Encode (H.Shallow _) => Some 16 | _ => None end
+    | 7 => Some 8
+    | 8 => Some 24
+    | 9 | 10 | 11 | 12 | 13 | 14 => Some (S code)
+    | 15 => Some 20
+    | 1 | 3 => Some code
     | _ => None
     end.
 
@@ -153,10 +157,10 @@ Load "fix/proof/collector/machinery/Exchanges/check_sound".
     Wire.decode witness = Some (kind, author, lhs, rhs) ->
     stable_requirement trusted author -> relation_of kind lhs rhs.
 
-  Definition reconstruct_tag collector coupons original fields :=
+  Definition reconstruct_tag coupons original fields :=
     match get_tree_raw fields with
     | _ :: _ =>
-      if tree_tag original && reconstruction_authority collector coupons &&
+      if tree_tag original &&
         children Eval (get_tree_raw original) (get_tree_raw fields) coupons
       then Some (create_tree_tagged true (get_tree_raw fields)) else None
     | _ => None end.
@@ -170,9 +174,9 @@ Load "fix/proof/collector/machinery/Exchanges/reconstruction_validated_sound".
   Proof. apply reconstruction_validated_sound_proof. Qed.
 
 Load "fix/proof/collector/machinery/Exchanges/reconstruct_tag_sound".
-  Theorem reconstruct_tag_sound trusted collector coupons original fields result :
-    trusted collector -> Forall (stable_conditional trusted) coupons ->
-    reconstruct_tag collector coupons original fields = Some result ->
+  Theorem reconstruct_tag_sound coupons original fields result :
+    Forall valid coupons ->
+    reconstruct_tag coupons original fields = Some result ->
     D.coupon_eval (HTreeObj original) (HTreeObj result).
   Proof. apply reconstruct_tag_sound_proof. Qed.
 

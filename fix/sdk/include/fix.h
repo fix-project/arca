@@ -98,9 +98,6 @@ __attribute__((import_module("fix"), import_name("same_handle_bytes"))) uint32_t
 fix_same_handle_bytes(uint32_t arg0, uint32_t arg1);
 __attribute__((import_module("fix"), import_name("clock"))) uint64_t
 fix_clock(void);
-__attribute__((import_module("fix"),
-               import_name("create_tag_unchecked"))) uint32_t
-fix_create_tag_unchecked(uint32_t arg0);
 __attribute__((import_module("fix"), import_name("attach_tree_bytes"))) void
 fix_attach_tree_bytes(uint32_t arg0, uint32_t arg1);
 __attribute__((import_module("fix"), import_name("coordinate"))) fix_handle

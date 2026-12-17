@@ -235,31 +235,6 @@ pub unsafe extern "C" fn w2c_fix_detach_blob(_fixpoint: *mut w2c_fix, memory_idx
     }
 }
 
-pub extern "C" fn w2c_fix_create_tag_unchecked(
-    _: *mut w2c_fix,
-    result: Reference,
-    tree: Reference,
-) {
-    use arca::{Blob, Word};
-    use user::Runtime;
-    let allowed: Word<Runtime> = operation(Operation::IsTrustedTagger)
-        .call_with_current_continuation()
-        .try_into()
-        .expect("expected tagger permission");
-    if allowed.read() != 1 {
-        crate::continuation::trap(crate::rt::wasm_rt_trap_t_WASM_RT_TRAP_UNREACHABLE);
-    }
-    unsafe {
-        assert!(shell::fixpoint_is_object(tree) && shell::fixpoint_is_tree(tree));
-        assert!(shell::fixpoint_len(tree) > 0);
-    }
-    crate::locals::lift(&[tree]);
-    crate::continuation::receive(
-        result,
-        operation(Operation::CreateTagUnchecked).reference(tree),
-    )
-}
-
 pub unsafe extern "C" fn w2c_fix_create_blob_i64(
     fixpoint: *mut w2c_fix,
     result: Reference,

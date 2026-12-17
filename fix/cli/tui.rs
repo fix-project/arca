@@ -704,8 +704,7 @@ fn tag_summary(
         }
         named_handle(field, labels)
     };
-    let value = if let Some((operation, input, result)) =
-        fixcli::kernel_coupon_claim(repository, &fields)
+    let value = if let Some((operation, input, result)) = fixcli::coupon_format(repository, &fields)
     {
         let other =
             if operation == "Eq" && fixcli::tag_subject(result) == fixcli::tag_subject(subject) {
@@ -945,8 +944,14 @@ fn inspect(
         }
         lines.push(detail("Operation", assertion.operation));
         if let Some((author, _)) = coupon {
-            fields.push(("Author", author));
-            link(lines, links, "Author", author);
+            let role = if fixcli::coupon_theory(author).is_some() {
+                "Theory"
+            } else {
+                "Author"
+            };
+            fields.push((role, author));
+            links.push((lines.len(), author));
+            lines.push(detail(role, named_handle(author, labels)));
         }
         parts.push(input.1);
         if assertion.operation == "Select"
@@ -1026,11 +1031,14 @@ fn inspect(
     match &coupons {
         Ok(coupons) => {
             lines.push(detail("Coupons", coupons.len().to_string()));
-            for &(operation, tag, result) in coupons {
-                links.push((lines.len(), tag.into()));
-                lines.push(
-                    Line::raw(format!("  {}", coupon_notation(operation, result, labels))).into(),
-                );
+            for coupon in coupons {
+                links.push((lines.len(), coupon.tag.into()));
+                let notation = coupon_notation(coupon.operation, coupon.result, labels);
+                let scope = fixcli::coupon_theory(coupon.author)
+                    .map_or_else(String::new, |theory| {
+                        format!(" · modulo {}", named_handle(theory, labels))
+                    });
+                lines.push(Line::raw(format!("  {notation}{scope}")).into());
             }
         }
         Err(error) => lines.push(detail("Coupons", error.to_string())),
@@ -1050,8 +1058,8 @@ fn inspect(
                 .map_or(&[][..], Vec::as_slice);
             let remaining = related.iter().copied().filter(|tag| {
                 shown_coupons
-                    .binary_search_by_key(tag.as_handle().as_bytes(), |(_, coupon, _)| {
-                        *coupon.as_handle().as_bytes()
+                    .binary_search_by_key(tag.as_handle().as_bytes(), |coupon| {
+                        *coupon.tag.as_handle().as_bytes()
                     })
                     .is_err()
             });

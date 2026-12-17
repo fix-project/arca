@@ -87,7 +87,7 @@
     (match shell_signature operation with Tf parameters _ =>
       List.length arguments = List.length parameters end) ->
     operation <> shell_read_blob ->
-    G.E.H.host_values combination G.E.collector_instance true true handle_bytes state store
+    G.E.H.host_values combination G.E.collector_instance true handle_bytes state store
       operation arguments = Some (next, values) ->
     reduce_trans
       (state, store, Build_frame locals G.E.collector_instance,
@@ -109,7 +109,7 @@
     (match shell_signature operation with Tf parameters _ =>
       List.length arguments = List.length parameters end) ->
     operation <> shell_read_blob ->
-    G.E.H.host_values combination G.E.collector_instance true true handle_bytes state store operation arguments =
+    G.E.H.host_values combination G.E.collector_instance true handle_bytes state store operation arguments =
       G.E.H.allocate state value ->
     G.E.H.D.live_count (G.E.H.slots state) < G.E.H.capacity ->
     exists next output,
@@ -300,14 +300,14 @@
             lazymatch zero with
             | true => lazymatch no with
                 | [] => execute_under prefix
-                    (G.E.collector_if_skip combination true true handle_bytes state store
+                    (G.E.collector_if_skip combination true handle_bytes state store
                       (Build_frame locals G.E.collector_instance) yes)
                 | _ => execute_under prefix
-                    (G.E.collector_if_enter combination true true handle_bytes state store
+                    (G.E.collector_if_enter combination true handle_bytes state store
                       (Build_frame locals G.E.collector_instance) false yes no)
                 end
             | false => execute_under prefix
-                (G.E.collector_if_enter combination true true handle_bytes state store
+                (G.E.collector_if_enter combination true handle_bytes state store
                   (Build_frame locals G.E.collector_instance) true yes no)
             end
         end

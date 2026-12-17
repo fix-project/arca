@@ -40,7 +40,7 @@ impl Node {
         Self::new(4, input)
     }
     pub fn select(input: &Value) -> Result<Self, Error> {
-        Self::new(6, input)
+        Self::new(5, input)
     }
     pub fn is_eval(&self) -> bool {
         self.key.0 == 1
@@ -55,7 +55,7 @@ impl Node {
         self.key.0 == 4
     }
     pub fn is_select(&self) -> bool {
-        self.key.0 == 6
+        self.key.0 == 5
     }
     pub fn code(&self) -> u64 {
         self.key.0
@@ -81,11 +81,11 @@ impl Node {
     ) -> Result<crate::collector::Coupon, Error> {
         let evaluation = crate::progress::evaluation(self.key.0, &self.input);
         let result = match self.key.0 {
-            1 => policy.eval(&self.input).await,
+            1 => crate::io::within_evaluation(self.key.1, policy.eval(&self.input)).await,
             2 => policy.apply(self.input().clone()).await,
             3 => policy.force(&self.input).await,
             4 => policy.think(&self.input).await,
-            6 => policy.select(&self.input).await,
+            5 => policy.select(&self.input).await,
             _ => unreachable!(),
         };
         evaluation.finish(result)

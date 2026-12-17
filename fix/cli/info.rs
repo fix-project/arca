@@ -10,7 +10,7 @@ const COUPON_OPERATIONS: &[(u64, &str, &str, [&str; 2])] = &[
     (2, "Apply", "Apply", ["Combination", "Result"]),
     (3, "Force", "Force", ["Thunk", "Data"]),
     (4, "Think", "Think", ["Thunk", "Next"]),
-    (6, "Select", "Select", ["Request", "Result"]),
+    (5, "Select", "Select", ["Request", "Result"]),
 ];
 
 pub struct ClaimFormat {
@@ -142,10 +142,21 @@ pub fn kernel_coupon_claim(
     coupon_format(repository, fields)
 }
 
+pub struct CouponSummary {
+    pub operation: &'static str,
+    pub tag: Tree,
+    pub result: Handle,
+    pub author: Handle,
+}
+
+pub fn coupon_theory(author: Handle) -> Option<Handle> {
+    (!fixtrust::is_kernel_author(author)).then_some(author)
+}
+
 pub fn coupons_for_input(
     repository: &Repository,
     input: Handle,
-) -> Result<Vec<(&'static str, Tree, Handle)>, RepositoryError> {
+) -> Result<Vec<CouponSummary>, RepositoryError> {
     let alternate = match input.view() {
         HandleView::Object(object) => Some(object.into_ref().into()),
         HandleView::Ref(reference) => Some(reference.object_descriptor().into()),
@@ -159,13 +170,18 @@ pub fn coupons_for_input(
             for tag in repository.claims(&[opcode, input])? {
                 let fields = repository.read_tree(tag)?;
                 if let Some([_, _, result]) = coupon_claim(repository, &fields)? {
-                    coupons.push((operation, tag, result));
+                    coupons.push(CouponSummary {
+                        operation,
+                        tag,
+                        result,
+                        author: fields[0],
+                    });
                 }
             }
         }
     }
-    coupons.sort_unstable_by_key(|(_, tag, _)| *tag.as_handle().as_bytes());
-    coupons.dedup_by_key(|(_, tag, _)| *tag.as_handle().as_bytes());
+    coupons.sort_unstable_by_key(|coupon| *coupon.tag.as_handle().as_bytes());
+    coupons.dedup_by_key(|coupon| *coupon.tag.as_handle().as_bytes());
     Ok(coupons)
 }
 
@@ -301,7 +317,14 @@ pub fn describe(repository: &Repository, name: &str, abbreviate: bool) -> Result
         match repository.read_tree(*tree) {
             Ok(fields) => {
                 if let Some(author) = fields.first() {
-                    writeln!(output, "Author: {}", display(*author)).unwrap();
+                    let role = if coupon_theory(*author).is_some()
+                        && coupon_claim_format(inspection, &fields).is_some()
+                    {
+                        "Theory"
+                    } else {
+                        "Author"
+                    };
+                    writeln!(output, "{role}: {}", display(*author)).unwrap();
                 }
                 for (index, field) in fields.iter().enumerate().skip(1) {
                     writeln!(output, "Field {index}: {}", display(*field)).unwrap();
@@ -444,6 +467,13 @@ fn coupon_description(
     if !same_subject(input, value) && !same_subject(result, value) {
         return Ok(None);
     }
-    Ok(operation_name(operation)
-        .map(|operation| format!("  {operation}: {} -> {}", display(input), display(result))))
+    let scope = coupon_theory(fields[0])
+        .map_or_else(String::new, |theory| format!(" modulo {}", display(theory)));
+    Ok(operation_name(operation).map(|operation| {
+        format!(
+            "  {operation}{scope}: {} -> {}",
+            display(input),
+            display(result)
+        )
+    }))
 }

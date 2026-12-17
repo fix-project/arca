@@ -1,4 +1,4 @@
-  Definition authority_loop := match nth 15 (modfunc_body native_authority) BI_unreachable with
+  Definition authority_loop := match nth 11 (modfunc_body native_authority_as) BI_unreachable with
     | BI_block _ [BI_loop _ body] => body | _ => [] end.
   Definition authority_accept := nth 17 authority_loop BI_unreachable.
 

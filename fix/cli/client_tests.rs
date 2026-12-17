@@ -996,6 +996,245 @@ fn info_describes_unloaded_names_metadata_and_coupon_claims() {
 }
 
 #[test]
+fn addblob_scheduler_handles_scoped_addition_and_ordinary_applications() {
+    let directory = repository_with_programs(
+        "addblob-scheduler",
+        &[
+            ("addblob-scheduler", env!("ADD_SCHEDULER")),
+            ("addblob-theory", env!("ADD_THEORY")),
+            ("identity", env!("IDENTITY")),
+        ],
+    );
+    let run = |args: &[&str]| {
+        let mut command = Command::new(input(env!("BACKEND")));
+        if args.first() != Some(&"config") {
+            command.args(["--config", "jobs=1", "--config", "memory=2048"]);
+        }
+        let output = command
+            .args(args)
+            .env("FIX_UNSIGNED", "true")
+            .env("FIX_TRUST", directory.join(".fix/trust"))
+            .current_dir(&directory)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    run(&["config", "scheduler", "addblob-scheduler"]);
+    run(&["config", "theory", "addblob-theory"]);
+    let mut builder = client(&directory);
+    let budget = builder.blob(&268435456u64.to_le_bytes()).unwrap();
+    let add = builder.lookup("add").unwrap();
+    let one = builder.blob(&1u64.to_le_bytes()).unwrap();
+    let two = builder.blob(&2u64.to_le_bytes()).unwrap();
+    let four = builder.blob(&4u64.to_le_bytes()).unwrap();
+    let eight = builder.blob(&8u64.to_le_bytes()).unwrap();
+    let fifteen = builder.blob(&15u64.to_le_bytes()).unwrap();
+    let identity = builder.lookup("identity").unwrap();
+    let ordinary = builder
+        .tree(&[budget.clone(), identity.clone(), one.clone(), two.clone()])
+        .unwrap();
+    let ordinary_name = builder.save(&ordinary).unwrap();
+    let ordinary_application = builder.application(&ordinary).unwrap();
+    let ordinary_eval = builder.strict(&ordinary_application).unwrap();
+    builder.label("ordinary", &ordinary_eval).unwrap();
+    let sum = |builder: &mut Client, left, right| {
+        let combination = builder
+            .tree(&[budget.clone(), add.clone(), left, right])
+            .unwrap();
+        let application = builder.application(&combination).unwrap();
+        builder.strict(&application).unwrap()
+    };
+    let balanced = sum(&mut builder, one.clone(), two.clone());
+    builder.label("balanced", &balanced).unwrap();
+    let inner = sum(&mut builder, one, eight);
+    let inner = sum(&mut builder, four, inner);
+    let subject = sum(&mut builder, two.clone(), inner);
+    builder.label("subject", &subject).unwrap();
+    let nested = builder
+        .tree(&[budget.clone(), identity.clone(), subject, two.clone()])
+        .unwrap();
+    let nested_application = builder.application(&nested).unwrap();
+    let nested_eval = builder.strict(&nested_application).unwrap();
+    builder.label("nested", &nested_eval).unwrap();
+    let nested_result = builder.tree(&[budget, identity, fifteen, two]).unwrap();
+    let nested_result_name = builder.save(&nested_result).unwrap();
+    builder.close().unwrap();
+    let (result, stderr) = run(&["eval", r#"@label("subject")"#]);
+    let (theory, _) = run(&["plumbing", "resolve", "addblob-theory"]);
+    assert!(
+        stderr.contains(&format!("Theory: addblob-theory ({})", theory.trim())),
+        "{stderr}"
+    );
+    assert_eq!(
+        run(&["plumbing", "read-blob", "--u64", result.trim()])
+            .0
+            .trim(),
+        "15"
+    );
+    let (report, _) = run(&["info", "subject"]);
+    assert!(report.contains("Evaluate modulo "), "{report}");
+    let (balanced, stderr) = run(&["eval", r#"@label("balanced")"#]);
+    assert!(!stderr.contains("Theory: "), "{stderr}");
+    assert_eq!(
+        run(&["plumbing", "read-blob", "--u64", balanced.trim()])
+            .0
+            .trim(),
+        "3"
+    );
+    let (value, stderr) = run(&["eval", r#"@label("ordinary")"#]);
+    assert_eq!(value.trim(), ordinary_name);
+    assert!(!stderr.contains("Theory: "));
+    let (report, _) = run(&["info", "ordinary"]);
+    assert!(report.contains("Evaluate: "), "{report}");
+    let (value, stderr) = run(&["eval", r#"@label("nested")"#]);
+    assert_eq!(value.trim(), nested_result_name);
+    assert!(stderr.contains("Theory: addblob-theory ("), "{stderr}");
+    run(&["config", "--unset", "theory"]);
+    let (pure, stderr) = run(&["eval", r#"@label("subject")"#]);
+    assert_eq!(pure, result);
+    assert!(!stderr.contains("Theory: "));
+}
+
+#[test]
+fn word_count_reduces_line_splits_modulo_addition() {
+    let directory = repository_with_programs(
+        "word-count",
+        &[
+            ("word-count", env!("WORD_COUNT")),
+            ("word-count-mapper", env!("WORD_COUNT_MAPPER")),
+            ("word-count-scheduler", env!("WORD_COUNT_SCHEDULER")),
+            ("addblob-theory", env!("ADD_THEORY")),
+        ],
+    );
+    let run = |args: &[&str], trace: Option<&str>| {
+        let mut command = Command::new(input(env!("BACKEND")));
+        command.args(["--config", "jobs=2", "--config", "memory=2048"]);
+        if let Some(trace) = trace.filter(|_| vmm::TRACING_ENABLED) {
+            command.args(["--config", &format!("trace={trace}")]);
+        }
+        let output = command
+            .args(args)
+            .env("FIX_UNSIGNED", "true")
+            .env("FIX_TRUST", directory.join(".fix/trust"))
+            .current_dir(&directory)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{args:?}: {stderr}");
+        (String::from_utf8(output.stdout).unwrap(), stderr)
+    };
+    let mut builder = client(&directory);
+    let budget = builder.blob(&268435456u64.to_le_bytes()).unwrap();
+    let planner = builder.lookup("word-count").unwrap();
+    let mapper = builder.lookup("word-count-mapper").unwrap();
+    let add = builder.lookup("add").unwrap();
+    let split = builder.blob(&5u64.to_le_bytes()).unwrap();
+    let closure = builder
+        .tree(&[budget.clone(), planner, mapper, add, split])
+        .unwrap();
+    let lines: [&[u8]; 3] = [
+        b"aaaa\r\n\nxxxxaaa\n",
+        b"xxxxxxxxxxxxxxxxxxxxaaa\rbbb\r\naa\r\n",
+        b"aaa",
+    ];
+    let haystack = builder.blob(&lines.concat()).unwrap();
+    let chunks = lines.map(|bytes| {
+        let blob = builder.blob(bytes).unwrap();
+        builder.reference(&blob).unwrap()
+    });
+    let chunks = builder.tree(&chunks).unwrap();
+    let needle = builder.blob(b"aaa").unwrap();
+    for (label, input) in [("count", haystack), ("chunked", chunks)] {
+        let count = builder
+            .tree(&[budget.clone(), closure.clone(), input, needle.clone()])
+            .unwrap();
+        let count = builder.application(&count).unwrap();
+        let count = builder.strict(&count).unwrap();
+        builder.label(label, &count).unwrap();
+    }
+    builder.close().unwrap();
+
+    let (pure, _) = run(&["eval", r#"@label("count")"#], Some("plain.jsonl"));
+
+    let (result, stderr) = run(
+        &[
+            "--config",
+            "scheduler=word-count-scheduler",
+            "--config",
+            "theory=addblob-theory",
+            "eval",
+            r#"@label("count")"#,
+        ],
+        None,
+    );
+    assert!(stderr.contains("Theory: addblob-theory ("), "{stderr}");
+    let (chunked, stderr) = run(
+        &[
+            "--config",
+            "scheduler=word-count-scheduler",
+            "--config",
+            "theory=addblob-theory",
+            "eval",
+            r#"@label("chunked")"#,
+        ],
+        Some("theory.jsonl"),
+    );
+    assert!(stderr.contains("Theory: addblob-theory ("), "{stderr}");
+    assert_eq!(chunked, result);
+    assert_eq!(pure, result);
+    let (count, _) = run(&["plumbing", "read-blob", "--u64", result.trim()], None);
+    assert_eq!(count.trim(), "5");
+
+    if vmm::TRACING_ENABLED {
+        for trace in ["plain.jsonl", "theory.jsonl"] {
+            let json = std::fs::read_to_string(directory.join(trace)).unwrap();
+            let batches = json
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            let spans = batches
+                .iter()
+                .flat_map(|batch| batch["resourceSpans"].as_array().unwrap())
+                .flat_map(|resource| resource["scopeSpans"].as_array().unwrap())
+                .flat_map(|scope| scope["spans"].as_array().unwrap())
+                .collect::<Vec<_>>();
+            let evaluation = spans
+                .iter()
+                .find(|span| {
+                    span["events"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|event| event["name"] == "schedule_timing")
+                })
+                .unwrap();
+            for name in ["word-count-mapper", "add"] {
+                let applications = spans
+                    .iter()
+                    .filter(|span| span["name"] == name)
+                    .collect::<Vec<_>>();
+                assert!(!applications.is_empty(), "{trace}: no {name} spans");
+                for application in applications {
+                    assert_eq!(
+                        application["parentSpanId"], evaluation["spanId"],
+                        "{trace}: {name} did not nest beneath its evaluation"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn zero_workers_reject_local_applications_without_waiting_for_a_worker() {
     let directory = repository("zero-workers");
     let output = Command::new(input(env!("BACKEND")))

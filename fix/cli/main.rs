@@ -122,7 +122,7 @@ enum Command {
         #[arg(requires = "source")]
         destination: Option<String>,
     },
-    /// Manage trusted keys, compilers, taggers, and signing identities.
+    /// Manage trusted keys, compilers, and signing identities.
     #[command(subcommand)]
     Trust(TrustCommand),
     /// Evaluate an expression recursively (`-` reads a script from stdin).
@@ -221,6 +221,10 @@ impl Global {
         Ok(Options {
             executable: env::current_exe()?,
             scheduler: settings["scheduler"].clone(),
+            theory: settings
+                .get("theory")
+                .filter(|name| !name.is_empty())
+                .cloned(),
             parser: settings["parser"].clone(),
             compiler: settings["compiler"].clone(),
             remotes: overrides.remotes,

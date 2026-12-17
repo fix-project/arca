@@ -10,11 +10,11 @@ Local Open Scope list_scope.
   #[local] Existing Instance C.collector_host.
   Local Notation treeh := G.E.H.H.HTreeObj.
 
-  Definition native_tree_loop := match nth 15 (modfunc_body native_tree_rule) BI_unreachable with
+  Definition native_tree_loop := match nth 9 (modfunc_body native_field_rule) BI_unreachable with
     | BI_block _ [BI_loop _ body] => body | _ => [] end.
 
   Lemma native_tree_loop_body : native_tree_loop =
-    ltac:(let code := eval cbv [native_tree_loop native_tree_rule modfunc_body mod_funcs evaluation_module nth] in
+    ltac:(let code := eval cbv [native_tree_loop native_field_rule modfunc_body mod_funcs evaluation_module nth] in
       native_tree_loop in exact code).
   Proof. reflexivity. Qed.
 
@@ -156,6 +156,58 @@ Local Open Scope list_scope.
           -- split; [rewrite Obs1, Obs; lia|split; [rewrite Functions2, Functions1; reflexivity|auto]].
   Qed.
 
+  Lemma native_field_rule_executes state store locals lhs_index rhs_index witnesses_index lhs rhs witnesses kind :
+    s_funcs store = s_funcs G.E.allocated_store -> store_typing store -> Resources.memory_capacity store ->
+    G.E.H.resolve state lhs_index = Some (treeh lhs) -> G.E.H.resolve state rhs_index = Some (treeh rhs) ->
+    G.E.H.resolve state witnesses_index = Some (treeh witnesses) ->
+    List.length (get_tree_raw rhs) = List.length (get_tree_raw lhs) ->
+    List.length (get_tree_raw witnesses) = List.length (get_tree_raw lhs) ->
+    native_size_bound (List.length (get_tree_raw lhs)) ->
+    (forall current index, retains state current -> index < List.length (get_tree_raw lhs) ->
+      iteration_ready current lhs rhs witnesses kind index) ->
+    G.E.H.D.live_count (G.E.H.slots state) + 10 * List.length (get_tree_raw lhs) <= G.E.H.capacity ->
+    exists next updated,
+      reduce_trans
+        (state, store, Build_frame locals G.E.collector_instance,
+          v_to_e_list [VAL_num (VAL_int64 (wasm_nat64 kind)); descriptor lhs_index; descriptor rhs_index;
+            descriptor witnesses_index] ++ [AI_basic (BI_call 48%N)])
+        (next, updated, Build_frame locals G.E.collector_instance, []) /\
+      scope state next (10 * List.length (get_tree_raw lhs)) /\ G.E.H.observations next = G.E.H.observations state + 6 * List.length (get_tree_raw lhs) /\
+      s_funcs updated = s_funcs store /\ store_typing updated /\ Resources.memory_capacity updated.
+  Proof.
+    intros Functions Typed Capacity LhsLive RhsLive WitnessesLive RightCount WitnessCount Bound Ready Room.
+    set (count := List.length (get_tree_raw lhs)).
+    set (arguments := [VAL_num (VAL_int64 (wasm_nat64 kind)); descriptor lhs_index; descriptor rhs_index; descriptor witnesses_index]).
+    set (initial := arguments ++ [word 0; word 0]).
+    set (inside := loop_locals kind lhs_index rhs_index witnesses_index count 0).
+    destruct (tree_loop_executes count state store lhs_index rhs_index witnesses_index lhs rhs witnesses kind count 0
+      Functions Typed Capacity LhsLive RhsLive WitnessesLive eq_refl
+      (native_size_bound_word _ Bound) Ready Room)
+      as [next [updated [LoopRun Result]]].
+    exists next, updated; split; [|exact Result].
+    eapply G.E.collector_call_void with (code := native_field_rule)
+      (parameters := [T_num T_i64; T_num T_i32; T_num T_i32; T_num T_i32])
+      (defaults := [word 0; word 0]) (address := 48%N) (arguments := arguments)
+      (accepted := true) (final_frame := Build_frame
+        (loop_locals kind lhs_index rhs_index witnesses_index count count)
+        G.E.collector_instance); try reflexivity.
+    - rewrite Functions; reflexivity.
+    - change (reduce_trans (state, store, Build_frame initial G.E.collector_instance,
+        to_e_list (modfunc_body native_field_rule))
+        (next, updated, Build_frame
+          (loop_locals kind lhs_index rhs_index witnesses_index count count)
+          G.E.collector_instance, [])).
+      rewrite native_field_rule_body.
+      native_pure.
+      execute (G.collector_size_executes combination handle_bytes (address := lhs_index)
+        state store initial lhs Functions Bound LhsLive).
+      native_pure.
+      do 2 native_pure.
+      execute (arity_run state store inside rhs_index rhs count Functions RhsLive RightCount Bound).
+      do 2 native_pure.
+      execute (arity_run state store inside witnesses_index witnesses count Functions WitnessesLive WitnessCount Bound).
+      eapply rt_trans; [apply G.E.collector_loop_enter|exact LoopRun].
+  Qed.
   Lemma native_tree_rule_executes state store locals lhs_index rhs_index witnesses_index lhs rhs witnesses kind :
     s_funcs store = s_funcs G.E.allocated_store -> store_typing store -> Resources.memory_capacity store ->
     G.E.H.resolve state lhs_index = Some (treeh lhs) -> G.E.H.resolve state rhs_index = Some (treeh rhs) ->
@@ -176,42 +228,24 @@ Local Open Scope list_scope.
       s_funcs updated = s_funcs store /\ store_typing updated /\ Resources.memory_capacity updated.
   Proof.
     intros Functions Typed Capacity LhsLive RhsLive WitnessesLive RightCount WitnessCount Markers Bound Ready Room.
-    set (count := List.length (get_tree_raw lhs)).
     set (arguments := [VAL_num (VAL_int64 (wasm_nat64 kind)); descriptor lhs_index; descriptor rhs_index; descriptor witnesses_index]).
-    set (initial := arguments ++ [word 0; word 0]).
-    set (inside := loop_locals kind lhs_index rhs_index witnesses_index count 0).
-    destruct (tree_loop_executes count state store lhs_index rhs_index witnesses_index lhs rhs witnesses kind count 0
-      Functions Typed Capacity LhsLive RhsLive WitnessesLive eq_refl
-      (native_size_bound_word _ Bound) Ready Room)
-      as [next [updated [LoopRun Result]]].
+    destruct (native_field_rule_executes state store arguments lhs_index rhs_index witnesses_index lhs rhs witnesses kind
+      Functions Typed Capacity LhsLive RhsLive WitnessesLive RightCount WitnessCount Bound Ready Room)
+      as [next [updated [FieldsRun Result]]].
     exists next, updated; split; [|exact Result].
     eapply G.E.collector_call_void with (code := native_tree_rule)
       (parameters := [T_num T_i64; T_num T_i32; T_num T_i32; T_num T_i32])
-      (defaults := [word 0; word 0]) (address := 37%N) (arguments := arguments)
-      (accepted := true) (final_frame := Build_frame
-        (loop_locals kind lhs_index rhs_index witnesses_index count count)
-        G.E.collector_instance); try reflexivity.
+      (defaults := []) (address := 37%N) (arguments := arguments)
+      (accepted := true) (final_frame := Build_frame arguments G.E.collector_instance); try reflexivity.
     - rewrite Functions; reflexivity.
-    - change (reduce_trans (state, store, Build_frame initial G.E.collector_instance,
-        to_e_list (modfunc_body native_tree_rule))
-        (next, updated, Build_frame
-          (loop_locals kind lhs_index rhs_index witnesses_index count count)
-          G.E.collector_instance, [])).
+    - change (reduce_trans (state, store, Build_frame arguments G.E.collector_instance,
+        to_e_list (modfunc_body native_tree_rule)) (next, updated, Build_frame arguments G.E.collector_instance, [])).
       rewrite native_tree_rule_body.
       native_pure.
-      execute (G.collector_size_executes combination handle_bytes (address := lhs_index)
-        state store initial lhs Functions Bound LhsLive).
-      native_pure.
-      do 2 native_pure.
-      execute (arity_run state store inside rhs_index rhs count Functions RhsLive RightCount Bound).
-      do 2 native_pure.
-      execute (arity_run state store inside witnesses_index witnesses count Functions WitnessesLive WitnessCount Bound).
-      native_pure.
-      execute (tag_run state store inside lhs_index (treeh lhs) (tree_tag lhs) Functions LhsLive eq_refl).
+      execute (tag_run state store arguments lhs_index (treeh lhs) (tree_tag lhs) Functions LhsLive eq_refl).
       native_pure.
       execute_under [VAL_num (VAL_int32 (wasm_bool (tree_tag lhs)))]
-        (tag_run state store inside rhs_index (treeh rhs) (tree_tag lhs) Functions RhsLive ltac:(cbn; symmetry; exact Markers)).
-      destruct (tree_tag lhs); do 2 native_pure.
-      all: eapply rt_trans; [apply G.E.collector_loop_enter|exact LoopRun].
+        (tag_run state store arguments rhs_index (treeh rhs) (tree_tag lhs) Functions RhsLive ltac:(cbn; symmetry; exact Markers)).
+      destruct (tree_tag lhs); do 2 native_pure; do 4 native_pure; exact FieldsRun.
   Qed.
 End WasmTreeLoop.

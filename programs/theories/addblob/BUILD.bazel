@@ -1,0 +1,45 @@
+load(":defs.bzl", "host_artifact")
+load("//build:fix.bzl", "fix_program_install")
+load("//programs/fix:defs.bzl", "fix_rust_program")
+load("//programs/fix/schedulers:defs.bzl", "fix_scheduler")
+
+exports_files(["addition.rs"], visibility = ["//programs/theories/word_count:__pkg__"])
+
+host_artifact(
+    name = "addblob_bytes",
+    src = "//programs/fix:addblob_elf",
+)
+
+ADDBLOB_ENV = {"ADDBLOB_ELF": "$(execpath :addblob_bytes)"}
+
+fix_scheduler(
+    name = "scheduler",
+    modules = [
+        "addition.rs",
+        "//programs/fix/schedulers:hint.rs",
+        "//programs/fix/schedulers:onepass.rs",
+        "//programs/fix/schedulers:parallel.rs",
+    ],
+    compile_data = [":addblob_bytes"],
+    rustc_env = ADDBLOB_ENV,
+)
+
+fix_rust_program(
+    name = "theory",
+    alloc = True,
+    srcs = ["addition.rs"],
+    compile_data = [":addblob_bytes"],
+    rustc_env = ADDBLOB_ENV,
+    artifact_visibility = ["//visibility:public"],
+)
+
+fix_program_install(
+    name = "install",
+    programs = {
+        ":scheduler_elf": "addblob-scheduler",
+        ":theory_elf": "addblob-theory",
+        "//programs/fix:addblob_elf": "addblob",
+    },
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)

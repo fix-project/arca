@@ -66,8 +66,8 @@ impl Scheduler for Serial {
     }
     /// For select, reuse a coupon or execute inline.
     async fn select(&self, input: &Value) -> Result<Coupon, Error> {
-        if let Some(coupon) = collector::claims(6, input)?.into_iter().next() {
-            fixscheduler::kernel::cached(6, input)?;
+        if let Some(coupon) = collector::claims(5, input)?.into_iter().next() {
+            fixscheduler::kernel::cached(5, input)?;
             return Ok(coupon.into());
         }
         collector::select(self, input, &mut |coupon| {

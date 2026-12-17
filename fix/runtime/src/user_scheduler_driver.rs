@@ -1,7 +1,8 @@
 extern crate alloc;
 
 use crate::runtime::arca::{
-    Advice, EffectAction, FixOnArca, OwnedExecution, OwnedValue, SavedClaims,
+    Advice, Collector, CouponRequest, EffectAction, FixOnArca, OwnedExecution, OwnedValue,
+    SavedClaims,
 };
 use crate::storage::memory::MemoryStorage;
 use crate::user_maps::Maps;
@@ -2187,6 +2188,7 @@ fn handle_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                 .and_then(|inputs| storage.get_tree(inputs).ok())
                 .ok_or(Error::Invalid)?;
             let mut results = Vec::<OwnedValue>::new();
+            let mut collector = Collector::default();
             let mut next = || words.next().ok_or(Error::Invalid);
             let operand = |results: &[OwnedValue], index: u64| {
                 let index = index as usize;
@@ -2200,7 +2202,12 @@ fn handle_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
             };
             while let Ok(call) = next() {
                 let result = match call {
-                    0 => {
+                    0 | fixcoupon::CHECK_EXCHANGE_IN_THEORY => {
+                        let theory = if call == fixcoupon::CHECK_EXCHANGE_IN_THEORY {
+                            Some(operand(&results, next()?)?)
+                        } else {
+                            None
+                        };
                         let rule = storage.add_blob(&next()?.to_le_bytes());
                         let lhs = operand(&results, next()?)?;
                         let rhs = operand(&results, next()?)?;
@@ -2219,11 +2226,16 @@ fn handle_task<S: Storage + AsRef<crate::storage::memory::MemoryStorage>>(
                         let witnesses =
                             witnesses.iter().map(OwnedValue::handle).collect::<Vec<_>>();
                         let witnesses = runtime.owned_tree(&witnesses);
-                        let request =
-                            runtime.owned_tree(&[rule.into(), lhs, rhs, witnesses.handle()]);
-                        let request =
-                            Tree::try_from(request.handle()).map_err(|_| Error::Invalid)?;
-                        let coupon = runtime.collect(request).ok_or(Error::Invalid)?;
+                        let request = CouponRequest {
+                            rule: rule.into(),
+                            lhs,
+                            rhs,
+                            witnesses: witnesses.handle(),
+                            author: theory.unwrap_or_else(|| Tree::empty().into()),
+                        };
+                        let coupon = runtime
+                            .collect_request(request, Some(&mut collector))
+                            .ok_or(Error::Invalid)?;
                         shared.coupons_collected.fetch_add(1, Ordering::Relaxed);
                         runtime.own(coupon.into()).map_err(|_| Error::Invalid)?
                     }
@@ -2678,7 +2690,7 @@ fn operation_code(code: u64) -> Result<EvaluationOperation, Error> {
         2 => Ok(EvaluationOperation::Apply),
         3 => Ok(EvaluationOperation::Force),
         4 => Ok(EvaluationOperation::Think),
-        6 => Ok(EvaluationOperation::Select),
+        5 => Ok(EvaluationOperation::Select),
         _ => Err(Error::Invalid),
     }
 }

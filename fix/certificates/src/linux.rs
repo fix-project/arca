@@ -34,6 +34,8 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parser: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compiler: Option<String>,
@@ -113,20 +115,13 @@ pub fn load() -> Result<Policy, Error> {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(String::from)
         .collect::<Vec<_>>();
-    let trusted_taggers = read("trusted_taggers")?
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(String::from)
-        .collect::<Vec<_>>();
-    for name in trusted_compilers.iter().chain(&trusted_taggers) {
+    for name in &trusted_compilers {
         compiler(name)?;
     }
     Ok(Policy {
         identities: config.identities,
         authorized_keys,
         trusted_compilers,
-        trusted_taggers,
         unsigned: env::var_os("FIX_UNSIGNED").is_some_and(|value| value == "1" || value == "true"),
     })
 }
@@ -161,16 +156,9 @@ pub fn update(kind: &str, value: &str, add: bool) -> Result<(), Error> {
     let (entries, value) = match kind {
         "key" => (&mut policy.authorized_keys, key(value)?),
         "identity" => (&mut policy.identities, key(value)?),
-        "compiler" | "tagger" => {
+        "compiler" => {
             compiler(value)?;
-            (
-                if kind == "compiler" {
-                    &mut policy.trusted_compilers
-                } else {
-                    &mut policy.trusted_taggers
-                },
-                value.into(),
-            )
+            (&mut policy.trusted_compilers, value.into())
         }
         _ => return Err(Error::Invalid),
     };
@@ -202,7 +190,6 @@ pub fn update(kind: &str, value: &str, add: bool) -> Result<(), Error> {
             "trusted_compilers",
             policy.trusted_compilers.join("\n") + "\n",
         ),
-        "tagger" => ("trusted_taggers", policy.trusted_taggers.join("\n") + "\n"),
         _ => unreachable!(),
     };
     let directory = directory()?;

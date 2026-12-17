@@ -37,7 +37,7 @@
     - rewrite Functions; reflexivity.
     - rewrite evaluation_same_body.
       native_pure; native_pure.
-      assert (Import : G.E.H.host_values combination G.E.collector_instance true true handle_bytes
+      assert (Import : G.E.H.host_values combination G.E.collector_instance true handle_bytes
         state store shell_same_handle_bytes inside =
           Some (compared state, [VAL_num (VAL_int32 (wasm_bool equal))])).
       { unfold G.E.H.host_values, inside, descriptor.
@@ -83,7 +83,7 @@
     intros Functions Reference ObjectLive Observed Room.
     set (value := Data (Ref (G.E.H.H.data_reference (Object object)))).
     set (inside := [descriptor reference_index; descriptor object_index]).
-    assert (Values : G.E.H.host_values combination G.E.collector_instance true true handle_bytes
+    assert (Values : G.E.H.host_values combination G.E.collector_instance true handle_bytes
       state store shell_create_ref [descriptor object_index] = G.E.H.allocate state value).
     { unfold G.E.H.host_values, G.E.H.transform, descriptor, value.
       rewrite ObjectLive; reflexivity. }

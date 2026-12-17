@@ -302,7 +302,7 @@ async fn handle(
             .await?;
             continue;
         }
-        let _scheduling = matches!(task.operation, 1 | 2 | 3 | 4 | 6)
+        let _scheduling = matches!(task.operation, 1..=5)
             .then(|| crate::progress::schedule(task.input, task.operation));
         let roots = match super::import_transfer(incoming.transfer) {
             Ok(roots) => roots,
@@ -322,7 +322,7 @@ async fn handle(
             2 => Node::apply(input)?,
             3 => Node::force(input)?,
             4 => Node::think(input)?,
-            6 => Node::select(input)?,
+            5 => Node::select(input)?,
             _ => return Err(Error::WrongType.into()),
         };
         let reporting = crate::progress::operation(task.operation, input);

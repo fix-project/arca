@@ -2,6 +2,9 @@
 
 pub const MAX_WITNESSES: usize = 1 << 20;
 
+/// A batch exchange whose first operand names the theory.
+pub const CHECK_EXCHANGE_IN_THEORY: u64 = 4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
 pub enum Exchange {
@@ -10,16 +13,14 @@ pub enum Exchange {
     Think = 2,
     ThinkToForce = 3,
     Eval = 5,
-    ForceToEncode = 7,
-    EvalEq = 8,
-    EqEncodeStrict = 9,
-    Symmetry = 10,
-    Transitivity = 11,
-    Reflexivity = 12,
-    ThunkEq = 13,
-    ThunkStrictEq = 14,
-    ThunkShallowEq = 15,
-    EqEncodeShallow = 19,
-    EvalResultEq = 20,
-    ForceEq = 24,
+    ForceToEncode = 6,
+    EvalEq = 7,
+    ForceEq = 8,
+    Symmetry = 9,
+    Transitivity = 10,
+    Reflexivity = 11,
+    ThunkEq = 12,
+    ThunkStrictEq = 13,
+    ThunkShallowEq = 14,
+    EvalResultEq = 15,
 }

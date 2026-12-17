@@ -21,7 +21,7 @@ enum State {
 
 enum Step {
     Identity(Value),
-    Exchange(Exchange, Value, Value, Vec<Coupon>),
+    Exchange(Exchange, Value, Value, Vec<Coupon>, Option<Value>),
 }
 
 /// A word of a `coupon_check` program: a number, an input, or an earlier step's result.
@@ -52,11 +52,33 @@ impl Coupon {
 
     /// Request an exchange of premises for a conclusion.
     pub fn exchange(rule: Exchange, lhs: &Value, rhs: &Value, premises: &[Coupon]) -> Self {
+        Self::exchange_with_author(rule, lhs, rhs, premises, None)
+    }
+
+    /// Request a conclusion under the named theory.
+    pub fn exchange_in(
+        theory: &Value,
+        rule: Exchange,
+        lhs: &Value,
+        rhs: &Value,
+        premises: &[Coupon],
+    ) -> Self {
+        Self::exchange_with_author(rule, lhs, rhs, premises, Some(theory))
+    }
+
+    fn exchange_with_author(
+        rule: Exchange,
+        lhs: &Value,
+        rhs: &Value,
+        premises: &[Coupon],
+        theory: Option<&Value>,
+    ) -> Self {
         Self::pending(Step::Exchange(
             rule,
             lhs.clone(),
             rhs.clone(),
             premises.to_vec(),
+            theory.cloned(),
         ))
     }
 
@@ -89,7 +111,7 @@ impl Coupon {
                 ..
             } => Ok(value.clone()),
             State::Pending {
-                step: Step::Exchange(rule, lhs, rhs, _),
+                step: Step::Exchange(rule, lhs, rhs, ..),
                 ..
             } if !(*rule == Exchange::Eval && lhs.is_tag()? && !rhs.is_tag()?) => Ok(rhs.clone()),
             _ => self.claim()?.get(2)?.ok_or(Error::OutOfBounds),
@@ -128,7 +150,7 @@ impl Coupon {
             if indices.contains_key(&key) {
                 continue;
             }
-            if let (false, Step::Exchange(.., premises)) = (expanded, step) {
+            if let (false, Step::Exchange(_, _, _, premises, _)) = (expanded, step) {
                 stack.push((coupon.clone(), true));
                 stack.extend(
                     premises
@@ -142,9 +164,16 @@ impl Coupon {
                 Step::Identity(value) => {
                     program.extend([Word::Number(1), input(value.clone())]);
                 }
-                Step::Exchange(rule, lhs, rhs, premises) => {
+                Step::Exchange(rule, lhs, rhs, premises, theory) => {
+                    if let Some(theory) = theory {
+                        program.extend([
+                            Word::Number(fixwasm::coupon::CHECK_EXCHANGE_IN_THEORY),
+                            input(theory.clone()),
+                        ]);
+                    } else {
+                        program.push(Word::Number(0));
+                    }
                     program.extend([
-                        Word::Number(0),
                         Word::Number(*rule as u64),
                         input(lhs.clone()),
                         input(rhs.clone()),
@@ -638,6 +667,46 @@ async fn rebase_result(
     .await
 }
 
+/// Prove equivalence between two handles for the same canonically named value.
+pub fn name_equivalence(lhs: &Value, rhs: &Value) -> Result<Option<Coupon>, Error> {
+    if lhs.same_handle_bytes(rhs) {
+        return Ok(Some(Coupon::exchange(Exchange::Reflexivity, lhs, rhs, &[])));
+    }
+
+    let left = Coupon::from(storage::canonicalize(lhs)?);
+    let name = left.result()?;
+    if name.same_handle_bytes(rhs) {
+        return Ok(Some(left));
+    }
+
+    let right = Coupon::from(storage::canonicalize(rhs)?);
+    if !name.same_handle_bytes(&right.result()?) {
+        return Ok(None);
+    }
+    let reverse = Coupon::exchange(Exchange::Symmetry, &name, rhs, &[right]);
+    Ok(Some(Coupon::exchange(
+        Exchange::Transitivity,
+        lhs,
+        rhs,
+        &[left, reverse],
+    )))
+}
+
+/// Match an Eval coupon to an equivalent input handle.
+pub fn eval_at(evaluation: Coupon, input: &Value) -> Result<Coupon, Error> {
+    let proved_input = evaluation.input()?;
+    if proved_input.same_handle_bytes(input) {
+        return Ok(evaluation);
+    }
+    let equivalence = name_equivalence(&proved_input, input)?.ok_or(Error::WrongType)?;
+    Ok(Coupon::exchange(
+        Exchange::EvalEq,
+        input,
+        &evaluation.result()?,
+        &[evaluation, equivalence],
+    ))
+}
+
 /// Prove that `local` equals `named` when `named` is the canonical name of `local`.
 fn renaming(local: &Value, named: &Value) -> Result<Option<Coupon>, Error> {
     if local.same_handle_bytes(named) {
@@ -1038,7 +1107,7 @@ pub async fn select(
     input: &Value,
     retain: Retain<'_>,
 ) -> Result<Coupon, Error> {
-    let evaluation = crate::progress::evaluation(6, input);
+    let evaluation = crate::progress::evaluation(5, input);
     let result = async {
         let target = Tree::try_from(input.clone())?
             .get(0)?

@@ -60,7 +60,7 @@ Module WasmGuards (S : STORAGE) (P : PROGRAM S) .
     Context {address : Wasm_int.Int32.int}.
     Definition descriptor_value := VAL_num (VAL_int32 address).
     Local Instance collector_host : host :=
-      E.H.shell_host combination E.collector_instance true true handle_bytes.
+      E.H.shell_host combination E.collector_instance true handle_bytes.
 
     (** The modeled query import returns the requested property of a handle stored in a
         local. *)
@@ -71,7 +71,7 @@ Module WasmGuards (S : STORAGE) (P : PROGRAM S) .
       lookup_N locals local = Some (descriptor_value) ->
       (match shell_signature operation with Tf parameters _ =>
         parameters = [T_num T_i32] end) ->
-      E.H.host_values combination E.collector_instance true true handle_bytes state store
+      E.H.host_values combination E.collector_instance true handle_bytes state store
         operation [descriptor_value] = Some (state, values) ->
       reduce_trans
         (state, store, Build_frame locals E.collector_instance,
@@ -267,7 +267,7 @@ Module WasmGuards (S : STORAGE) (P : PROGRAM S) .
     Proof.
       intros Functions NotTree Live; rewrite evaluation_size_body.
       collector_execute_under E.collector_runs_context (@nil datatypes.value)
-        (E.collector_local_get combination true true handle_bytes state store [descriptor_value] 0%N
+        (E.collector_local_get combination true handle_bytes state store [descriptor_value] 0%N
           (descriptor_value) eq_refl).
       eapply E.collector_trap_suffix with
         (instructions := v_to_e_list [descriptor_value] ++ [AI_basic (BI_call 24%N)]).
@@ -342,7 +342,7 @@ Module WasmGuards (S : STORAGE) (P : PROGRAM S) .
       set (length := List.length (get_tree_raw tree)).
       rewrite evaluation_size_body.
       collector_execute_under E.collector_runs_context (@nil value)
-        (E.collector_local_get combination true true handle_bytes state store locals 0%N
+        (E.collector_local_get combination true handle_bytes state store locals 0%N
           (descriptor_value) eq_refl).
       collector_execute_under E.collector_runs_context (@nil value)
         (collector_tree_executes state store locals (Data (Object (TreeObj tree))) Functions Live).
@@ -363,7 +363,7 @@ Module WasmGuards (S : STORAGE) (P : PROGRAM S) .
         + reflexivity.
       - destruct (Z.ltb (Z.of_nat length) (Z.of_N native_table_limit + 1)%Z) eqn:Fits.
         + collector_execute_under E.collector_runs_context (@nil value)
-            (E.collector_require_executes combination true true handle_bytes state store locals true
+            (E.collector_require_executes combination true handle_bytes state store locals true
               ltac:(rewrite Functions; reflexivity)).
           collector_execute_under E.collector_runs_context (@nil value)
             (collector_length_local state store locals 0%N tree Functions eq_refl Wide Live).
@@ -556,7 +556,7 @@ Module WasmGuards (S : STORAGE) (P : PROGRAM S) .
       - rewrite Functions; reflexivity.
       - rewrite evaluation_arity_body.
         collector_execute_under E.collector_runs_context (@nil datatypes.value)
-          (E.collector_local_get combination true true handle_bytes state store arguments 0%N
+          (E.collector_local_get combination true handle_bytes state store arguments 0%N
             (descriptor_value) eq_refl).
         eapply E.collector_trap_suffix with
           (instructions := v_to_e_list [descriptor_value] ++ [AI_basic (BI_call 25%N)]).
@@ -612,7 +612,7 @@ Module WasmGuards (S : STORAGE) (P : PROGRAM S) .
       - rewrite Functions; reflexivity.
       - rewrite evaluation_arity_body.
         collector_execute_under E.collector_runs_context (@nil value)
-          (E.collector_local_get combination true true handle_bytes state store arguments 0%N
+          (E.collector_local_get combination true handle_bytes state store arguments 0%N
             (descriptor_value) eq_refl).
         eapply E.collector_trap_suffix with
           (instructions := v_to_e_list [descriptor_value] ++ [AI_basic (BI_call 25%N)]).

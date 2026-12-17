@@ -49,9 +49,18 @@ impl Scheduling {
         let mode = Blob::try_from(*mode)
             .ok()
             .and_then(|mode| storage.get_blob(mode).ok());
+        let input = if mode.as_deref() == Some(b"eval-in") {
+            let request = storage.get_tree(Tree::try_from(*input).ok()?).ok()?;
+            let [_, input] = request.as_ref() else {
+                return None;
+            };
+            *input
+        } else {
+            *input
+        };
         let operation = match mode.as_deref() {
             Some(b"serve") => return None,
-            Some(b"eval") => Some(EvaluationOperation::Evaluate),
+            Some(b"eval" | b"eval-in") => Some(EvaluationOperation::Evaluate),
             Some(b"think") => Some(EvaluationOperation::Think),
             Some(b"force") => Some(EvaluationOperation::Force),
             Some(b"apply") => Some(EvaluationOperation::Apply),

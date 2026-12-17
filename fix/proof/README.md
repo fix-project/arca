@@ -141,7 +141,7 @@ is `[statement, lhs, rhs]`. The collector authenticates its Ref and checks the
 premises in the order below. It never loads Refs or performs evaluation.
 
 The result in Fix is `Tag([kernel, Ref([statement, lhs, rhs])])`. Statement codes are
-Equivalent `0`, Eval `1`, Apply `2`, Force `3`, Think `4`, Select `6`.
+Equivalent `0`, Eval `1`, Apply `2`, Force `3`, Think `4`, Select `5`.
 Storage-issued canonicalization facts use ordinary equivalence certificates.
 
 Here `a ≃ b` denotes computational equivalence. `App`, `Sel`, and `Id` construct
@@ -156,16 +156,16 @@ its Object. A lifting exchange requires that Object as an explicit endpoint.
 | 2 | Think | `Think(t, r)` | Application: Eval then Apply; selection: Eval then Select; identification: none |
 | 3 | ThinkToForce | `Force(t, d)` | `Think(t, d)`, with Data result `d` |
 | 5 | Eval | `Eval(x, r)` | Trees: one Eval per child; leaves: none and `r = x` |
-| 7 | ForceToEncode | `Strict(t) ≃ lift(d)` or `Shallow(t) ≃ lower(d)` | `Force(t, d)` |
-| 8 | EvalEq | `Eval(b, r)` | `Eval(a, r)`, `a ≃ b` |
-| 10 | Symmetry | `a ≃ b` | `b ≃ a` |
-| 11 | Transitivity | `a ≃ c` | `a ≃ b`, `b ≃ c` |
-| 12 | Reflexivity | `a ≃ a` | None |
-| 13 | ThunkEq | `a ≃ b` | `Think(a, b)`, with bare Thunk result `b` |
-| 14 | ThunkStrictEq | `a ≃ b` | `Think(a, Strict(b))` |
-| 15 | ThunkShallowEq | `a ≃ b` | `Think(a, Shallow(b))` |
-| 20 | EvalResultEq | `a ≃ b` | `Eval(a, b)` |
-| 24 | ForceEq | `Force(b, r)` | `a ≃ b`, `Force(a, r)` |
+| 6 | ForceToEncode | `Strict(t) ≃ lift(d)` or `Shallow(t) ≃ lower(d)` | `Force(t, d)` |
+| 7 | EvalEq | `Eval(b, r)` | `Eval(a, r)`, `a ≃ b` |
+| 8 | ForceEq | `Force(b, r)` | `a ≃ b`, `Force(a, r)` |
+| 9 | Symmetry | `a ≃ b` | `b ≃ a` |
+| 10 | Transitivity | `a ≃ c` | `a ≃ b`, `b ≃ c` |
+| 11 | Reflexivity | `a ≃ a` | None |
+| 12 | ThunkEq | `a ≃ b` | `Think(a, b)`, with bare Thunk result `b` |
+| 13 | ThunkStrictEq | `a ≃ b` | `Think(a, Strict(b))` |
+| 14 | ThunkShallowEq | `a ≃ b` | `Think(a, Shallow(b))` |
+| 15 | EvalResultEq | `a ≃ b` | `Eval(a, b)` |
 
 Congruence supports Trees, Blob/Tree Refs, application/selection/identification
 Thunks, and strict/shallow Encodes. Ref congruence requires Value Objects;
